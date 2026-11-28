@@ -411,10 +411,14 @@ private:
   mutable std::chrono::steady_clock::time_point profile_mark_{};
   void Mark(int bucket) const;
   void DropGraph();
-  hipGraphExec_t graph_exec_{nullptr};
-  std::uint64_t graph_session_{0};
+  struct GraphEntry {
+    std::uint64_t session{0};
+    int logit_rows{0};
+    hipGraphExec_t exec{nullptr};
+  };
+  static constexpr std::size_t kMaxGraphs = 4;
+  std::vector<GraphEntry> graphs_;
   std::uint64_t session_counter_{0};
-  int graph_logit_rows_{0};
   bool graph_warm_{false};
   hipStream_t capture_stream_{nullptr};
 };
