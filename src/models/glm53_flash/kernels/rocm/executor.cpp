@@ -2053,9 +2053,16 @@ bool Executor::Forward(Session& session, const std::int32_t* tokens, int T,
     run();
     graph_warm_ = graph_warm_ || graphable;
   } else {
-    if (graph_exec_ == nullptr || graph_session_ != session.id ||
-        graph_logit_rows_ != logit_rows) {
-      DropGraph();
+    auto entry = std::find_if(graphs_.begin(), graphs_.end(),
+                              [&](const GraphEntry& g) {
+                                return g.session == session.id &&
+                                       g.logit_rows == logit_rows;
+                              });
+    if (entry == graphs_.end()) {
+      if (graphs_.size() >= kMaxGraphs) {
+        hipGraphExecDestroy(graphs_.front().exec);
+        graphs_.erase(graphs_.begin());
+      }
       hipGraph_t graph = nullptr;
       if (capture_stream_ == nullptr) {
         hipStreamCreateWithFlags(&capture_stream_, hipStreamNonBlocking);
@@ -2066,9 +2073,10 @@ bool Executor::Forward(Session& session, const std::int32_t* tokens, int T,
       run();
       const hipError_t ended = hipStreamEndCapture(stream_, &graph);
       stream_ = launch_stream;
+      hipGraphExec_t exec = nullptr;
       const hipError_t made =
           ended == hipSuccess
-              ? hipGraphInstantiate(&graph_exec_, graph, nullptr, nullptr, 0)
+              ? hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0)
               : ended;
       if (made != hipSuccess) {
         if (error != nullptr)
@@ -2077,10 +2085,10 @@ bool Executor::Forward(Session& session, const std::int32_t* tokens, int T,
         return false;
       }
       hipGraphDestroy(graph);
-      graph_session_ = session.id;
-      graph_logit_rows_ = logit_rows;
+      graphs_.push_back({session.id, logit_rows, exec});
+      entry = std::prev(graphs_.end());
     }
-    hipGraphLaunch(graph_exec_, stream_);
+    hipGraphLaunch(entry->exec, stream_);
     last_residual_ = b.x[0];
     if (logit_rows > 0 && options_.head) {
       last_logit_rows_ = logit_rows;
@@ -2107,11 +2115,9 @@ bool Executor::Forward(Session& session, const std::int32_t* tokens, int T,
 }
 
 void Executor::DropGraph() {
-  if (graph_exec_ != nullptr) {
-    hipGraphExecDestroy(graph_exec_);
-    graph_exec_ = nullptr;
-  }
-  graph_session_ = 0;
+  for (const GraphEntry& g : graphs_)
+    hipGraphExecDestroy(g.exec);
+  graphs_.clear();
 }
 
 void Executor::HcPreStep(const void* x, const DeviceTensor& fn,
