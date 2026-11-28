@@ -6132,7 +6132,7 @@ struct Session::Impl : Scratch {
       HIP_OK(hipMemcpy(d_pos, &pos, 4, hipMemcpyHostToDevice));
       if (n == 1) {
         if (graph_exec == nullptr) {
-          HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeGlobal));
+          HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
           Body(1);
           HIP_OK(hipStreamEndCapture(stream, &graph));
           HIP_OK(hipGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
