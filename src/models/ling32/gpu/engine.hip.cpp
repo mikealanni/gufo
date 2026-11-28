@@ -446,6 +446,7 @@ struct Session::Impl {
   int npu_qa[2]{-1, -1};
   std::vector<int> npu_qc[2];
   std::vector<std::vector<int>> npu_qkv;
+  std::vector<std::vector<int>> npu_out;
   std::uint64_t npu_qticket[2]{0, 0};
   DevBuf x1;
   DevBuf dense_gate;
@@ -628,8 +629,6 @@ struct Session::Impl {
     *total_rows = *prefix_rows + n;
     GatherLatents(cache, sel_idx.I(), lat_sel.F(), kSparseBlocks, tail_start,
                   *total_rows, stream);
-    if (std::getenv("LING_NO_SYNC_SPARSE") == nullptr)
-      hipStreamSynchronize(stream);
     return lat_sel.F();
   }
 
@@ -1201,6 +1200,7 @@ struct Session::Impl {
       ++staged;
     }
     npu_qkv.assign(m.n_layers, {});
+    npu_out.assign(m.n_layers, {});
     std::uint32_t qkv_staged = 0;
     if (ok && c.KdaDim() == 4U * npu->n()) {
       npu_has_qkv = true;
@@ -1221,6 +1221,18 @@ struct Session::Impl {
             qfn::NpuEncodeWeights(src[t]->data, h, sl * npu->n(), npu->n(), h,
                                   0, h, npu->Device(id), stream);
             npu_qkv[l].push_back(id);
+          }
+        }
+        if (ok && w.attn_output.type == GgmlType::kQ8_0 && h == 4U * npu->n()) {
+          for (std::uint32_t sl = 0; ok && sl < 4; ++sl) {
+            const int id = npu->NewWeightBuffer(npu->BBytes(), &err);
+            ok = id >= 0;
+            if (!ok)
+              break;
+            qfn::NpuEncodeWeights(w.attn_output.data, c.KdaDim(), sl * npu->n(),
+                                  npu->n(), c.KdaDim(), 0, c.KdaDim(),
+                                  npu->Device(id), stream);
+            npu_out[l].push_back(id);
           }
         }
         ++qkv_staged;
@@ -1566,8 +1578,24 @@ struct Session::Impl {
                     layers[l].state.F(), kda_so.F(), kda_out.F(), n, nh,
                     c.gate_lower_bound, c.rms_eps, stream,
                     spec ? layers[l].ck_state.F() : nullptr);
-      QuantTiled(kda_out.F(), n, di);
-      Proj(w.attn_output, kda_out.F(), block.F(), h, di, n);
+      if (qkv_bank >= 0 && l < npu_out.size() && !npu_out[l].empty() &&
+          npu_act_live && npu->Healthy()) {
+        NarrowRows(kda_out.F(), static_cast<__half*>(pf_fin16.data),
+                   static_cast<std::size_t>(n) * di, stream);
+        qfn::NpuEncodeActivations(static_cast<const __half*>(pf_fin16.data),
+                                  di, n, di, 0, di,
+                                  npu->Device(npu_qa[qkv_bank]), stream, false);
+        npu->Submit(stream, npu_qa[qkv_bank], npu_out[l].data(),
+                    npu_qc[qkv_bank].data(), 4);
+        npu->Wait(stream, npu->Ticket());
+        for (std::uint32_t sl = 0; sl < 4; ++sl)
+          qfn::NpuDecodeOutput(npu->Staged(stream, npu_qc[qkv_bank][sl]),
+                               block.F(), n, npu->n(), h, sl * npu->n(), false,
+                               stream, 0);
+      } else {
+        QuantTiled(kda_out.F(), n, di);
+        Proj(w.attn_output, kda_out.F(), block.F(), h, di, n);
+      }
       PROF_END(0);
     } else {
       QuantTiled(xn.F(), n, h);
