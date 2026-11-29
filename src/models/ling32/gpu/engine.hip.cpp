@@ -443,6 +443,12 @@ struct Session::Impl {
   DevBuf shared_part;
   std::unique_ptr<qfn::NpuGemm> npu;
   int npu_a{-1};
+  int npu_prog_down{-1};
+  int npu_da{-1};
+  int npu_dc[3]{-1, -1, -1};
+  std::vector<std::vector<int>> npu_dn;
+  DevBuf sh_act16;
+  std::uint64_t npu_dticket{0};
   int npu_c[2]{-1, -1};
   std::vector<std::array<int, 2>> npu_sh;
   std::uint64_t npu_ticket{0};
@@ -1116,6 +1122,13 @@ struct Session::Impl {
       for (int i = 0; i < 2; ++i)
         npu_c[i] = npu->NewBuffer(npu->CBytes(), err);
       npu_act_live = npu_a >= 0 && npu_c[0] >= 0 && npu_c[1] >= 0;
+      if (npu_act_live && npu_prog_down >= 0) {
+        npu_da = npu->NewBuffer(npu->ABytes(config().shared_ff), err);
+        for (int i = 0; i < 3; ++i)
+          npu_dc[i] = npu->NewBuffer(npu->CBytes(), err);
+        npu_act_live = npu_da >= 0 && npu_dc[0] >= 0 && npu_dc[1] >= 0 &&
+                       npu_dc[2] >= 0;
+      }
       return npu_act_live;
     }
     for (int b = 0; b < 2; ++b) {
@@ -1143,6 +1156,14 @@ struct Session::Impl {
     npu->ReleaseBuffer(npu_c[0]);
     npu->ReleaseBuffer(npu_c[1]);
     npu_a = npu_c[0] = npu_c[1] = -1;
+    if (npu_da >= 0)
+      npu->ReleaseBuffer(npu_da);
+    npu_da = -1;
+    for (int& id : npu_dc) {
+      if (id >= 0)
+        npu->ReleaseBuffer(id);
+      id = -1;
+    }
     for (int b = 0; b < 2; ++b) {
       if (npu_qa[b] >= 0)
         npu->ReleaseBuffer(npu_qa[b]);
@@ -1194,8 +1215,18 @@ struct Session::Impl {
       std::fprintf(stderr, "NPU off: %s\n", err.c_str());
       return;
     }
+    if (std::getenv("LING_NPU_DOWN_OFF") == nullptr && c.shared_ff <= npu->n() &&
+        h <= 3U * npu->n()) {
+      std::string perr;
+      npu_prog_down = npu->AddProgram(
+          std::string(dir) + "/runtime_mk/insts_" +
+              std::to_string(kPrefillTile) + "x" +
+              std::to_string(c.shared_ff) + "x1024_128x64x128.txt",
+          &perr);
+    }
     bool ok = NpuAllocActivations(false, &err);
     const Model::Impl& m = *model->impl_;
+    npu_dn.assign(m.n_layers, {});
     npu_sh.assign(m.n_layers, {-1, -1});
     std::uint32_t staged = 0;
     for (std::uint32_t l = 0; ok && l < m.n_layers; ++l) {
@@ -1216,6 +1247,33 @@ struct Session::Impl {
         npu_sh[l][i] = id;
       }
       ++staged;
+      if (npu_prog_down >= 0 && w.shared_down.type == GgmlType::kQ8_0 &&
+          w.shared_down.data != nullptr) {
+        const std::size_t row_bytes =
+            static_cast<std::size_t>(c.shared_ff) / 32 * 34;
+        const std::size_t rows_pad = 3U * npu->n();
+        void* padded = nullptr;
+        if (hipMalloc(&padded, rows_pad * row_bytes) != hipSuccess) {
+          ok = false;
+          break;
+        }
+        hipMemset(padded, 0, rows_pad * row_bytes);
+        hipMemcpyAsync(padded, w.shared_down.data, h * row_bytes,
+                       hipMemcpyDeviceToDevice, stream);
+        for (std::uint32_t sl = 0; ok && sl < 3; ++sl) {
+          const int id =
+              npu->NewWeightBuffer(npu->BBytes(c.shared_ff), &err);
+          ok = id >= 0;
+          if (!ok)
+            break;
+          qfn::NpuEncodeWeights(padded, c.shared_ff, sl * npu->n(), npu->n(),
+                                c.shared_ff, 0, c.shared_ff, npu->Device(id),
+                                stream);
+          npu_dn[l].push_back(id);
+        }
+        hipStreamSynchronize(stream);
+        hipFree(padded);
+      }
     }
     npu_qkv.assign(m.n_layers, {});
     npu_out.assign(m.n_layers, {});
@@ -1277,6 +1335,9 @@ struct Session::Impl {
     for (const auto& ids : npu_qkv)
       for (const int id : ids)
         npu->FinalizeWeights(id);
+    for (const auto& ids : npu_dn)
+      for (const int id : ids)
+        npu->FinalizeWeights(id);
     std::fprintf(stderr, "NPU: shared gate/up of %u layers, KDA q/k/v of %u\n",
                  staged, qkv_staged);
   }
@@ -1293,7 +1354,18 @@ struct Session::Impl {
     NarrowRows(fin, static_cast<__half*>(pf_fin16.data),
                static_cast<std::size_t>(n) * h, stream);
     const bool npu_sh_on = NpuReady(layer, n);
+    const bool npu_down_on = npu_sh_on && npu_prog_down >= 0 &&
+                             npu_da >= 0 && npu_dn[layer].size() == 3;
     const auto shared_expert = [&]() {
+      if (npu_down_on) {
+        npu->Wait(stream, npu_dticket);
+        for (int i = 0; i < 3; ++i)
+          qfn::NpuDecodeOutput(npu->Staged(stream, npu_dc[i]),
+                               shared_part.F(), n, npu->n(), h, i * npu->n(),
+                               false, stream,
+                               i == 2 ? h - 2U * npu->n() : 0U);
+        return;
+      }
       if (npu_sh_on) {
         npu->Wait(stream, npu_ticket);
         qfn::NpuDecodeOutput(npu->Staged(stream, npu_c[0]), sg.F(), n, npu->n(),
@@ -1338,6 +1410,7 @@ struct Session::Impl {
     RouterLing(pf_router.F(), static_cast<const float*>(w.router_bias.data),
                ids.I(), weights.F(), experts, c.expert_groups,
                c.expert_groups_used, used, c.expert_weights_scale, stream, n);
+
     if (ValidateOn()) {
       if (!CheckFloats("router_logits", pf_router.F(),
                        static_cast<std::size_t>(n) * experts, layer,
@@ -1439,6 +1512,29 @@ struct Session::Impl {
       SwigluHalf(pf_gate_e.F(), pf_up_e.F(),
                  static_cast<__half*>(pf_act16.data), slots * eff,
                  c.swiglu_clamp_exp[layer], stream);
+    }
+    if (npu_down_on) {
+      npu->Wait(stream, npu_ticket);
+      qfn::NpuDecodeOutput(npu->Staged(stream, npu_c[0]), sg.F(), n, npu->n(),
+                           eff, 0, false, stream, eff);
+      qfn::NpuDecodeOutput(npu->Staged(stream, npu_c[1]), su.F(), n, npu->n(),
+                           eff, 0, false, stream, eff);
+      if (c.swiglu_clamp_shexp[layer] > 1.0e-6F) {
+        SwigluClamp(sg.F(), su.F(), shared_act.F(),
+                    static_cast<std::uint32_t>(n * eff),
+                    c.swiglu_clamp_shexp[layer], stream);
+      } else {
+        SwigluPlain(sg.F(), su.F(), shared_act.F(),
+                    static_cast<std::uint32_t>(n * eff), stream);
+      }
+      NarrowRows(shared_act.F(), static_cast<__half*>(sh_act16.data),
+                 static_cast<std::size_t>(n) * eff, stream);
+      qfn::NpuEncodeActivations(static_cast<const __half*>(sh_act16.data), eff,
+                                n, eff, 0, eff, npu->Device(npu_da), stream,
+                                false);
+      npu->Submit(stream, npu_da, npu_dn[layer].data(), npu_dc, 3,
+                  npu_prog_down);
+      npu_dticket = npu->Ticket();
     }
     tl = tiles_for(w.expert_down.type, &rows, &count);
     if (!qfn::RoutedF16Gemm(
@@ -2723,6 +2819,8 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
       !s.pf_lat16.Alloc(key_cap * 512, sizeof(__half), error_msg, "pf_lat16") ||
       !s.qkv_h.Alloc(5U * kPrefillTile * di, sizeof(__half), error_msg,
                      "qkv_h") ||
+      !s.sh_act16.Alloc(static_cast<std::size_t>(kPrefillTile) * c.shared_ff,
+                        sizeof(__half), error_msg, "sh_act16") ||
       !s.pf_fin16.Alloc(static_cast<std::size_t>(kPrefillTile) * h,
                         sizeof(__half), error_msg, "pf_fin16") ||
       !s.pf_x3.Alloc(static_cast<std::size_t>(kPrefillTile) * 3U * h,
