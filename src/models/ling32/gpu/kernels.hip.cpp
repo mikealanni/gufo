@@ -734,8 +734,8 @@ __global__ void MoeCombineBatchKernel(const __half* __restrict__ parts,
                                       const float* __restrict__ weights,
                                       const float* __restrict__ shared,
                                       float* __restrict__ out,
-                                      std::uint32_t used,
-                                      std::uint32_t hidden, bool accumulate) {
+                                      std::uint32_t used, std::uint32_t hidden,
+                                      bool accumulate) {
   const std::uint32_t c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::size_t t = blockIdx.y;
   if (c >= hidden)
@@ -750,8 +750,8 @@ __global__ void MoeCombineBatchKernel(const __half* __restrict__ parts,
   }
   for (std::uint32_t e = 0; e < used; ++e) {
     const float w = weights[t * used + e];
-    const uint2 raw = *reinterpret_cast<const uint2*>(
-        parts + (t * used + e) * hidden + c);
+    const uint2 raw =
+        *reinterpret_cast<const uint2*>(parts + (t * used + e) * hidden + c);
     const __half2 lo = *reinterpret_cast<const __half2*>(&raw.x);
     const __half2 hi = *reinterpret_cast<const __half2*>(&raw.y);
     acc.x += w * __low2float(lo);
@@ -852,7 +852,7 @@ __global__ void KdaConvHistKernel(const float* __restrict__ q,
 constexpr int kRecurRowsPerWave = 16;
 constexpr int kRecurRowsPerBlock = 128;
 
-template <int N>
+template<int N>
 __device__ void WaveSumN(float (&a)[N]) {
   for (int off = kWave / 2; off > 0; off >>= 1)
     for (int i = 0; i < N; ++i)
@@ -944,10 +944,10 @@ __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
       sv[r].y *= dec[1];
       sv[r].z *= dec[2];
       sv[r].w *= dec[3];
-      red[r] = sv[r].x * kv[0] + sv[r].y * kv[1] + sv[r].z * kv[2] +
-               sv[r].w * kv[3];
-      red[kRecurRowsPerWave + r] = sv[r].x * qv[0] + sv[r].y * qv[1] +
-                                   sv[r].z * qv[2] + sv[r].w * qv[3];
+      red[r] =
+          sv[r].x * kv[0] + sv[r].y * kv[1] + sv[r].z * kv[2] + sv[r].w * kv[3];
+      red[kRecurRowsPerWave + r] =
+          sv[r].x * qv[0] + sv[r].y * qv[1] + sv[r].z * qv[2] + sv[r].w * qv[3];
     }
     float p[3] = {0.0F, 0.0F, 0.0F};
     if (more)
@@ -1958,10 +1958,9 @@ void MoeCombineBatch(const __half* parts, const float* weights,
                      const float* shared, float* out, std::uint32_t tokens,
                      std::uint32_t used, std::uint32_t hidden, bool accumulate,
                      hipStream_t stream) {
-  hipLaunchKernelGGL(MoeCombineBatchKernel,
-                     dim3((hidden / 4 + 255) / 256, tokens), dim3(256), 0,
-                     stream, parts, weights, shared, out, used, hidden,
-                     accumulate);
+  hipLaunchKernelGGL(
+      MoeCombineBatchKernel, dim3((hidden / 4 + 255) / 256, tokens), dim3(256),
+      0, stream, parts, weights, shared, out, used, hidden, accumulate);
 }
 
 void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
