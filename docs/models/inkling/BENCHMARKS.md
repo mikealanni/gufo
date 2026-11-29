@@ -71,3 +71,15 @@ drafter. Prefill is the single-request engine check (no cache).
 Sampled requests (temperature above zero) accept fewer drafts, so they decode more
 slowly than these greedy figures. Loads in about 15 s with the model file cached.
 Details and method: [docs/models/inkling/BENCHMARKS.md](docs/models/inkling/BENCHMARKS.md).
+
+## Inkling 2 Mini 3D Coder
+
+Measured 2026-11-29 with `gufo_inkling_gpu_check` (release build with the NPU, no pruning, warm
+session, real text) and `gufo serve`. Prefill of 8,192 tokens from an empty context: converted
+weights without the fast profile about 2,030 tok/s (7.3K prompt), fast profile with plain rounding
+2,475 GPU only and 2,850 with the NPU (2.87 s), fast profile with GPTQ and the NPU 2,900 (2.825 s,
+two runs 2.825 and 2.829 s). With the NPU a chunk of 8,192 tokens at 8K to 16K depth runs 2,500
+tok/s and at 16K to 24K depth 2,135. Plain greedy decode: 38.5 tok/s on a short prompt and 34.4
+at 8.8K depth (harness), 39 to 40 tok/s over HTTP; two simultaneous requests use the shared
+`batched-w2` plan at about 27 tok/s each. Depths beyond 24K and speculative decode have not been
+measured for this model.

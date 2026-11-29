@@ -126,3 +126,27 @@ extra row (each row streams about eight more experts), so the step is bound by e
 small. Sampled requests use the same sample-and-compare verification as DSpark. Exact speculative sampling with the
 drafter's own candidate distribution was tried and decoded slower (54.6 against 60.7 on code). The 2,048-token window
 loses to DSpark's full-context layer on text that repeats from far back.
+
+## Inkling 2 Mini 3D Coder
+
+`ccore/Inkling-2-Mini-3D-Coder` Q4_K_M (`general.architecture = inkling2_loop`, 24 physical
+blocks with `loop.count = 3`, same sizes as Inkling 2 Mini) is served by the same engine. Its
+tensors are Q4_K (dense, gate/up experts), Q6_K (half of attn_v, output), Q5_0 and Q8_0 (down
+experts), so the loader converts them when the model loads:
+
+- dense projections and the output matrix become the engine's Q8 rows (the quantized values
+  are first dequantized and re-rounded per 32 elements, error about 1e-4 of the largest weight);
+- routed experts become NVFP4 with a per-expert scale written by the loader (each expert is
+  normalized to a largest value of 48 so the UE4M3 block scales stay in range);
+- projections with at most 512 rows (rel, sink, conv taps) become F32;
+- the token embedding stays Q4_K and is read by its own kernel.
+
+Everything else is shared with Inkling 2 Mini: the int4 fast profile (`INKLING_IU4=2
+INKLING_F16_BLOCKS=1`), the NPU banks (`INKLING_NPU=1 INKLING_NPU_M=4096`), graph decode and
+`JOBS=2` batched decode. The Mini drafters were not trained for these weights, so decode is
+plain. `GUFO_MODEL=inkling-coder` in `run-gufo.sh` starts it with GPTQ artifacts built for this
+file (`INKLING_GPTQ_DIR=/mnt/raid0/gptq-art-3d`, `INKLING_GPTQ_PARTS=1`); the artifacts come from
+`INKLING_GPTQ_CAPTURE=<layers> gufo_inkling_gpu_check <gguf> --gptq <text> 48 4096 <dir>` (four
+passes of six layers, about 13 minutes). `INKLING_EXACT_GGML=1` keeps the file's own quantized
+tensors and runs them through the generic quantized GEMMs, which is slow and decode-only; it is
+the reference for the KL numbers.

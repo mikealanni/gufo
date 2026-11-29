@@ -18,15 +18,24 @@
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/hip/weight_upload.hpp"
+#include "src/core/quant/ggml_dequant.hpp"
 #include "src/models/inkling/gpu/gptq.hpp"
 #include "src/models/inkling/gpu/iu4_experts.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 
 namespace gufo::models::inkling::gpu {
 namespace {
 
 using gufo::core::GgmlType;
+
+std::string CtrlBase(const Config& config, std::uint32_t phys,
+                     const char* group) {
+  const std::string g(group);
+  return "blk." + std::to_string(phys) + ".loop_" +
+         (config.loop_arch ? g + "_ctrl_" : g + "_");
+}
 
 constexpr int kThreads = 128;
 constexpr int kTokenTile = 8;
@@ -54,6 +63,7 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBf16 = 1;
 constexpr int kTypeQ8 = 2;
 constexpr int kTypeNvfp4 = 3;
+constexpr int kTypeGgml = 4;
 
 #define HIP_OK(expr)                                             \
   do {                                                           \
@@ -513,6 +523,50 @@ __global__ void EmbedQ8(const unsigned char* table, std::size_t row_bytes,
   }
 }
 
+__device__ __forceinline__ float Q4KValue(const unsigned char* b, int i) {
+  const float d = __half2float(*reinterpret_cast<const __half*>(b));
+  const float dmin = __half2float(*reinterpret_cast<const __half*>(b + 2));
+  const unsigned char* sc = b + 4;
+  const unsigned char* qs = b + 16;
+  const int group = i >> 5;
+  const int lane = i & 31;
+  unsigned char scale = 0;
+  unsigned char minimum = 0;
+  if (group < 4) {
+    scale = sc[group] & 0x3FU;
+    minimum = sc[group + 4] & 0x3FU;
+  } else {
+    scale = (sc[group + 4] & 0x0FU) | ((sc[group - 4] >> 6U) << 4U);
+    minimum = (sc[group + 4] >> 4U) | ((sc[group] >> 6U) << 4U);
+  }
+  const unsigned char packed = qs[(group / 2) * 32 + lane];
+  const int quant = (group & 1) != 0 ? packed >> 4U : packed & 0x0FU;
+  return d * static_cast<float>(scale) * static_cast<float>(quant) -
+         dmin * static_cast<float>(minimum);
+}
+
+__global__ void EmbedQ4K(const unsigned char* table, std::size_t row_bytes,
+                         const int* tokens, float* out, int h) {
+  const unsigned char* row =
+      table + static_cast<std::size_t>(tokens[blockIdx.x]) * row_bytes;
+  for (int c = threadIdx.x; c < h; c += blockDim.x) {
+    out[static_cast<std::size_t>(blockIdx.x) * h + c] =
+        Q4KValue(row + (c / 256) * 144, c % 256);
+  }
+}
+
+inline void EmbedRows(const void* table, int type, int gtype,
+                      std::size_t row_bytes, const int* tokens, float* out,
+                      int n, int h, hipStream_t stream) {
+  const auto* bytes = static_cast<const unsigned char*>(table);
+  if (type == kTypeQ8)
+    EmbedQ8<<<n, 256, 0, stream>>>(bytes, row_bytes, tokens, out, h);
+  else if (type == kTypeGgml && gtype == static_cast<int>(GgmlType::kQ4_K))
+    EmbedQ4K<<<n, 256, 0, stream>>>(bytes, row_bytes, tokens, out, h);
+  else
+    std::abort();
+}
+
 // out[row] = rms(in[row]) * w ; rows of `dim`, strided.
 __global__ void Rms(const float* in, const float* w, float* out, int dim,
                     std::size_t ld_in, std::size_t ld_out, float eps,
@@ -635,9 +689,10 @@ __global__ void ClipMulti(ClipJobs jobs) {
   float f = fminf(1.0F, J.threshold / (sqrtf(s) + 1e-6F));
   if (J.tau_pos != nullptr) {
     const int token = b / J.rows_per_token;
-    f *= 1.0F + J.tau_alpha *
-                    logf(fmaxf(1.0F, static_cast<float>(*J.tau_pos + token + 1) /
-                                         J.tau_floor));
+    f *=
+        1.0F + J.tau_alpha *
+                   logf(fmaxf(1.0F, static_cast<float>(*J.tau_pos + token + 1) /
+                                        J.tau_floor));
   }
   for (int i = threadIdx.x; i < J.dim; i += blockDim.x)
     p[i] *= f;
@@ -728,9 +783,9 @@ __global__ void TauScale(float* x, int per_token, const int* pos0,
 }
 
 __device__ __forceinline__ void ConvOne(const float* cur, const float* w,
-                                         const float* dyn, int heads,
-                                         float* hist, float* out, int ch, int n,
-                                         const float* add, float* win, int c) {
+                                        const float* dyn, int heads,
+                                        float* hist, float* out, int ch, int n,
+                                        const float* add, float* win, int c) {
   const int per = dyn != nullptr ? ch / heads : ch;
   const float norm =
       rsqrtf(static_cast<float>((dyn != nullptr ? 2 : 1) * kConvTaps + 1));
@@ -2710,10 +2765,30 @@ __device__ float Fp4Value(int nib) {
 
 // Q8 rows (repacked: [qs cols][fp16 scales cols/32]) -> NVFP4 rows (repacked:
 // [nibbles cols/2][ue4m3 scales cols/16]); one 16-element group per thread
+__global__ void ExpertAmax(const unsigned char* q8, std::size_t stride,
+                           int cols, int rows_per_expert, int* amax_bits) {
+  const unsigned char* in = q8 + static_cast<std::size_t>(blockIdx.x) * stride;
+  float m = 0.0F;
+  for (int b = threadIdx.x; b < cols / 32; b += blockDim.x) {
+    const float d =
+        __half2float(*reinterpret_cast<const __half*>(in + cols + b * 2));
+    int qm = 0;
+    for (int i = 0; i < 32; ++i)
+      qm = max(qm,
+               abs(static_cast<int>(static_cast<signed char>(in[b * 32 + i]))));
+    m = fmaxf(m, d * static_cast<float>(qm));
+  }
+  atomicMax(&amax_bits[blockIdx.x / rows_per_expert], __float_as_int(m));
+}
+
 __global__ void Q8ToNvfp4(const unsigned char* src, std::size_t src_stride,
                           unsigned char* dst, std::size_t dst_stride, int cols,
-                          const int* ids = nullptr) {
+                          const int* ids = nullptr,
+                          const float* inv_scale = nullptr,
+                          int rows_per_expert = 1) {
   const std::size_t srow = ids != nullptr ? ids[blockIdx.x] : blockIdx.x;
+  const float inv =
+      inv_scale != nullptr ? inv_scale[blockIdx.x / rows_per_expert] : 1.0F;
   const unsigned char* in = src + srow * src_stride;
   unsigned char* out = dst + static_cast<std::size_t>(blockIdx.x) * dst_stride;
   for (int gidx = threadIdx.x; gidx < cols / 16; gidx += blockDim.x) {
@@ -2722,8 +2797,8 @@ __global__ void Q8ToNvfp4(const unsigned char* src, std::size_t src_stride,
         *reinterpret_cast<const __half*>(in + cols + (gidx / 2) * 2));
     float amax = 0.0F;
     for (int i = 0; i < 16; ++i) {
-      x[i] =
-          d * static_cast<float>(static_cast<signed char>(in[gidx * 16 + i]));
+      x[i] = inv * d *
+             static_cast<float>(static_cast<signed char>(in[gidx * 16 + i]));
       amax = fmaxf(amax, fabsf(x[i]));
     }
     int best_code = 0;
@@ -2766,6 +2841,81 @@ __global__ void Q8ToNvfp4(const unsigned char* src, std::size_t src_stride,
   }
 }
 
+__device__ __forceinline__ float GgmlElem(int gtype, const unsigned char* row,
+                                          int idx) {
+  if (gtype == static_cast<int>(GgmlType::kQ4_K))
+    return Q4KValue(row + (idx / 256) * 144, idx % 256);
+  if (gtype == static_cast<int>(GgmlType::kQ5_0)) {
+    const unsigned char* b = row + (idx / 32) * 22;
+    const float d = __half2float(*reinterpret_cast<const __half*>(b));
+    const int i = idx % 32;
+    unsigned int qh = 0;
+    for (int k = 0; k < 4; ++k)
+      qh |= static_cast<unsigned int>(b[2 + k]) << (8 * k);
+    const int q = i < 16 ? (b[6 + i] & 0x0F) : (b[6 + i - 16] >> 4);
+    return d * static_cast<float>(
+                   static_cast<int>(q | (((qh >> i) & 1U) << 4)) - 16);
+  }
+  // Q6_K
+  const unsigned char* b = row + (idx / 256) * 210;
+  const unsigned char* ql = b;
+  const unsigned char* qh = b + 128;
+  const signed char* sc = reinterpret_cast<const signed char*>(b + 192);
+  const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+  const int r = idx % 256;
+  const int half = r / 128;
+  const int rr = r % 128;
+  const int part = rr / 32;
+  const int l = rr % 32;
+  const unsigned char* qlh = ql + half * 64;
+  const unsigned char* qhh = qh + half * 32;
+  int q = 0;
+  if (part == 0)
+    q = (qlh[l] & 0x0F) | (((qhh[l] >> 0) & 3) << 4);
+  else if (part == 1)
+    q = (qlh[l + 32] & 0x0F) | (((qhh[l] >> 2) & 3) << 4);
+  else if (part == 2)
+    q = (qlh[l] >> 4) | (((qhh[l] >> 4) & 3) << 4);
+  else
+    q = (qlh[l + 32] >> 4) | (((qhh[l] >> 6) & 3) << 4);
+  return d * static_cast<float>(sc[half * 8 + l / 16 + part * 2]) *
+         static_cast<float>(q - 32);
+}
+
+// one row per block: any supported GGML row -> Q8_0 blocks (34 B each)
+__global__ void GgmlToQ80(const unsigned char* src, std::size_t src_stride,
+                          unsigned char* dst, int cols, int gtype) {
+  const unsigned char* in =
+      src + static_cast<std::size_t>(blockIdx.x) * src_stride;
+  unsigned char* out = dst + static_cast<std::size_t>(blockIdx.x) *
+                                 static_cast<std::size_t>(cols / 32) * 34;
+  for (int b = threadIdx.x; b < cols / 32; b += blockDim.x) {
+    float v[32];
+    float amax = 0.0F;
+    for (int i = 0; i < 32; ++i) {
+      v[i] = GgmlElem(gtype, in, b * 32 + i);
+      amax = fmaxf(amax, fabsf(v[i]));
+    }
+    const __half dh = __float2half(amax / 127.0F);
+    const float d = __half2float(dh);
+    *reinterpret_cast<__half*>(out + b * 34) = dh;
+    for (int i = 0; i < 32; ++i) {
+      const int q = d > 0.0F ? static_cast<int>(rintf(v[i] / d)) : 0;
+      out[b * 34 + 2 + i] = static_cast<unsigned char>(
+          static_cast<signed char>(max(-127, min(127, q))));
+    }
+  }
+}
+
+__global__ void GgmlToF32(const unsigned char* src, std::size_t src_stride,
+                          float* dst, int cols, int gtype) {
+  const unsigned char* in =
+      src + static_cast<std::size_t>(blockIdx.x) * src_stride;
+  for (int i = threadIdx.x; i < cols; i += blockDim.x)
+    dst[static_cast<std::size_t>(blockIdx.x) * cols + i] =
+        GgmlElem(gtype, in, i);
+}
+
 __global__ void RepackRows(const unsigned char* src, std::size_t src_stride,
                            unsigned char* dst, std::size_t dst_stride, int cols,
                            bool nvfp4) {
@@ -2794,6 +2944,7 @@ __global__ void RepackRows(const unsigned char* src, std::size_t src_stride,
 struct Tensor {
   void* dev{nullptr};
   int type{kTypeF32};
+  int gtype{-1};  // raw GGML type when the bytes stay in their file layout
   std::uint64_t cols{0};
   std::uint64_t rows{0};
   std::size_t row_bytes{0};
@@ -2880,10 +3031,13 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
   if (!cfg)
     return nullptr;
   auto state = std::make_shared<ModelState>();
+  if (cfg->loop_arch && qfn_mmq_init(0) != 0) {
+    if (error != nullptr)
+      *error = "qfn_mmq_init failed";
+    return nullptr;
+  }
   state->config = *cfg;
-  state->n_phys =
-      cfg->num_layers -
-      (cfg->loop_num_loops - 1) * (cfg->loop_core_end - cfg->loop_core_start);
+  state->n_phys = cfg->num_physical_layers;
   hipStream_t npu_stream = nullptr;
   if (const char* dir = std::getenv("GUFO_NPU_DIR");
       dir != nullptr && std::getenv("INKLING_NPU") != nullptr) {
@@ -2972,6 +3126,23 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
       case GgmlType::kQ8_0:
         t.type = kTypeQ8;
         break;
+      case GgmlType::kQ4_K:
+      case GgmlType::kQ5_K:
+      case GgmlType::kQ6_K:
+      case GgmlType::kQ5_0:
+        if (!cfg->loop_arch) {
+          if (error != nullptr)
+            *error = "unsupported tensor type in " + std::string(info.name);
+          return nullptr;
+        }
+        if (info.name == "token_embd.weight") {
+          t.type = kTypeGgml;
+          t.gtype = static_cast<int>(info.type);
+        } else {
+          t.type = kTypeQ8;
+          t.gtype = static_cast<int>(info.type);
+        }
+        break;
       case GgmlType::kNVFP4:
         t.type = kTypeNvfp4;
         break;
@@ -2980,6 +3151,13 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
           *error = "unsupported tensor type in " + std::string(info.name);
         return nullptr;
     }
+    if (cfg->loop_arch && std::getenv("INKLING_EXACT_GGML") != nullptr &&
+        (info.type == GgmlType::kQ4_K || info.type == GgmlType::kQ5_K ||
+         info.type == GgmlType::kQ6_K || info.type == GgmlType::kQ5_0 ||
+         info.type == GgmlType::kQ8_0)) {
+      t.type = kTypeGgml;
+      t.gtype = static_cast<int>(info.type);
+    }
     t.cols = info.dimensions[0];
     t.rows = 1;
     for (std::size_t d = 1; d < info.dimensions.size(); ++d)
@@ -2987,10 +3165,45 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
     t.row_bytes = info.size_bytes / t.rows;
     const bool repack = (t.type == kTypeQ8 || t.type == kTypeNvfp4) &&
                         info.name != "token_embd.weight";
+    if (repack && t.gtype >= 0 && t.rows <= 512) {
+      // small projections stay F32, like the original artifact's
+      void* raw = nullptr;
+      HIP_OK(hipMalloc(&raw, info.size_bytes));
+      HIP_OK(upload(info, raw));
+      HIP_OK(hipMalloc(&t.dev, t.rows * t.cols * 4));
+      GgmlToF32<<<static_cast<unsigned>(t.rows), 128>>>(
+          static_cast<const unsigned char*>(raw), t.row_bytes,
+          static_cast<float*>(t.dev), static_cast<int>(t.cols), t.gtype);
+      HIP_OK(hipDeviceSynchronize());
+      HIP_OK(hipFree(raw));
+      t.type = kTypeF32;
+      t.gtype = -1;
+      t.row_bytes = t.cols * 4;
+      state->allocations.push_back(t.dev);
+      state->resident_bytes += t.rows * t.cols * 4;
+      state->tensors.emplace(std::string(info.name), t);
+      continue;
+    }
     if (repack) {
       void* tmp = nullptr;
+      std::size_t src_bytes = info.size_bytes;
       HIP_OK(hipMalloc(&tmp, info.size_bytes));
       HIP_OK(upload(info, tmp));
+      if (t.gtype >= 0) {
+        // lossy load-time conversion to the engine's Q8 / NVFP4 formats
+        const std::size_t q8_row = (t.cols / 32) * 34;
+        void* q8 = nullptr;
+        HIP_OK(hipMalloc(&q8, q8_row * t.rows));
+        GgmlToQ80<<<static_cast<unsigned>(t.rows), 128>>>(
+            static_cast<const unsigned char*>(tmp), t.row_bytes,
+            static_cast<unsigned char*>(q8), static_cast<int>(t.cols), t.gtype);
+        HIP_OK(hipDeviceSynchronize());
+        HIP_OK(hipFree(tmp));
+        tmp = q8;
+        t.row_bytes = q8_row;
+        src_bytes = q8_row * t.rows;
+        t.gtype = -1;
+      }
       if (state->npu && t.type == kTypeQ8 && t.cols == cfg->hidden_size &&
           npu_name(info.name)) {
         std::vector<int> ids;
@@ -3020,8 +3233,7 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
         void* padded = nullptr;
         HIP_OK(hipMalloc(&padded, rows_pad * t.row_bytes));
         HIP_OK(hipMemset(padded, 0, rows_pad * t.row_bytes));
-        HIP_OK(
-            hipMemcpy(padded, tmp, info.size_bytes, hipMemcpyDeviceToDevice));
+        HIP_OK(hipMemcpy(padded, tmp, src_bytes, hipMemcpyDeviceToDevice));
         std::vector<int> ids;
         for (std::uint64_t r0 = 0; r0 < rows_pad; r0 += kNpuSlice) {
           const int id = state->npu->NewBuffer(state->npu->BBytes(3072), error);
@@ -3061,9 +3273,53 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
         void* nv = nullptr;
         HIP_OK(hipMalloc(&nv, nstride * t.rows));
         HIP_OK(hipMemset(nv, 0, nstride * t.rows));
+        float* inv_dev = nullptr;
+        int rpe = 1;
+        if (cfg->loop_arch) {
+          // no per-expert scale tensor in this artifact: normalize each
+          // expert so its UE4M3 block scales stay in the normal range
+          const int ne = static_cast<int>(cfg->expert_count);
+          rpe = static_cast<int>(t.rows) / ne;
+          int* bits = nullptr;
+          HIP_OK(hipMalloc(&bits, ne * sizeof(int)));
+          HIP_OK(hipMemset(bits, 0, ne * sizeof(int)));
+          ExpertAmax<<<static_cast<unsigned>(t.rows), 128>>>(
+              static_cast<const unsigned char*>(t.dev), stride,
+              static_cast<int>(t.cols), rpe, bits);
+          HIP_OK(hipDeviceSynchronize());
+          std::vector<int> hb(ne);
+          HIP_OK(hipMemcpy(hb.data(), bits, ne * sizeof(int),
+                           hipMemcpyDeviceToHost));
+          HIP_OK(hipFree(bits));
+          constexpr float kNormalizedMax = 48.0F;
+          std::vector<float> sc(ne), inv(ne);
+          for (int e = 0; e < ne; ++e) {
+            float am;
+            std::memcpy(&am, &hb[e], 4);
+            sc[e] = am > 0.0F ? am / kNormalizedMax : 1.0F;
+            inv[e] = 1.0F / sc[e];
+          }
+          HIP_OK(hipMalloc(&inv_dev, ne * sizeof(float)));
+          HIP_OK(hipMemcpy(inv_dev, inv.data(), ne * sizeof(float),
+                           hipMemcpyHostToDevice));
+          Tensor st;
+          st.type = kTypeF32;
+          st.cols = ne;
+          st.rows = 1;
+          st.row_bytes = ne * sizeof(float);
+          HIP_OK(hipMalloc(&st.dev, st.row_bytes));
+          HIP_OK(hipMemcpy(st.dev, sc.data(), st.row_bytes,
+                           hipMemcpyHostToDevice));
+          state->allocations.push_back(st.dev);
+          std::string sname(info.name);
+          sname.replace(sname.size() - 7, 7, ".scale");
+          state->tensors.emplace(sname, st);
+          state->allocations.push_back(inv_dev);
+        }
         Q8ToNvfp4<<<static_cast<unsigned>(t.rows), 128>>>(
             static_cast<const unsigned char*>(t.dev), stride,
-            static_cast<unsigned char*>(nv), nstride, static_cast<int>(t.cols));
+            static_cast<unsigned char*>(nv), nstride, static_cast<int>(t.cols),
+            nullptr, inv_dev, rpe);
         HIP_OK(hipDeviceSynchronize());
         HIP_OK(hipFree(t.dev));
         t.dev = nv;
@@ -3116,7 +3372,20 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
       }
     }
   }
-  {
+  if (cfg->loop_arch) {
+    const std::uint32_t start = cfg->loop_core_start;
+    const std::uint32_t ncc = cfg->loop_core_end - start;
+    const std::size_t hb = static_cast<std::size_t>(cfg->hidden_size) * 4;
+    HIP_OK(hipMalloc(&state->mq_table, ncc * 4 * hb));
+    state->allocations.push_back(state->mq_table);
+    char* dst = reinterpret_cast<char*>(state->mq_table);
+    for (std::uint32_t c = 0; c < ncc; ++c) {
+      const Tensor& q = state->T("blk." + std::to_string(start + c) +
+                                 ".loop_msg_query.weight");
+      HIP_OK(hipMemcpy(dst + static_cast<std::size_t>(c) * 4 * hb, q.dev,
+                       4 * hb, hipMemcpyDeviceToDevice));
+    }
+  } else {
     const Tensor& res = state->T("loop_res_query.weight");
     const Tensor& kv = state->T("loop_kv_res_query.weight");
     const std::size_t hb = res.cols * 4;
@@ -3127,8 +3396,8 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
     const char* r = static_cast<const char*>(res.dev);
     const char* k = static_cast<const char*>(kv.dev);
     for (std::size_t c = 0; c < ncc; ++c) {
-      const std::size_t src[4][2] = {{0, 2 * c}, {1, 2 * c}, {1, 2 * c + 1},
-                                     {0, 2 * c + 1}};
+      const std::size_t src[4][2] = {
+          {0, 2 * c}, {1, 2 * c}, {1, 2 * c + 1}, {0, 2 * c + 1}};
       for (int j = 0; j < 4; ++j)
         HIP_OK(hipMemcpy(dst + (c * 4 + j) * hb,
                          (src[j][0] == 0 ? r : k) + src[j][1] * hb, hb,
@@ -4017,9 +4286,9 @@ struct Session::Impl : Scratch {
   bool no_dp4{std::getenv("INKLING_NO_DP4") != nullptr};
   // ---- batched decode: while set, row b of the forward belongs to brow[b]
   // (brow[0] is this session, whose scratch carries the batch)
-  std::vector<Impl*> brow;       // sessions taking part, row groups in order
-  std::vector<int> brow_off;     // first scratch row of each group
-  std::vector<int> brow_n;       // rows in each group
+  std::vector<Impl*> brow;    // sessions taking part, row groups in order
+  std::vector<int> brow_off;  // first scratch row of each group
+  std::vector<int> brow_n;    // rows in each group
   [[nodiscard]] bool Batched() const noexcept { return !brow.empty(); }
   [[nodiscard]] int GroupCount() const noexcept {
     return static_cast<int>(brow.size());
@@ -4324,10 +4593,46 @@ struct Session::Impl : Scratch {
     }
     return true;
   }
+  void GgmlDense(const Tensor& w, const float* xin, std::size_t ldx,
+                 float* yout, std::size_t ldy, int n, int nrows) {
+    const int cols = static_cast<int>(w.cols);
+    const float* src = xin;
+    if (ldx != static_cast<std::size_t>(cols)) {
+      float* packed = static_cast<float*>(
+          AllocLazy(static_cast<std::size_t>(n) * cols * 4));
+      HIP_OK(hipMemcpy2DAsync(packed, cols * 4, xin, ldx * 4, cols * 4, n,
+                              hipMemcpyDeviceToDevice, stream));
+      src = packed;
+    }
+    float* dst = yout;
+    const bool strided = ldy != static_cast<std::size_t>(nrows);
+    if (strided)
+      dst = static_cast<float*>(
+          AllocLazy(static_cast<std::size_t>(n) * nrows * 4));
+    int ok = -1;
+    if (n <= 8 && w.gtype != static_cast<int>(GgmlType::kQ5_0))
+      ok = qfn_mmq_dense_vec(w.gtype, w.dev, src, dst, nrows, cols, n, stream);
+    else
+      ok = qfn_mmq_dense_q(w.gtype, w.dev, src, dst, nrows, n, cols, stream);
+    if (ok != 0) {
+      std::fprintf(stderr, "inkling: quantized dense projection failed (%d)\n",
+                   ok);
+      std::abort();
+    }
+    if (strided)
+      HIP_OK(hipMemcpy2DAsync(yout, ldy * 4, dst,
+                              static_cast<std::size_t>(nrows) * 4,
+                              static_cast<std::size_t>(nrows) * 4, n,
+                              hipMemcpyDeviceToDevice, stream));
+  }
   void Dense(const Tensor& w, const float* xin, std::size_t ldx, float* yout,
              std::size_t ldy, int n, int rows = -1,
              const __half* xhin = nullptr) {
     const int nrows = rows < 0 ? static_cast<int>(w.rows) : rows;
+    if (w.type == kTypeGgml) {
+      GgmlDense(w, xin, ldx, yout, ldy, n, nrows);
+      return;
+    }
     // A batch of sessions with 9..31 rows would fall to the float kernel
     // below, while each session's own verify (<= 8 rows) takes the int8 path.
     // The int8 rows are independent of how they are grouped, so chunk the
@@ -4554,40 +4859,41 @@ struct Session::Impl : Scratch {
   void ControlLaunch(const CtlBatch& cb, int groups, bool half_w, int n) {
     const int h = static_cast<int>(m->config.hidden_size);
     if (half_w) {
-      ControlLow<true><<<dim3(n, kControlRank / kControlWaves, groups),
-                         kControlWaves * 32, 0, stream>>>(cb, h,
-                                                          m->config.rms_eps);
+      ControlLow<true>
+          <<<dim3(n, kControlRank / kControlWaves, groups), kControlWaves * 32,
+             0, stream>>>(cb, h, m->config.rms_eps);
       ControlApply<true>
           <<<dim3(n, (h + 255) / 256, groups), 256, 0, stream>>>(cb, h);
     } else {
-      ControlLow<false><<<dim3(n, kControlRank / kControlWaves, groups),
-                          kControlWaves * 32, 0, stream>>>(cb, h,
-                                                           m->config.rms_eps);
+      ControlLow<false>
+          <<<dim3(n, kControlRank / kControlWaves, groups), kControlWaves * 32,
+             0, stream>>>(cb, h, m->config.rms_eps);
       ControlApply<false>
           <<<dim3(n, (h + 255) / 256, groups), 256, 0, stream>>>(cb, h);
     }
   }
   // the three attention-input controllers of a visit in one launch pair;
   // false when the small-batch half-weight path does not apply
-  bool ControlStep3(float* const cur_[3], const float* msgs3, std::uint32_t phys,
-                    int n) {
-    static const char* const kGroup[3] = {"attn", "k", "v"};
+  bool ControlStep3(float* const cur_[3], const float* msgs3,
+                    std::uint32_t phys, int n) {
+    const char* group[3] = {"attn", "k", "v"};
+    if (m->config.loop_arch)
+      group[0] = "q";
     if (n >= kWmmaMinTokens || m->config.loop_gate_rank != kControlRank)
       return false;
     CtlBatch cb{};
     for (int j = 0; j < 3; ++j) {
-      const std::string fb =
-          "blk." + std::to_string(phys) + ".loop_" + kGroup[j] + "_";
+      const std::string fb = CtrlBase(m->config, phys, group[j]);
       if (m->tensors.count(fb + "down.weight.h") == 0)
         return false;
       cb.cur[j] = cur_[j];
-      cb.msg[j] = msgs3 + static_cast<std::size_t>(j) * n *
-                              m->config.hidden_size;
+      cb.msg[j] =
+          msgs3 + static_cast<std::size_t>(j) * n * m->config.hidden_size;
       cb.down[j] = m->T(fb + "down.weight.h").dev;
       cb.gain[j] = m->T(fb + "gain.weight.h").dev;
       cb.forget[j] = m->T(fb + "forget.weight.h").dev;
-      cb.low[j] = low + static_cast<std::size_t>(j) * kMaxVerifyRows *
-                            kControlRank;
+      cb.low[j] =
+          low + static_cast<std::size_t>(j) * kMaxVerifyRows * kControlRank;
     }
     ControlLaunch(cb, 3, true, n);
     return true;
@@ -4597,8 +4903,7 @@ struct Session::Impl : Scratch {
     const int h = static_cast<int>(m->config.hidden_size);
     const bool big = n >= kWmmaMinTokens;
     if (!big && m->config.loop_gate_rank == kControlRank) {
-      const std::string fb =
-          "blk." + std::to_string(phys) + ".loop_" + group + "_";
+      const std::string fb = CtrlBase(m->config, phys, group);
       static const bool ctl_half = std::getenv("INKLING_CTL_HALF") == nullptr ||
                                    std::getenv("INKLING_CTL_HALF")[0] != '0';
       const bool half_w =
@@ -4617,8 +4922,7 @@ struct Session::Impl : Scratch {
             big ? cath : nullptr);
     RmsRows(message, nullptr, big ? nullptr : cat + h, n, h, h, 2 * h,
             big ? cath + h : nullptr);
-    const std::string base =
-        "blk." + std::to_string(phys) + ".loop_" + group + "_";
+    const std::string base = CtrlBase(m->config, phys, group);
     Dense(m->T(base + "down.weight"), cat, 2 * h, low, m->config.loop_gate_rank,
           n, -1, big ? cath : nullptr);
     if (big && m->config.loop_gate_rank == kControlRank && h % kTileN == 0) {
@@ -4693,8 +4997,8 @@ struct Session::Impl : Scratch {
     const float tau_floor = static_cast<float>(c.log_scale_floor);
     if (swa || !Batched()) {
       Clip<<<n * heads, 128, 0, stream>>>(x, scale, heads, dim, thr,
-                                         swa ? nullptr : d_pos, heads,
-                                         tau_floor, c.log_scale_alpha);
+                                          swa ? nullptr : d_pos, heads,
+                                          tau_floor, c.log_scale_alpha);
       return;
     }
     for (int g = 0; g < GroupCount(); ++g) {
@@ -4822,13 +5126,15 @@ struct Session::Impl : Scratch {
         }
       }
       if (msgs_ != nullptr) {
-        static const char* const kGroup[3] = {"attn", "k", "v"};
+        const char* group[3] = {"attn", "k", "v"};
+        if (m->config.loop_arch)
+          group[0] = "q";
         static const bool ctl3 = std::getenv("INKLING_CTL_BATCH") == nullptr ||
                                  std::getenv("INKLING_CTL_BATCH")[0] != '0';
         const bool distinct = inp[0] != inp[1] && inp[1] != inp[2];
         if (!(ctl3 && distinct && ControlStep3(inp, msgs_, p, n)))
           for (int j = 0; j < 3; ++j)
-            ControlStep(inp[j], msgs_ + j * nh_, p, kGroup[j], n);
+            ControlStep(inp[j], msgs_ + j * nh_, p, group[j], n);
       }
       if (swa) {
         const float* w =
@@ -5158,8 +5464,8 @@ struct Session::Impl : Scratch {
     float* const att_ = att + qo;
     const float* const k_ = k + static_cast<std::size_t>(row) * nkv * hd;
     const float* const vt_ = L.vtmp + static_cast<std::size_t>(row) * nkv * hd;
-    StoreKv<<<n, 256, 0, stream>>>(k_, vt_, sl.k, sl.v, nkv * hd, pos0,
-                                   sl.ring, sl.vblocks);
+    StoreKv<<<n, 256, 0, stream>>>(k_, vt_, sl.k, sl.v, nkv * hd, pos0, sl.ring,
+                                   sl.vblocks);
     DumpAttn(p, n, q, r, sink, sl);
     AttnArgs aa{nh,
                 nkv,
@@ -5196,15 +5502,16 @@ struct Session::Impl : Scratch {
                 : std::max(1, static_cast<int>((sctx + pk_keys - 1) / pk_keys));
         FlashRel<kPackWaves>
             <<<dim3(1, nkv, pk_split), kPackWaves * 32, 0, stream>>>(
-                pa, q_, r_, sink_, sl.k, sl.v, bias_w, att_, n, pk_split, pk_keys,
-                split_m, split_l, split_o, nullptr, nullptr, 0);
+                pa, q_, r_, sink_, sl.k, sl.v, bias_w, att_, n, pk_split,
+                pk_keys, split_m, split_l, split_o, nullptr, nullptr, 0);
         if (pk_split > 1)
           FlashCombine<<<dim3(n, nh), 128, 0, stream>>>(
               split_m, split_l, split_o, att_, nh, pk_split);
       } else if (n == 1 && !sparse_now && nh / nkv <= kDecMaxGh) {
         const int nsd = (span + kDecKeys - 1) / kDecKeys;
         DecodeAttn<<<dim3(nsd, nkv), kDecThreads, 0, stream>>>(
-            aa, q_, r_, sink_, sl.k, sl.v, bias_w, split_m, split_l, split_o, nsd);
+            aa, q_, r_, sink_, sl.k, sl.v, bias_w, split_m, split_l, split_o,
+            nsd);
         FlashCombine<<<dim3(1, nh), 128, 0, stream>>>(split_m, split_l, split_o,
                                                       att_, nh, nsd);
       } else if (sparse_now) {
@@ -5221,13 +5528,15 @@ struct Session::Impl : Scratch {
           pa.pack = gh;
           FlashRel<kPackWaves>
               <<<dim3(1, nkv, nsp), kPackWaves * 32, 0, stream>>>(
-                  pa, q_, r_, sink_, sl.k, sl.v, bias_w, att_, n, nsp, kSplitKeys,
-                  split_m, split_l, split_o, blist, bcount, kListCap);
+                  pa, q_, r_, sink_, sl.k, sl.v, bias_w, att_, n, nsp,
+                  kSplitKeys, split_m, split_l, split_o, blist, bcount,
+                  kListCap);
         } else if (n < kWmmaMinTokens) {
           FlashRel<kPackWaves>
               <<<dim3(1, nh, nsp), kPackWaves * 32, 0, stream>>>(
-                  aa, q_, r_, sink_, sl.k, sl.v, bias_w, att_, n, nsp, kSplitKeys,
-                  split_m, split_l, split_o, blist, bcount, kListCap);
+                  aa, q_, r_, sink_, sl.k, sl.v, bias_w, att_, n, nsp,
+                  kSplitKeys, split_m, split_l, split_o, blist, bcount,
+                  kListCap);
         } else {
           FlashRel<8><<<dim3((n + kFlashQ - 1) / kFlashQ, nh, nsp),
                         kFlashThreads, 0, stream>>>(
@@ -5303,15 +5612,15 @@ struct Session::Impl : Scratch {
                    Hist::kK, k, nkv * hd, n);
       ConvolveSlot(v, m->T(m->P(p, "attn_v_conv.weight")), L.dv, nkv, L.slot,
                    Hist::kV, vtmp, nkv * hd, n);
-      ClipTau(q,
-              static_cast<const float*>(m->T(m->P(p, "attn_q_clip.weight")).dev),
-              nh, hd, c.qk_clip, swa, n);
+      ClipTau(
+          q, static_cast<const float*>(m->T(m->P(p, "attn_q_clip.weight")).dev),
+          nh, hd, c.qk_clip, swa, n);
       Clip<<<n * nkv, 128, 0, stream>>>(k, nullptr, 1, hd, c.qk_clip);
       RmsRows(vtmp, nullptr, vtmp, n * nkv, hd, hd, hd);
-      ClipTau(r,
-              static_cast<const float*>(
-                  m->T(m->P(p, "attn_rel_clip.weight")).dev),
-              nh, nrel, c.relative_clip, swa, n);
+      ClipTau(
+          r,
+          static_cast<const float*>(m->T(m->P(p, "attn_rel_clip.weight")).dev),
+          nh, nrel, c.relative_clip, swa, n);
       for (int g = 0; g < GroupCount(); ++g)
         AttnCore(L, *brow[g], brow_off[g], brow_n[g]);
     } else {
@@ -5325,8 +5634,8 @@ struct Session::Impl : Scratch {
             static_cast<const float*>(m->T(m->P(p, "attn_v_conv.weight")).dev),
             L.dv, sl.hist_v, vtmp, nkv, ch, n);
       } else {
-        Convolve(tmp, m->T(m->P(p, "attn_k_conv.weight")), L.dk, nkv,
-                 sl.hist_k, k, nkv * hd, n);
+        Convolve(tmp, m->T(m->P(p, "attn_k_conv.weight")), L.dk, nkv, sl.hist_k,
+                 k, nkv * hd, n);
         Convolve(v, m->T(m->P(p, "attn_v_conv.weight")), L.dv, nkv, sl.hist_v,
                  vtmp, nkv * hd, n);
       }
@@ -5336,12 +5645,11 @@ struct Session::Impl : Scratch {
         ClipWave<<<(n * nh + 7) / 8, 256, 0, stream>>>(
             q,
             static_cast<const float*>(m->T(m->P(p, "attn_q_clip.weight")).dev),
-            nh, hd, c.qk_clip, tau_p, nh, tau_floor, c.log_scale_alpha,
-            n * nh);
+            nh, hd, c.qk_clip, tau_p, nh, tau_floor, c.log_scale_alpha, n * nh);
         ClipWave<<<(n * nkv + 7) / 8, 256, 0, stream>>>(
             k, nullptr, 1, hd, c.qk_clip, nullptr, 1, 1.0F, 0.0F, n * nkv);
-        RmsWave<<<(n * nkv + 7) / 8, 256, 0, stream>>>(vtmp, vtmp, hd,
-                                                       n * nkv, m->config.rms_eps);
+        RmsWave<<<(n * nkv + 7) / 8, 256, 0, stream>>>(vtmp, vtmp, hd, n * nkv,
+                                                       m->config.rms_eps);
         ClipWave<<<(n * nh + 7) / 8, 256, 0, stream>>>(
             r,
             static_cast<const float*>(
@@ -5350,19 +5658,19 @@ struct Session::Impl : Scratch {
             n * nh);
       } else {
         ClipJobs cj{};
-        cj.job[0] = {q,
-                     static_cast<const float*>(
-                         m->T(m->P(p, "attn_q_clip.weight")).dev),
-                     nh,
-                     hd,
-                     n * nh,
-                     nh,
-                     c.qk_clip,
-                     tau_floor,
-                     c.log_scale_alpha,
-                     tau_p};
-        cj.job[1] = {k,    nullptr, 1,    hd,   n * nkv,
-                     1,    c.qk_clip, 1.0F, 0.0F, nullptr};
+        cj.job[0] = {
+            q,
+            static_cast<const float*>(m->T(m->P(p, "attn_q_clip.weight")).dev),
+            nh,
+            hd,
+            n * nh,
+            nh,
+            c.qk_clip,
+            tau_floor,
+            c.log_scale_alpha,
+            tau_p};
+        cj.job[1] = {k, nullptr,   1,    hd,   n * nkv,
+                     1, c.qk_clip, 1.0F, 0.0F, nullptr};
         cj.job[2] = {r,
                      static_cast<const float*>(
                          m->T(m->P(p, "attn_rel_clip.weight")).dev),
@@ -5544,15 +5852,16 @@ struct Session::Impl : Scratch {
     } else {
       Mixer(blocks, ffn_inp, ffn_q, 1, n, x);
       if (msgs_ != nullptr)
-        ControlStep(x, msgs_ + 3 * nh_, p, "mlp", n);
+        ControlStep(x, msgs_ + 3 * nh_, p, m->config.loop_arch ? "ffn" : "mlp",
+                    n);
       RmsRows(x, ffn_w, x, n, h, h, h, big ? xhx : nullptr);
     }
     if (pf_on && L.vi + 1 < static_cast<int>(visit_slots.size()))
       Prefetch({&m->T(m->P(m->Phys(visit_slots[L.vi + 1]), "attn_q.weight"))},
                n);
     Moe(p, n, big ? xhx : nullptr);
-    ConvolveSlot(moe, m->T(m->P(p, "ffn_post_conv.weight")), nullptr, 1,
-                 L.slot, Hist::kFfn, cur, h, n, ffn_inp);
+    ConvolveSlot(moe, m->T(m->P(p, "ffn_post_conv.weight")), nullptr, 1, L.slot,
+                 Hist::kFfn, cur, h, n, ffn_inp);
   }
 
   // returns layer output in `cur`
@@ -5850,6 +6159,31 @@ struct Session::Impl : Scratch {
                                   m->T(m->P(p, "ffn_down_exps.scale")).dev)
                             : nullptr;
     const int items = n * nu;
+    const Tensor& wgu_q = m->T(m->P(p, "ffn_gate_up_exps.weight"));
+    if (wgu_q.type == kTypeGgml) {
+      const int mean = std::max(1, items / ne);
+      qfn_mmq_set_routed_max_expert_rows(mean);
+      int tile_cols = 16;
+      while (tile_cols < 80 && tile_cols < 2 * mean)
+        tile_cols += 16;
+      qfn_mmq_set_routed_tile_cols(tile_cols);
+      if (qfn_mmq_moe_q(wgu_q.gtype, wgu_q.dev, x, ids, gu, 2 * ff, h, n, ne,
+                        nu, stream) != 0) {
+        std::fprintf(stderr, "inkling: quantized gate/up failed\n");
+        std::abort();
+      }
+      Situ<<<items, 256, 0, stream>>>(gu, ids, nullptr, act, ff, c.situ_beta,
+                                      c.situ_linear_beta);
+      const Tensor& wdn_q = m->T(m->P(p, "ffn_down_exps.weight"));
+      if (qfn_mmq_moe_q(wdn_q.gtype, wdn_q.dev, act, ids, y, h, ff, items, ne,
+                        1, stream) != 0) {
+        std::fprintf(stderr, "inkling: quantized down failed\n");
+        std::abort();
+      }
+      Combine<<<dim3(n, (h + 255) / 256), 256, 0, stream>>>(y, wts, moe, nu, h,
+                                                            nullptr, nullptr);
+      return;
+    }
     if (n >= kWmmaMinTokens &&
         m->T(m->P(p, "ffn_gate_up_exps.weight")).type == kTypeNvfp4 &&
         std::getenv("INKLING_OWN_EXPERTS") == nullptr) {
@@ -6251,7 +6585,7 @@ struct Session::Impl : Scratch {
         WmmaGemm<kTypeQ8><<<g2, kWmmaThreads, 0, stream>>>(a2);
       }
       Combine<<<dim3(n, (h + 255) / 256), 256, 0, stream>>>(y, wts, moe, nu, h,
-                                                          nullptr, nullptr);
+                                                            nullptr, nullptr);
       return;
     }
     xrow = xrow_token;
@@ -6281,7 +6615,17 @@ struct Session::Impl : Scratch {
       HIP_OK(hipMemcpy(d_pos, &pos, 4, hipMemcpyHostToDevice));
       if (n == 1) {
         if (graph_exec == nullptr) {
-          HIP_OK(hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
+          if (m->config.loop_arch) {
+            // the quantized-GEMM arena is allocated on first use, which
+            // cannot happen inside a graph capture
+            const Tensor& wq = m->T(m->P(0, "attn_q.weight"));
+            if (wq.type == kTypeGgml)
+              GgmlDense(wq, gu, wq.cols, y, wq.rows, 1,
+                        static_cast<int>(wq.rows));
+            HIP_OK(hipStreamSynchronize(stream));
+          }
+          HIP_OK(
+              hipStreamBeginCapture(stream, hipStreamCaptureModeThreadLocal));
           Body(1);
           HIP_OK(hipStreamEndCapture(stream, &graph));
           HIP_OK(hipGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
@@ -6440,8 +6784,8 @@ struct Session::Impl : Scratch {
     HIP_OK(hipMemcpyAsync(dtok, &anchor, 4, hipMemcpyHostToDevice, stream));
     HIP_OK(hipMemcpyAsync(dprev, &anchor, 4, hipMemcpyHostToDevice, stream));
     const Tensor& emb = m->T("token_embd.weight");
-    EmbedQ8<<<1, 256, 0, stream>>>(static_cast<const unsigned char*>(emb.dev),
-                                   emb.row_bytes, dtok, dtmp, h);
+    EmbedRows(emb.dev, emb.type, emb.gtype, emb.row_bytes, dtok, dtmp, 1, h,
+              stream);
     RmsRows(dtmp, static_cast<const float*>(m->T("token_embd_norm.weight").dev),
             dtmp, 1, h, h, h);
     DraftSlotsInit<<<8, 256, 0, stream>>>(DW("mask_embd.weight"), dtmp, dx, h);
@@ -6606,8 +6950,8 @@ struct Session::Impl : Scratch {
     const int toks[2] = {anchor, m->d2_mask};
     HIP_OK(hipMemcpyAsync(d2tok, toks, 8, hipMemcpyHostToDevice, stream));
     const Tensor& emb = m->T("token_embd.weight");
-    EmbedQ8<<<2, 256, 0, stream>>>(static_cast<const unsigned char*>(emb.dev),
-                                   emb.row_bytes, d2tok, d2emb, h);
+    EmbedRows(emb.dev, emb.type, emb.gtype, emb.row_bytes, d2tok, d2emb, 2, h,
+              stream);
     static const bool emb_norm = std::getenv("INKLING_D2_EMBNORM") == nullptr ||
                                  std::getenv("INKLING_D2_EMBNORM")[0] != '0';
     if (emb_norm)
@@ -6813,9 +7157,8 @@ struct Session::Impl : Scratch {
       HIP_OK(hipMemcpy(d_tokens, tokens.data() + (b == 0 ? 0 : na), R[b].n * 4,
                        hipMemcpyHostToDevice));
       const Tensor& emb = m->T("token_embd.weight");
-      EmbedQ8<<<R[b].n, 256, 0, stream>>>(
-          static_cast<const unsigned char*>(emb.dev), emb.row_bytes, d_tokens,
-          cur, h);
+      EmbedRows(emb.dev, emb.type, emb.gtype, emb.row_bytes, d_tokens, cur,
+                R[b].n, h, stream);
       RmsRows(cur,
               static_cast<const float*>(m->T("token_embd_norm.weight").dev),
               cur, R[b].n, h, h, h);
@@ -6881,8 +7224,8 @@ struct Session::Impl : Scratch {
     const int h = c.hidden_size;
     const std::size_t nh_ = static_cast<std::size_t>(n) * h;
     const Tensor& emb = m->T("token_embd.weight");
-    EmbedQ8<<<n, 256, 0, stream>>>(static_cast<const unsigned char*>(emb.dev),
-                                   emb.row_bytes, d_tokens, cur, h);
+    EmbedRows(emb.dev, emb.type, emb.gtype, emb.row_bytes, d_tokens, cur, n, h,
+              stream);
     RmsRows(cur, static_cast<const float*>(m->T("token_embd_norm.weight").dev),
             cur, n, h, h, h);
     pool_used = 0;
@@ -6979,12 +7322,13 @@ __global__ void CopyBytes(const unsigned char* src, unsigned char* dst,
   const uint4* s4 = reinterpret_cast<const uint4*>(src);
   uint4* d4 = reinterpret_cast<uint4*>(dst);
   const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
-  for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x +
-                       threadIdx.x;
+  for (std::size_t i =
+           static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
        i < n16; i += stride)
     d4[i] = s4[i];
-  for (std::size_t i = n16 * 16 + static_cast<std::size_t>(blockIdx.x) *
-                                      blockDim.x + threadIdx.x;
+  for (std::size_t i = n16 * 16 +
+                       static_cast<std::size_t>(blockIdx.x) * blockDim.x +
+                       threadIdx.x;
        i < bytes; i += stride)
     dst[i] = src[i];
 }
@@ -6996,9 +7340,9 @@ static void CopyDev(void* dst, const void* src, std::size_t bytes,
   const auto a = reinterpret_cast<std::uintptr_t>(src);
   const auto b = reinterpret_cast<std::uintptr_t>(dst);
   if (kernel && bytes >= (1U << 16) && a % 16 == 0 && b % 16 == 0) {
-    CopyBytes<<<1024, 256, 0, stream>>>(
-        static_cast<const unsigned char*>(src),
-        static_cast<unsigned char*>(dst), bytes);
+    CopyBytes<<<1024, 256, 0, stream>>>(static_cast<const unsigned char*>(src),
+                                        static_cast<unsigned char*>(dst),
+                                        bytes);
     return;
   }
   HIP_OK(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, stream));
@@ -7117,9 +7461,8 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) {
   const auto regions = i.SnapRegions(d.position, d.dwarmed, d.drafter);
   for (const auto& r : regions)
     d.size += r.bytes;
-  static const bool on_device =
-      std::getenv("INKLING_SNAP_DEVICE") == nullptr ||
-      std::getenv("INKLING_SNAP_DEVICE")[0] != '0';
+  static const bool on_device = std::getenv("INKLING_SNAP_DEVICE") == nullptr ||
+                                std::getenv("INKLING_SNAP_DEVICE")[0] != '0';
   if (on_device)
     d.dev = SnapshotDevicePool::Instance().Get(d.size, &d.dev_capacity);
   if (d.dev == nullptr)
@@ -7144,7 +7487,8 @@ std::unique_ptr<SessionSnapshot> Session::SaveSnapshot(std::string* error_msg) {
   d.argmax = i.argmax_host[i.logits_last];
   HIP_OK(hipStreamSynchronize(i.stream));
   if (std::getenv("INKLING_SNAP_LOG") != nullptr)
-    std::fprintf(stderr, "inkling: snapshot pos %u size %.2f GB %s in %.1f ms\n",
+    std::fprintf(stderr,
+                 "inkling: snapshot pos %u size %.2f GB %s in %.1f ms\n",
                  d.position, static_cast<double>(d.size) / 1e9,
                  d.dev != nullptr ? "device" : "host",
                  std::chrono::duration<double, std::milli>(
@@ -7653,14 +7997,14 @@ bool Model::StepBatch(std::span<Session* const> sessions,
       lead.d_logits, static_cast<int>(vocab), lead.d_argmax, lead.d_argmax);
   int argmax[kMaxVerifyRows * kMaxDecodeBatch]{};
   static_assert(kMaxVerifyRows * kMaxDecodeBatch <= 64);
-  HIP_OK(hipMemcpyAsync(argmax, lead.d_argmax, total * 4,
-                        hipMemcpyDeviceToHost, lead.stream));
+  HIP_OK(hipMemcpyAsync(argmax, lead.d_argmax, total * 4, hipMemcpyDeviceToHost,
+                        lead.stream));
   for (std::size_t b = 1; b < nb; ++b) {
     HIP_OK(hipMemcpyAsync(
         impls[b]->d_logits,
         lead.d_logits + static_cast<std::size_t>(lead.brow_off[b]) * vocab,
-        static_cast<std::size_t>(rows[b]) * vocab * 4,
-        hipMemcpyDeviceToDevice, lead.stream));
+        static_cast<std::size_t>(rows[b]) * vocab * 4, hipMemcpyDeviceToDevice,
+        lead.stream));
   }
   HIP_OK(hipStreamSynchronize(lead.stream));
   for (std::size_t b = 0; b < nb; ++b) {

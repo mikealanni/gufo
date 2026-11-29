@@ -19,6 +19,12 @@ namespace gufo::quant {
 // static_asserted; this is the layout contract (see the parity test that
 // proves field order against the byte-level spec).
 #pragma pack(push, 1)
+struct block_q5_0 {
+  std::uint16_t d;
+  std::uint8_t qh[4];
+  std::uint8_t qs[16];
+};
+
 struct block_q4_K {
   std::uint16_t d;
   std::uint16_t dmin;
@@ -162,6 +168,9 @@ void DequantizeQ4_0(const void* src, float* dst, std::size_t k);
 
 // Dequantize row of Q4_K to float
 void DequantizeQ4_K(const void* src, float* dst, std::size_t k);
+
+// Dequantize row of Q5_0 to float
+void DequantizeQ5_0(const void* src, float* dst, std::size_t k);
 
 // Dequantize row of Q5_K to float
 void DequantizeQ5_K(const void* src, float* dst, std::size_t k);

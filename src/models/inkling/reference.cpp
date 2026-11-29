@@ -108,6 +108,15 @@ void ReferenceModel::Mat::Row(std::uint64_t row, float* out) const {
     case GgmlType::kQ8_0:
       gufo::quant::DequantizeQ8_0(src, out, cols);
       break;
+    case GgmlType::kQ5_0:
+      gufo::quant::DequantizeQ5_0(src, out, cols);
+      break;
+    case GgmlType::kQ4_K:
+      gufo::quant::DequantizeQ4_K(src, out, cols);
+      break;
+    case GgmlType::kQ6_K:
+      gufo::quant::DequantizeQ6_K(src, out, cols);
+      break;
     case GgmlType::kNVFP4:
       DeqNvfp4(src, out, cols);
       break;
@@ -151,6 +160,15 @@ ReferenceModel::Mat ReferenceModel::M(const std::string& name) const {
     case GgmlType::kQ8_0:
       m.row_bytes = m.cols / 32 * 34;
       break;
+    case GgmlType::kQ5_0:
+      m.row_bytes = m.cols / 32 * 22;
+      break;
+    case GgmlType::kQ4_K:
+      m.row_bytes = m.cols / 256 * 144;
+      break;
+    case GgmlType::kQ6_K:
+      m.row_bytes = m.cols / 256 * 210;
+      break;
     default:
       m.row_bytes = m.cols / kNvfp4Block * kNvfp4Bytes;
       break;
@@ -171,10 +189,7 @@ std::string ReferenceModel::P(std::uint32_t il, const char* s) const {
 }
 
 std::uint32_t ReferenceModel::Phys(std::uint32_t slot) const {
-  if (slot < n_phys_)
-    return slot;
-  const std::uint32_t span = config_.loop_core_end - config_.loop_core_start;
-  return config_.loop_core_start + (slot - n_phys_) % span;
+  return config_.PhysicalLayer(slot);
 }
 
 bool ReferenceModel::IsSwa(std::uint32_t slot) const {
@@ -192,9 +207,7 @@ std::unique_ptr<ReferenceModel> ReferenceModel::Open(const std::string& path,
   std::unique_ptr<ReferenceModel> m(new ReferenceModel());
   m->reader_ = std::move(reader);
   m->config_ = *cfg;
-  m->n_phys_ =
-      cfg->num_layers -
-      (cfg->loop_num_loops - 1) * (cfg->loop_core_end - cfg->loop_core_start);
+  m->n_phys_ = cfg->num_physical_layers;
   return m;
 }
 
@@ -261,8 +274,8 @@ Vec ReferenceModel::Control(const Vec& cur, const Vec& message,
   Rms(b, nullptr, kMixEps);
   std::copy(a.begin(), a.end(), gate.begin());
   std::copy(b.begin(), b.end(), gate.begin() + h);
-  const std::string base =
-      "blk." + std::to_string(phys) + ".loop_" + group + "_";
+  const std::string base = "blk." + std::to_string(phys) + ".loop_" + group +
+                           (config_.loop_arch ? "_ctrl_" : "_");
   Vec low(rank);
   M(base + "down.weight").MatVec(gate.data(), low.data(), 0, rank);
   Vec gain(h);
@@ -386,9 +399,11 @@ Vec ReferenceModel::Layer(std::uint32_t slot, std::uint32_t ip, Vec cur,
     }
   }
   if (msg != nullptr) {
-    static const char* const kGroup[3] = {"attn", "k", "v"};
+    const char* group[3] = {"attn", "k", "v"};
+    if (config_.loop_arch)
+      group[0] = "q";
     for (std::uint32_t j = 0; j < 3; ++j)
-      in[j] = Control(in[j], (*msg)[j], p, kGroup[j]);
+      in[j] = Control(in[j], (*msg)[j], p, group[j]);
   }
   if (swa) {
     const Vec w = F(P(p, "attn_norm.weight"));
@@ -514,7 +529,7 @@ Vec ReferenceModel::Layer(std::uint32_t slot, std::uint32_t ip, Vec cur,
   const Vec fq = F(P(p, "ffn_res_query.weight"));
   Vec x = Mix(blocks, cur, fq.data(), 1);
   if (msg != nullptr)
-    x = Control(x, (*msg)[3], p, "mlp");
+    x = Control(x, (*msg)[3], p, config_.loop_arch ? "ffn" : "mlp");
   Rms(x, F(P(p, "ffn_norm.weight")).data(), eps);
   Vec f = Moe(p, x);
   f = Convolve(f, F(P(p, "ffn_post_conv.weight")), nullptr, st.hist_ffn);
@@ -554,16 +569,21 @@ const Vec& ReferenceModel::Evaluate(Session& s, std::int32_t token) const {
         cur = Layer(il, ip, cur, blocks, nullptr, s, pos);
         continue;
       }
-      // message queries: attn/ffn from loop_res_query, k/v from
-      // loop_kv_res_query (column pairs per core layer)
-      const std::uint32_t c = ip - start;
-      const Vec res = F("loop_res_query.weight");
-      const Vec kv = F("loop_kv_res_query.weight");
-      Vec mq(4 * h);
-      std::copy_n(res.begin() + (2 * c) * h, h, mq.begin());
-      std::copy_n(kv.begin() + (2 * c) * h, h, mq.begin() + h);
-      std::copy_n(kv.begin() + (2 * c + 1) * h, h, mq.begin() + 2 * h);
-      std::copy_n(res.begin() + (2 * c + 1) * h, h, mq.begin() + 3 * h);
+      Vec mq;
+      if (config_.loop_arch) {
+        mq = F(P(Phys(il), "loop_msg_query.weight"));
+      } else {
+        // message queries: attn/ffn from loop_res_query, k/v from
+        // loop_kv_res_query (column pairs per core layer)
+        const std::uint32_t c = ip - start;
+        const Vec res = F("loop_res_query.weight");
+        const Vec kv = F("loop_kv_res_query.weight");
+        mq.resize(4 * h);
+        std::copy_n(res.begin() + (2 * c) * h, h, mq.begin());
+        std::copy_n(kv.begin() + (2 * c) * h, h, mq.begin() + h);
+        std::copy_n(kv.begin() + (2 * c + 1) * h, h, mq.begin() + 2 * h);
+        std::copy_n(res.begin() + (2 * c + 1) * h, h, mq.begin() + 3 * h);
+      }
       const Vec m = Mix(bank, bank_out, mq.data(), 4);
       std::vector<Vec> msgs(4);
       for (std::uint32_t j = 0; j < 4; ++j)

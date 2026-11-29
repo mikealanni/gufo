@@ -25,6 +25,11 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
   attention, tool calls, a reasoning channel, and the same RAM and disk
   continuation cache as the other models. Prefill 2,851 tok/s at 8K with the NPU; decode 60.6 tok/s on code and 58.3
   on JSON at temperature 1. See [docs/models/inkling](docs/models/inkling/README.md).
+- **Inkling 2 Mini 3D Coder** (same architecture, `inkling2_loop`, Q4_K_M GGUF) on the same Inkling
+  engine: the Q4_K, Q5_0 and Q6_K tensors are converted to Q8 and NVFP4 at load, so the int4
+  prefill, NPU banks and GPTQ rounding all apply. Prefill 2,900 tok/s at 8K with the NPU and GPTQ
+  (no pruning), plain decode 38.5 tok/s short and 34.4 at 8.8K depth. See
+  [docs/models/inkling](docs/models/inkling/README.md#inkling-2-mini-3d-coder).
 - **Qwen3.8-27B on int4 WMMA plus NPU.** The dense projections run as int4 x int4
   WMMA on the GPU with the FFN split across the NPU: prefill 1,335 tok/s at 8K
   (806 with the Q4_K_XL GGUF and the NPU), plain decode 14.7 tok/s, HumanEval
@@ -41,6 +46,7 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 | Qwen3.8-27B | UD-Q4_K_XL | FFN, attention and linear-attention projections | DFlash2, MTP, auto |
 | Qwen3.8 Flash-Next | UD-IQ4_XS | whole projections, two-bank lock-step | DFlash2 (default), MTP |
 | Inkling 2 Mini | UD-Q4_K_XL | q/gate/k/v and attention output, two-bank | DFlash2 (default), DSpark |
+| Inkling 2 Mini 3D Coder | Q4_K_M (converted at load) | q/gate/k/v and attention output, two-bank | plain decode (no drafter) |
 | Flint | UD-Q4_K_XL | shared expert and QKV, two-bank pipeline | prompt lookup (no draft model) |
 | GLM-5.3 Flash | AJ-IQ2_XXS / RCO-152E Q3_K_M | KDA q/k/v and shared expert, two-bank lock-step | DFlash2 with prompt-lookup drafts |
 | Laguna S 2.1 | UD-Q4_K_M | shared expert, two-bank pipeline | DFlash v1 (block-diffusion) |
@@ -69,6 +75,24 @@ text, with greedy chat requests to `gufo serve`. NPU numbers need the setup in
 | prose | 33 | **36.4** |
 
 Details: [docs/models/inkling](docs/models/inkling/)
+
+### Inkling 2 Mini 3D Coder
+
+Measured 2026-11-29 with `gufo_inkling_gpu_check` (warm, one 8,192-token prompt of real text,
+no pruning) and `gufo serve`; not yet re-measured with `gufo bench`.
+
+| Prefill, tok/s | GPU only | GPU + NPU |
+| --- | --- | --- |
+| `-p 8192`, fast profile, plain rounding | 2,475 | 2,850 |
+| `-p 8192`, fast profile, GPTQ | | **2,900** |
+
+| Decode, tok/s (greedy, plain) | harness | `gufo serve` |
+| --- | --- | --- |
+| short prose | 38.5 | 39 to 40 |
+| prose at 8.8K depth | 34.4 | |
+
+Two simultaneous requests share one pass (`batched-w2`) at about 27 tok/s each. Quality against
+the unconverted Q4_K_M weights: [docs/models/inkling/QUALITY.md](docs/models/inkling/QUALITY.md).
 
 ### Qwen3.6-35B-A3B
 

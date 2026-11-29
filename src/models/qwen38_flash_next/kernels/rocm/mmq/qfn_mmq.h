@@ -22,6 +22,17 @@ int qfn_mmq_q8_0_dense(
     int           K,
     hipStream_t  stream);
 
+// Dense MMQ projection for any instantiated GGML weight type: out[n][M] =
+// sum_k W[m][k] x[n][k].  weight_type is a ggml_type value.
+int qfn_mmq_dense_q(int weight_type, const void* W, const float* X_f32,
+                    float* out_f32, int M, int N, int K, hipStream_t stream);
+
+// Routed MMQ projection: out[t][j] = sum_k W[ids[t]][j][k] x[t][k], with
+// out laid out [n_tokens][n_expert_used][M].
+int qfn_mmq_moe_q(int weight_type, const void* W, const float* X_f32,
+                  const int32_t* ids, float* out, int M, int K, int n_tokens,
+                  int n_experts, int n_expert_used, hipStream_t stream);
+
 // qfn_mmq_q8_0_dense split into quantize + GEMM, in mul_mat_q's own MMQ tile
 // layout (distinct from qfn_mmq_quantize_q8_1's vec layout below). Lets a
 // caller issuing several dense projections against the same X_f32 (e.g. a
