@@ -594,9 +594,34 @@ constexpr int kMlaHeadsPerWave = 4;
 constexpr int kMlaLaneLatent = kMlaLatent / kWave;
 constexpr int kMlaLaneRope = (kMlaKey - kMlaLatent) / kWave;
 
+__device__ __forceinline__ float XorLane(float v, int offset) {
+#if defined(__gfx1151__)
+  const int bits = __builtin_bit_cast(int, v);
+  switch (offset) {
+    case 1:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xF, 0xF, false));
+    case 2:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xF, 0xF, false));
+    case 4:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xF, 0xF, false));
+    case 8:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xF, 0xF, false));
+    case 16:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_permlanex16(bits, bits, 0x76543210,
+                                              0xfedcba98, false, false));
+  }
+#endif
+  return __shfl_xor(v, offset);
+}
+
 __device__ float WaveSum32(float v) {
   for (int off = kWave / 2; off > 0; off >>= 1)
-    v += __shfl_xor(v, off);
+    v += XorLane(v, off);
   return v;
 }
 
@@ -810,8 +835,15 @@ __global__ void KdaConvHistKernel(const float* __restrict__ q,
   }
 }
 
-constexpr int kRecurRowsPerWave = 4;
-constexpr int kRecurRowsPerBlock = 32;
+constexpr int kRecurRowsPerWave = 16;
+constexpr int kRecurRowsPerBlock = 128;
+
+template <int N>
+__device__ void WaveSumN(float (&a)[N]) {
+  for (int off = kWave / 2; off > 0; off >>= 1)
+    for (int i = 0; i < N; ++i)
+      a[i] += XorLane(a[i], off);
+}
 
 __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
     const float* __restrict__ q, const float* __restrict__ k,
@@ -825,77 +857,121 @@ __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
   const int wave = threadIdx.x / kWave;
   const std::size_t di = static_cast<std::size_t>(heads) * 128;
   const std::size_t hoff = static_cast<std::size_t>(h) * 128;
+  const int row0 = blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave;
   const float a = sa[h];
   const float4 d4 = *reinterpret_cast<const float4*>(dt + hoff + lane * 4);
   float4 s[kRecurRowsPerWave];
   for (int r = 0; r < kRecurRowsPerWave; ++r) {
-    const int row =
-        blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
     s[r] = *(reinterpret_cast<const float4*>(
-                 state + (hoff + static_cast<std::size_t>(row)) * 128) +
+                 state + (hoff + static_cast<std::size_t>(row0 + r)) * 128) +
              lane);
   }
   const float out_scale = rsqrtf(128.0F);
-  for (std::uint32_t t = 0; t < n; ++t) {
+
+  float4 q4;
+  float4 k4;
+  float4 f4;
+  float vr[kRecurRowsPerWave];
+  float braw;
+  const auto load = [&](std::uint32_t t) {
     const std::size_t base = t * di + hoff;
-    const float4 q4 = *reinterpret_cast<const float4*>(q + base + lane * 4);
-    const float4 k4 = *reinterpret_cast<const float4*>(k + base + lane * 4);
-    const float4 f4 = *reinterpret_cast<const float4*>(fa + base + lane * 4);
-    float qv[4] = {q4.x, q4.y, q4.z, q4.w};
-    float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+    q4 = *reinterpret_cast<const float4*>(q + base + lane * 4);
+    k4 = *reinterpret_cast<const float4*>(k + base + lane * 4);
+    f4 = *reinterpret_cast<const float4*>(fa + base + lane * 4);
+    for (int r = 0; r < kRecurRowsPerWave; ++r)
+      vr[r] = v[base + row0 + r];
+    braw = beta[static_cast<std::size_t>(t) * heads + h];
+  };
+  const auto partials = [&](float (&p)[3]) {
+    p[0] = q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w;
+    p[1] = k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w;
+    p[2] = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
+  };
+
+  float qv[4];
+  float kv[4];
+  float dec[4];
+  float kq;
+  float b;
+  float vcur[kRecurRowsPerWave];
+  const auto finish = [&](const float (&p)[3]) {
+    const float qn = rsqrtf(p[0] + eps);
+    const float kn = rsqrtf(p[1] + eps);
+    const float qa[4] = {q4.x, q4.y, q4.z, q4.w};
+    const float ka[4] = {k4.x, k4.y, k4.z, k4.w};
     const float fv[4] = {f4.x + d4.x, f4.y + d4.y, f4.z + d4.z, f4.w + d4.w};
-    float dec[4];
-    float qq = 0.0F;
-    float kk = 0.0F;
     for (int e = 0; e < 4; ++e) {
+      qv[e] = qa[e] * qn;
+      kv[e] = ka[e] * kn;
       dec[e] = __expf(lower_bound * Sigmoid(fv[e] * a));
-      qq += qv[e] * qv[e];
-      kk += kv[e] * kv[e];
     }
-    const float qn = rsqrtf(WaveSum32(qq) + eps);
-    const float kn = rsqrtf(WaveSum32(kk) + eps);
-    for (int e = 0; e < 4; ++e) {
-      qv[e] *= qn;
-      kv[e] *= kn;
-    }
-    const float b = Sigmoid(beta[static_cast<std::size_t>(t) * heads + h]);
+    kq = p[2] * qn * kn;
+    b = Sigmoid(braw);
+    for (int r = 0; r < kRecurRowsPerWave; ++r)
+      vcur[r] = vr[r];
+  };
+
+  if (n > 0) {
+    load(0);
+    float p[3];
+    partials(p);
+    WaveSumN<3>(p);
+    finish(p);
+  }
+  for (std::uint32_t t = 0; t < n; ++t) {
+    const bool more = t + 1 < n;
+    if (more)
+      load(t + 1);
+    float red[2 * kRecurRowsPerWave + 3];
+    float4 sv[kRecurRowsPerWave];
     for (int r = 0; r < kRecurRowsPerWave; ++r) {
-      const int row =
-          blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
-      float4 sv = s[r];
-      sv.x *= dec[0];
-      sv.y *= dec[1];
-      sv.z *= dec[2];
-      sv.w *= dec[3];
-      const float u =
-          WaveSum32(sv.x * kv[0] + sv.y * kv[1] + sv.z * kv[2] + sv.w * kv[3]);
-      const float delta = (v[base + row] - u) * b;
-      sv.x += delta * kv[0];
-      sv.y += delta * kv[1];
-      sv.z += delta * kv[2];
-      sv.w += delta * kv[3];
-      const float o =
-          WaveSum32(sv.x * qv[0] + sv.y * qv[1] + sv.z * qv[2] + sv.w * qv[3]);
-      s[r] = sv;
+      sv[r] = s[r];
+      sv[r].x *= dec[0];
+      sv[r].y *= dec[1];
+      sv[r].z *= dec[2];
+      sv[r].w *= dec[3];
+      red[r] = sv[r].x * kv[0] + sv[r].y * kv[1] + sv[r].z * kv[2] +
+               sv[r].w * kv[3];
+      red[kRecurRowsPerWave + r] = sv[r].x * qv[0] + sv[r].y * qv[1] +
+                                   sv[r].z * qv[2] + sv[r].w * qv[3];
+    }
+    float p[3] = {0.0F, 0.0F, 0.0F};
+    if (more)
+      partials(p);
+    red[2 * kRecurRowsPerWave] = p[0];
+    red[2 * kRecurRowsPerWave + 1] = p[1];
+    red[2 * kRecurRowsPerWave + 2] = p[2];
+    WaveSumN<2 * kRecurRowsPerWave + 3>(red);
+    const std::size_t base = t * di + hoff;
+    for (int r = 0; r < kRecurRowsPerWave; ++r) {
+      const float delta = (vcur[r] - red[r]) * b;
+      sv[r].x += delta * kv[0];
+      sv[r].y += delta * kv[1];
+      sv[r].z += delta * kv[2];
+      sv[r].w += delta * kv[3];
+      s[r] = sv[r];
       if (lane == 0)
-        so[base + row] = o * out_scale;
+        so[base + row0 + r] =
+            (red[kRecurRowsPerWave + r] + delta * kq) * out_scale;
     }
     if (ckpt != nullptr) {
       for (int r = 0; r < kRecurRowsPerWave; ++r) {
-        const int row =
-            blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
         *(reinterpret_cast<float4*>(
               ckpt + static_cast<std::size_t>(t) * heads * 128 * 128 +
-              (hoff + static_cast<std::size_t>(row)) * 128) +
+              (hoff + static_cast<std::size_t>(row0 + r)) * 128) +
           lane) = s[r];
       }
     }
+    if (more) {
+      const float pn[3] = {red[2 * kRecurRowsPerWave],
+                           red[2 * kRecurRowsPerWave + 1],
+                           red[2 * kRecurRowsPerWave + 2]};
+      finish(pn);
+    }
   }
   for (int r = 0; r < kRecurRowsPerWave; ++r) {
-    const int row =
-        blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
-    *(reinterpret_cast<float4*>(state +
-                                (hoff + static_cast<std::size_t>(row)) * 128) +
+    *(reinterpret_cast<float4*>(
+          state + (hoff + static_cast<std::size_t>(row0 + r)) * 128) +
       lane) = s[r];
   }
 }
