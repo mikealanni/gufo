@@ -69,7 +69,7 @@ void SwigluHalf(const float* gate, const float* up, __half* out, std::size_t n,
                 float limit, hipStream_t stream);
 void MoeCombineBatch(const __half* parts, const float* weights,
                      const float* shared, float* out, std::uint32_t tokens,
-                     std::uint32_t used, std::uint32_t hidden,
+                     std::uint32_t used, std::uint32_t hidden, bool accumulate,
                      hipStream_t stream);
 void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
               hipStream_t stream);
