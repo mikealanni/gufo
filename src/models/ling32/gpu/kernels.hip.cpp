@@ -1620,48 +1620,51 @@ __global__ void ProbeRopeKernel(const float* __restrict__ qrow,
   qvec[h * kMlaKey + kMlaLatent + i] = qrow[h * 192 + 128 + i];
 }
 
+constexpr int kSgemmTok = 64;
+
 __global__ __launch_bounds__(256) void SgemmKernel(const float* __restrict__ w,
                                                    const float* __restrict__ x,
                                                    float* __restrict__ out,
                                                    int m, int n, int k) {
-  __shared__ float Ws[16][33];
-  __shared__ float Xs[16][33];
-  const int tx = threadIdx.x % 16;
-  const int ty = threadIdx.x / 16;
+  __shared__ float Ws[32][33];
+  __shared__ float Xs[32][kSgemmTok + 1];
+  const int tx = threadIdx.x % 32;
+  const int ty = threadIdx.x / 32;
   const int m0 = blockIdx.x * 32;
-  const int n0 = blockIdx.y * 32;
-  float acc[2][2] = {{0.0F, 0.0F}, {0.0F, 0.0F}};
-  for (int k0 = 0; k0 < k; k0 += 16) {
-    for (int e = threadIdx.x; e < 512; e += 256) {
-      const int r = e / 16;
-      const int c = e % 16;
+  const int n0 = blockIdx.y * kSgemmTok;
+  float acc[8];
+  for (int i = 0; i < 8; ++i)
+    acc[i] = 0.0F;
+  for (int k0 = 0; k0 < k; k0 += 32) {
+    for (int e = threadIdx.x; e < 32 * 32; e += 256) {
+      const int r = e / 32;
+      const int c = e % 32;
       Ws[c][r] = (m0 + r < m && k0 + c < k)
                      ? w[static_cast<std::size_t>(m0 + r) * k + k0 + c]
                      : 0.0F;
+    }
+    for (int e = threadIdx.x; e < kSgemmTok * 32; e += 256) {
+      const int r = e / 32;
+      const int c = e % 32;
       Xs[c][r] = (n0 + r < n && k0 + c < k)
                      ? x[static_cast<std::size_t>(n0 + r) * k + k0 + c]
                      : 0.0F;
     }
     __syncthreads();
-    for (int kk = 0; kk < 16; ++kk) {
-      const float a0 = Ws[kk][tx * 2];
-      const float a1 = Ws[kk][tx * 2 + 1];
-      const float b0 = Xs[kk][ty * 2];
-      const float b1 = Xs[kk][ty * 2 + 1];
-      acc[0][0] += a0 * b0;
-      acc[1][0] += a1 * b0;
-      acc[0][1] += a0 * b1;
-      acc[1][1] += a1 * b1;
+    for (int kk = 0; kk < 32; ++kk) {
+      const float a = Ws[kk][tx];
+      for (int i = 0; i < 8; ++i)
+        acc[i] += a * Xs[kk][ty * 8 + i];
     }
     __syncthreads();
   }
-  for (int j = 0; j < 2; ++j) {
-    for (int i = 0; i < 2; ++i) {
-      const int row = m0 + tx * 2 + i;
-      const int tok = n0 + ty * 2 + j;
-      if (row < m && tok < n)
-        out[static_cast<std::size_t>(tok) * m + row] = acc[i][j];
-    }
+  const int row = m0 + tx;
+  if (row >= m)
+    return;
+  for (int i = 0; i < 8; ++i) {
+    const int tok = n0 + ty * 8 + i;
+    if (tok < n)
+      out[static_cast<std::size_t>(tok) * m + row] = acc[i];
   }
 }
 
@@ -2177,7 +2180,8 @@ void SetI32(std::int32_t* dst, std::int32_t v, hipStream_t stream) {
 
 void SgemmF32(const float* w, const float* x, float* out, std::uint32_t m,
               std::uint32_t n, std::uint32_t k, hipStream_t stream) {
-  hipLaunchKernelGGL(SgemmKernel, dim3((m + 31) / 32, (n + 31) / 32), dim3(256),
+  hipLaunchKernelGGL(SgemmKernel, dim3((m + 31) / 32, (n + kSgemmTok - 1) / kSgemmTok),
+                     dim3(256),
                      0, stream, w, x, out, static_cast<int>(m),
                      static_cast<int>(n), static_cast<int>(k));
 }
