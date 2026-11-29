@@ -81,5 +81,9 @@ weights without the fast profile about 2,030 tok/s (7.3K prompt), fast profile w
 two runs 2.825 and 2.829 s). With the NPU a chunk of 8,192 tokens at 8K to 16K depth runs 2,500
 tok/s and at 16K to 24K depth 2,135. Plain greedy decode: 38.5 tok/s on a short prompt and 34.4
 at 8.8K depth (harness), 39 to 40 tok/s over HTTP; two simultaneous requests use the shared
-`batched-w2` plan at about 27 tok/s each. Depths beyond 24K and speculative decode have not been
-measured for this model.
+`batched-w2` plan at about 27 tok/s each. Speculative decode with the Mini
+drafters (`gufo_inkling_gpu_check --draft`, greedy, 128 to 160 tokens, width 7): code 57.7 tok/s
+with DFlash2 (3.56 accepted per step, verify 73 ms) and 49.7 with DSpark (2.84) against 39.3
+plain; prose 32.8 (1.60) and 27.4 (1.15) against 37.2 plain; documentation text at 8K depth
+about 39.4 with DFlash2 (2.37) against 34.3 plain, and at 24K about 30.4 (1.72) against 30.0
+(the last two from step times). Depths beyond 24K have not been measured for this model.
