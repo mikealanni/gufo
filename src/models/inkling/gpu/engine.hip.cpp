@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -2952,6 +2953,9 @@ __global__ void RepackRows(const unsigned char* src, std::size_t src_stride,
 class LazyVm {
 public:
   static constexpr std::size_t kChunk = std::size_t{2} << 20;
+  // one physical allocation never exceeds this: no large contiguous block
+  static constexpr std::size_t kMaxRunChunks = 32;
+  static inline std::atomic<std::size_t> mapped_bytes{0};
   struct Region {
     char* base{nullptr};
     std::size_t reserved{0};
@@ -3011,7 +3015,7 @@ public:
       }
       // one physical allocation per run of unmapped chunks
       std::size_t run = 1;
-      while (c + run <= last && r.mapped[c + run] == 0)
+      while (c + run <= last && r.mapped[c + run] == 0 && run < kMaxRunChunks)
         ++run;
       char* at = r.base + c * kChunk;
       hipError_t err = hipMemCreate(&r.handles[c], run * kChunk, &prop, 0);
@@ -3026,7 +3030,8 @@ public:
         throw std::runtime_error(
             std::string("out of GPU memory growing a session cache (") +
             hipGetErrorString(err) + ", " + std::to_string(run * kChunk >> 20) +
-            " MB)");
+            " MB, " + std::to_string(mapped_bytes.load() >> 20) +
+            " MB mapped)");
       }
       HIP_OK(hipMemMap(at, run * kChunk, 0, r.handles[c], 0));
       hipMemAccessDesc access = {};
@@ -3035,6 +3040,7 @@ public:
       HIP_OK(hipMemSetAccess(at, run * kChunk, &access, 1));
       if (zero)
         HIP_OK(hipMemset(at, 0, run * kChunk));
+      mapped_bytes += run * kChunk;
       r.runs[c] = static_cast<std::uint32_t>(run);
       for (std::size_t k = 0; k < run; ++k)
         r.mapped[c + k] = 1;
@@ -3057,6 +3063,7 @@ public:
     for (std::size_t c = 0; c < r.runs.size(); ++c) {
       if (r.runs[c] == 0)
         continue;
+      mapped_bytes -= r.runs[c] * kChunk;
       (void)hipMemUnmap(r.base + c * kChunk, r.runs[c] * kChunk);
       (void)hipMemRelease(r.handles[c]);
     }
