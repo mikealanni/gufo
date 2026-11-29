@@ -401,6 +401,8 @@ struct Session::Impl {
   DevBuf pf_vv;
   DevBuf pf_lat16;
   DevBuf pf_fin16;
+  DevBuf qkv_h;
+  bool npu_half = false;
   DevBuf pf_x3;
   DevBuf pf_act16;
   DevBuf pf_gate_e;
@@ -1222,6 +1224,7 @@ struct Session::Impl {
       npu_has_qkv = true;
       npu_fag = std::getenv("LING_NPU_FAG_OFF") == nullptr;
       qkv_slices = npu_fag ? 20 : 12;
+      npu_half = npu_fag && std::getenv("LING_NPU_F32_OUT") == nullptr;
       ok = NpuAllocActivations(true, &err);
       for (std::uint32_t l = 0; ok && l < m.n_layers; ++l) {
         const LayerWeights& w = m.layers[l];
@@ -1479,9 +1482,22 @@ struct Session::Impl {
     npu_qticket[bank] = npu->Ticket();
   }
 
+  __half* QkvHalf(int t) {
+    return static_cast<__half*>(qkv_h.data) +
+           static_cast<std::size_t>(t) * kPrefillTile * config().KdaDim();
+  }
+
   void QkvFinish(int bank, std::uint32_t n) {
     const std::uint32_t di = config().KdaDim();
     npu->Wait(stream, npu_qticket[bank]);
+    if (npu_half) {
+      for (int t = 0; t < 5; ++t)
+        for (std::uint32_t sl = 0; sl < 4; ++sl)
+          qfn::NpuDecodeOutputHalf(
+              npu->Staged(stream, npu_qc[bank][t * 4 + sl]), QkvHalf(t), n,
+              npu->n(), di, sl * npu->n(), stream, 0);
+      return;
+    }
     float* out[5] = {q.F(), k.F(), v.F(), fa.F(), ga.F()};
     for (int t = 0; t < (npu_fag ? 5 : 3); ++t)
       for (std::uint32_t sl = 0; sl < 4; ++sl)
@@ -1584,11 +1600,22 @@ struct Session::Impl {
         hipMemcpyAsync(layers[l].ck_raw.F() + 16U * di, v.F(), row_bytes,
                        hipMemcpyDeviceToDevice, stream);
       }
-      KdaConvBatch(q.F(), k.F(), v.F(),
-                   static_cast<const float*>(w.conv_q.data),
-                   static_cast<const float*>(w.conv_k.data),
-                   static_cast<const float*>(w.conv_v.data), layers[l].conv.F(),
-                   oq.F(), ok.F(), ov.F(), di, n, stream);
+      const bool half_in = qkv_bank >= 0 && npu_half;
+      if (half_in) {
+        KdaConvBatch(QkvHalf(0), QkvHalf(1), QkvHalf(2),
+                     static_cast<const float*>(w.conv_q.data),
+                     static_cast<const float*>(w.conv_k.data),
+                     static_cast<const float*>(w.conv_v.data),
+                     layers[l].conv.F(), oq.F(), ok.F(), ov.F(), di, n,
+                     stream);
+      } else {
+        KdaConvBatch(q.F(), k.F(), v.F(),
+                     static_cast<const float*>(w.conv_q.data),
+                     static_cast<const float*>(w.conv_k.data),
+                     static_cast<const float*>(w.conv_v.data),
+                     layers[l].conv.F(), oq.F(), ok.F(), ov.F(), di, n,
+                     stream);
+      }
       if (qkv_bank < 0 || !npu_fag) {
         Proj(w.ssm_f_a, xn.F(), fa.F(), di, h, n);
         Proj(w.ssm_g_a, xn.F(), ga.F(), di, h, n);
@@ -1596,13 +1623,22 @@ struct Session::Impl {
       if (!SgemmHiLo(w.beta3, w.ssm_beta.data, xn.F(), beta.F(), nh, n, h,
                      error))
         return false;
-      KdaRecurBatch(oq.F(), ok.F(), ov.F(), fa.F(), ga.F(), beta.F(),
-                    static_cast<const float*>(w.ssm_dt.data),
-                    static_cast<const float*>(w.ssm_a.data),
-                    static_cast<const float*>(w.ssm_norm.data),
-                    layers[l].state.F(), kda_so.F(), kda_out.F(), n, nh,
-                    c.gate_lower_bound, c.rms_eps, stream,
-                    spec ? layers[l].ck_state.F() : nullptr);
+      if (half_in) {
+        KdaRecurBatch(oq.F(), ok.F(), ov.F(), QkvHalf(3), QkvHalf(4), beta.F(),
+                      static_cast<const float*>(w.ssm_dt.data),
+                      static_cast<const float*>(w.ssm_a.data),
+                      static_cast<const float*>(w.ssm_norm.data),
+                      layers[l].state.F(), kda_so.F(), kda_out.F(), n, nh,
+                      c.gate_lower_bound, c.rms_eps, stream, nullptr);
+      } else {
+        KdaRecurBatch(oq.F(), ok.F(), ov.F(), fa.F(), ga.F(), beta.F(),
+                      static_cast<const float*>(w.ssm_dt.data),
+                      static_cast<const float*>(w.ssm_a.data),
+                      static_cast<const float*>(w.ssm_norm.data),
+                      layers[l].state.F(), kda_so.F(), kda_out.F(), n, nh,
+                      c.gate_lower_bound, c.rms_eps, stream,
+                      spec ? layers[l].ck_state.F() : nullptr);
+      }
       if (qkv_bank >= 0 && l < npu_out.size() && !npu_out[l].empty() &&
           npu_act_live && npu->Healthy()) {
         NarrowRows(kda_out.F(), static_cast<__half*>(pf_fin16.data),
@@ -2687,6 +2723,8 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
                       error_msg, "mtp_bf") ||
       !s.pf_vv.Alloc(key_cap * 4096, sizeof(float), error_msg, "pf_vv") ||
       !s.pf_lat16.Alloc(key_cap * 512, sizeof(__half), error_msg, "pf_lat16") ||
+      !s.qkv_h.Alloc(5U * kPrefillTile * di, sizeof(__half), error_msg,
+                     "qkv_h") ||
       !s.pf_fin16.Alloc(static_cast<std::size_t>(kPrefillTile) * h,
                         sizeof(__half), error_msg, "pf_fin16") ||
       !s.pf_x3.Alloc(static_cast<std::size_t>(kPrefillTile) * 3U * h,

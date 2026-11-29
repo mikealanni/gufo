@@ -16,6 +16,26 @@ constexpr int kMaxGroups = 8;
 constexpr int kMaxUsed = 8;
 constexpr int kMaxGroupsUsed = 4;
 
+__device__ __forceinline__ float Ld(const float& v) {
+  return v;
+}
+
+__device__ __forceinline__ float Ld(const __half& v) {
+  return __half2float(v);
+}
+
+__device__ __forceinline__ float4 Load4(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
+
+__device__ __forceinline__ float4 Load4(const __half* p) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __half2 lo = *reinterpret_cast<const __half2*>(&raw.x);
+  const __half2 hi = *reinterpret_cast<const __half2*>(&raw.y);
+  return make_float4(__low2float(lo), __high2float(lo), __low2float(hi),
+                     __high2float(hi));
+}
+
 __device__ float Sigmoid(float v) {
   return 1.0F / (1.0F + __expf(-v));
 }
@@ -687,8 +707,9 @@ __global__ __launch_bounds__(256) void KdaDecodeKernel(
   }
 }
 
+template <typename G>
 __global__ __launch_bounds__(128) void KdaDecodeOutKernel(
-    const float* __restrict__ so, const float* __restrict__ ga,
+    const float* __restrict__ so, const G* __restrict__ ga,
     const float* __restrict__ norm_w, float* __restrict__ out, float eps) {
   __shared__ float part[4];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * 128;
@@ -700,7 +721,7 @@ __global__ __launch_bounds__(128) void KdaDecodeOutKernel(
   __syncthreads();
   const float total = part[0] + part[1] + part[2] + part[3];
   out[base + tid] =
-      val * rsqrtf(total + eps) * norm_w[tid] * Sigmoid(ga[base + tid]);
+      val * rsqrtf(total + eps) * norm_w[tid] * Sigmoid(Ld(ga[base + tid]));
 }
 
 // ---- batched prefill kernels ----
@@ -787,9 +808,10 @@ __global__ void EncodeQ8Kernel(const void* __restrict__ src,
 
 constexpr int kConvChunk = 64;
 
+template <typename T>
 __global__ void KdaConvBatchKernel(
-    const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const float* __restrict__ cq,
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    const float* __restrict__ cq,
     const float* __restrict__ ck, const float* __restrict__ cv,
     const float* __restrict__ history, float* __restrict__ oq,
     float* __restrict__ ok, float* __restrict__ ov, std::uint32_t channels,
@@ -799,7 +821,7 @@ __global__ void KdaConvBatchKernel(
     return;
   const std::uint32_t t0 = blockIdx.y * kConvChunk;
   const std::uint32_t t1 = min(n, t0 + kConvChunk);
-  const float* in[3] = {q, k, v};
+  const T* in[3] = {q, k, v};
   const float* cw[3] = {cq, ck, cv};
   float* out[3] = {oq, ok, ov};
   const std::size_t hist_len = 3 * static_cast<std::size_t>(channels);
@@ -810,11 +832,12 @@ __global__ void KdaConvBatchKernel(
     for (int j = 0; j < 3; ++j) {
       const int src = static_cast<int>(t0) - 3 + j;
       h[j] = src >= 0
-                 ? in[bank][static_cast<std::size_t>(src) * channels + ch]
+                 ? Ld(in[bank][static_cast<std::size_t>(src) * channels + ch])
                  : hist[(src + 3) * static_cast<std::size_t>(channels) + ch];
     }
     for (std::uint32_t t = t0; t < t1; ++t) {
-      const float raw = in[bank][static_cast<std::size_t>(t) * channels + ch];
+      const float raw =
+          Ld(in[bank][static_cast<std::size_t>(t) * channels + ch]);
       const float acc =
           tap[3] * raw + tap[0] * h[0] + tap[1] * h[1] + tap[2] * h[2];
       out[bank][static_cast<std::size_t>(t) * channels + ch] = Silu(acc);
@@ -825,15 +848,16 @@ __global__ void KdaConvBatchKernel(
   }
 }
 
-__global__ void KdaConvHistKernel(const float* __restrict__ q,
-                                  const float* __restrict__ k,
-                                  const float* __restrict__ v,
+template <typename T>
+__global__ void KdaConvHistKernel(const T* __restrict__ q,
+                                  const T* __restrict__ k,
+                                  const T* __restrict__ v,
                                   float* __restrict__ history,
                                   std::uint32_t channels, std::uint32_t n) {
   const std::uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= channels)
     return;
-  const float* in[3] = {q, k, v};
+  const T* in[3] = {q, k, v};
   const std::size_t hist_len = 3 * static_cast<std::size_t>(channels);
   for (int bank = 0; bank < 3; ++bank) {
     float* hist = history + bank * hist_len;
@@ -841,7 +865,7 @@ __global__ void KdaConvHistKernel(const float* __restrict__ q,
     for (int j = 0; j < 3; ++j) {
       const int src = static_cast<int>(n) - 3 + j;
       h[j] = src >= 0
-                 ? in[bank][static_cast<std::size_t>(src) * channels + ch]
+                 ? Ld(in[bank][static_cast<std::size_t>(src) * channels + ch])
                  : hist[(src + 3) * static_cast<std::size_t>(channels) + ch];
     }
     for (int j = 0; j < 3; ++j)
@@ -859,9 +883,10 @@ __device__ void WaveSumN(float (&a)[N]) {
       a[i] += XorLane(a[i], off);
 }
 
+template <typename F>
 __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
     const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const float* __restrict__ fa,
+    const float* __restrict__ v, const F* __restrict__ fa,
     const float* __restrict__ beta, const float* __restrict__ dt,
     const float* __restrict__ sa, float* __restrict__ state,
     float* __restrict__ so, std::uint32_t n, std::uint32_t heads,
@@ -891,7 +916,7 @@ __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
     const std::size_t base = t * di + hoff;
     q4 = *reinterpret_cast<const float4*>(q + base + lane * 4);
     k4 = *reinterpret_cast<const float4*>(k + base + lane * 4);
-    f4 = *reinterpret_cast<const float4*>(fa + base + lane * 4);
+    f4 = Load4(fa + base + lane * 4);
     for (int r = 0; r < kRecurRowsPerWave; ++r)
       vr[r] = v[base + row0 + r];
     braw = beta[static_cast<std::size_t>(t) * heads + h];
@@ -1905,7 +1930,8 @@ void KdaDecode(const float* q, const float* k, const float* v, const float* fa,
   hipLaunchKernelGGL(KdaDecodeKernel, dim3(heads, 128 / kKdaRowsPerBlock),
                      dim3(256), 0, stream, q, k, v, fa, beta, dt, sa, state, so,
                      lower_bound, eps);
-  hipLaunchKernelGGL(KdaDecodeOutKernel, dim3(heads), dim3(128), 0, stream, so,
+  hipLaunchKernelGGL(KdaDecodeOutKernel<float>, dim3(heads), dim3(128), 0,
+                     stream, so,
                      ga, norm_w, out, eps);
 }
 
@@ -1970,17 +1996,49 @@ void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
       dim3(128), 0, stream, src, static_cast<std::uint8_t*>(dst), blocks, type);
 }
 
+template <typename T>
+static void KdaConvBatchT(const T* q, const T* k, const T* v, const float* cq,
+                          const float* ck, const float* cv, float* history,
+                          float* oq, float* ok, float* ov,
+                          std::uint32_t channels, std::uint32_t n,
+                          hipStream_t stream) {
+  hipLaunchKernelGGL(
+      KdaConvBatchKernel<T>,
+      dim3((channels + 255) / 256, (n + kConvChunk - 1) / kConvChunk),
+      dim3(256), 0, stream, q, k, v, cq, ck, cv, history, oq, ok, ov, channels,
+      n);
+  hipLaunchKernelGGL(KdaConvHistKernel<T>, dim3((channels + 255) / 256),
+                     dim3(256), 0, stream, q, k, v, history, channels, n);
+}
+
 void KdaConvBatch(const float* q, const float* k, const float* v,
                   const float* cq, const float* ck, const float* cv,
                   float* history, float* oq, float* ok, float* ov,
                   std::uint32_t channels, std::uint32_t n, hipStream_t stream) {
-  hipLaunchKernelGGL(
-      KdaConvBatchKernel,
-      dim3((channels + 255) / 256, (n + kConvChunk - 1) / kConvChunk),
-      dim3(256), 0, stream, q, k, v, cq, ck, cv, history, oq, ok, ov, channels,
-      n);
-  hipLaunchKernelGGL(KdaConvHistKernel, dim3((channels + 255) / 256), dim3(256),
-                     0, stream, q, k, v, history, channels, n);
+  KdaConvBatchT(q, k, v, cq, ck, cv, history, oq, ok, ov, channels, n, stream);
+}
+
+void KdaConvBatch(const __half* q, const __half* k, const __half* v,
+                  const float* cq, const float* ck, const float* cv,
+                  float* history, float* oq, float* ok, float* ov,
+                  std::uint32_t channels, std::uint32_t n, hipStream_t stream) {
+  KdaConvBatchT(q, k, v, cq, ck, cv, history, oq, ok, ov, channels, n, stream);
+}
+
+template <typename F>
+static void KdaRecurBatchT(const float* q, const float* k, const float* v,
+                           const F* fa, const F* ga, const float* beta,
+                           const float* dt, const float* sa,
+                           const float* norm_w, float* state, float* so,
+                           float* out, std::uint32_t n, std::uint32_t heads,
+                           float lower_bound, float eps, hipStream_t stream,
+                           float* ckpt) {
+  hipLaunchKernelGGL(KdaRecurBatchKernel<F>,
+                     dim3(heads, 128 / kRecurRowsPerBlock), dim3(256), 0,
+                     stream, q, k, v, fa, beta, dt, sa, state, so, n, heads,
+                     lower_bound, eps, ckpt);
+  hipLaunchKernelGGL(KdaDecodeOutKernel<F>, dim3(n * heads), dim3(128), 0,
+                     stream, so, ga, norm_w, out, eps);
 }
 
 void KdaRecurBatch(const float* q, const float* k, const float* v,
@@ -1989,11 +2047,18 @@ void KdaRecurBatch(const float* q, const float* k, const float* v,
                    float* state, float* so, float* out, std::uint32_t n,
                    std::uint32_t heads, float lower_bound, float eps,
                    hipStream_t stream, float* ckpt) {
-  hipLaunchKernelGGL(KdaRecurBatchKernel, dim3(heads, 128 / kRecurRowsPerBlock),
-                     dim3(256), 0, stream, q, k, v, fa, beta, dt, sa, state, so,
-                     n, heads, lower_bound, eps, ckpt);
-  hipLaunchKernelGGL(KdaDecodeOutKernel, dim3(n * heads), dim3(128), 0, stream,
-                     so, ga, norm_w, out, eps);
+  KdaRecurBatchT(q, k, v, fa, ga, beta, dt, sa, norm_w, state, so, out, n,
+                 heads, lower_bound, eps, stream, ckpt);
+}
+
+void KdaRecurBatch(const float* q, const float* k, const float* v,
+                   const __half* fa, const __half* ga, const float* beta,
+                   const float* dt, const float* sa, const float* norm_w,
+                   float* state, float* so, float* out, std::uint32_t n,
+                   std::uint32_t heads, float lower_bound, float eps,
+                   hipStream_t stream, float* ckpt) {
+  KdaRecurBatchT(q, k, v, fa, ga, beta, dt, sa, norm_w, state, so, out, n,
+                 heads, lower_bound, eps, stream, ckpt);
 }
 
 void MlaKvPrep(const float* kvall, const float* norm_w, float* cache,
