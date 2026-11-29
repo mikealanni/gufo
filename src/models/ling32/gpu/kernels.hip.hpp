@@ -67,9 +67,19 @@ void NarrowRows(const float* in, __half* out, std::size_t count,
                 hipStream_t stream);
 void SwigluHalf(const float* gate, const float* up, __half* out, std::size_t n,
                 float limit, hipStream_t stream);
+void KdaConvBatch(const __half* q, const __half* k, const __half* v,
+                  const float* cq, const float* ck, const float* cv,
+                  float* history, float* oq, float* ok, float* ov,
+                  std::uint32_t channels, std::uint32_t n, hipStream_t stream);
+void KdaRecurBatch(const float* q, const float* k, const float* v,
+                   const __half* fa, const __half* ga, const float* beta,
+                   const float* dt, const float* sa, const float* norm_w,
+                   float* state, float* so, float* out, std::uint32_t n,
+                   std::uint32_t heads, float lower_bound, float eps,
+                   hipStream_t stream, float* ckpt);
 void MoeCombineBatch(const __half* parts, const float* weights,
                      const float* shared, float* out, std::uint32_t tokens,
-                     std::uint32_t used, std::uint32_t hidden,
+                     std::uint32_t used, std::uint32_t hidden, bool accumulate,
                      hipStream_t stream);
 void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
               hipStream_t stream);

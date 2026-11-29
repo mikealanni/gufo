@@ -10028,6 +10028,58 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in,
   *reinterpret_cast<float4*>(dst + 4) = r[1];
 }
 
+/// NpuDecodeOutputKernel writing F16 rows (no accumulate).
+__global__ void NpuDecodeOutputHalfKernel(
+    const std::uint8_t* __restrict__ in, __half* __restrict__ out,
+    std::uint32_t tokens, std::uint32_t cols, std::size_t out_pitch,
+    std::uint32_t col0, std::uint32_t valid_cols) {
+  const std::size_t g = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+  const std::size_t total_groups =
+      std::size_t{NpuPaddedRows(tokens)} * cols / 8;
+  // Blocks that lie fully inside the stream stage their 256 groups (2304
+  // bytes) with coalesced 16-byte loads instead of nine byte loads each.
+  __shared__ __align__(16) std::uint8_t staged[256 * 9];
+  const bool full_block =
+      (std::size_t{blockIdx.x} + 1) * blockDim.x <= total_groups;
+  if (full_block) {
+    const uint4* src = reinterpret_cast<const uint4*>(
+        in + std::size_t{blockIdx.x} * blockDim.x * 9);
+    if (threadIdx.x < 144) {
+      reinterpret_cast<uint4*>(staged)[threadIdx.x] = src[threadIdx.x];
+    }
+    __syncthreads();
+  } else if (g >= total_groups) {
+    return;
+  }
+  constexpr std::uint32_t kGroupsPerTile = kNpuTileRowsC * kNpuTileN / 8;
+  const std::size_t tile = g / kGroupsPerTile;
+  const std::uint32_t gi = static_cast<std::uint32_t>(g % kGroupsPerTile);
+  const std::uint32_t tiles_n = cols / kNpuTileN;
+  const std::uint32_t tile_row = static_cast<std::uint32_t>(tile / tiles_n);
+  const std::uint32_t tile_col = static_cast<std::uint32_t>(tile % tiles_n);
+  const std::uint32_t rib = gi & 7;
+  const std::uint32_t bc = (gi >> 3) & 1;
+  const std::uint32_t br = (gi >> 4) & 1;
+  const std::uint32_t sc = (gi >> 5) & 7;
+  const std::uint32_t sr = gi >> 8;
+  const std::size_t row =
+      std::size_t{tile_row} * kNpuTileRowsC + (sr * 2 + br) * 8 + rib;
+  const std::uint32_t col = tile_col * kNpuTileN + (sc * 2 + bc) * 8;
+  if (row >= tokens || (valid_cols != 0 && col >= valid_cols)) {
+    return;
+  }
+  const std::uint8_t* p = full_block ? staged + threadIdx.x * 9 : in + g * 9;
+  const float mult = ldexpf(1.0F, static_cast<int>(p[0]) - 127) / 64.0F;
+  __half r[8];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    r[i] = __float2half(static_cast<float>(static_cast<std::int8_t>(p[1 + i])) *
+                        mult);
+  }
+  *reinterpret_cast<uint4*>(out + row * out_pitch + col0 + col) =
+      *reinterpret_cast<const uint4*>(r);
+}
+
 /// silu(gate) * up straight from two C tile streams, F16 rows of valid_cols
 /// (tokens x valid_cols): the shared expert's activation without the F32 rows
 /// in between.
@@ -10182,6 +10234,17 @@ void NpuDecodeOutput(const void* src, float* out, std::uint32_t tokens,
                      dim3(kThreads), 0, stream,
                      static_cast<const std::uint8_t*>(src), out, tokens, cols,
                      out_pitch, col0, accumulate, valid_cols);
+}
+
+void NpuDecodeOutputHalf(const void* src, __half* out, std::uint32_t tokens,
+                         std::uint32_t cols, std::size_t out_pitch,
+                         std::uint32_t col0, hipStream_t stream,
+                         std::uint32_t valid_cols) {
+  const std::size_t groups = std::size_t{NpuPaddedRows(tokens)} * cols / 8;
+  hipLaunchKernelGGL(NpuDecodeOutputHalfKernel, dim3(Blocks(groups)),
+                     dim3(kThreads), 0, stream,
+                     static_cast<const std::uint8_t*>(src), out, tokens, cols,
+                     out_pitch, col0, valid_cols);
 }
 
 void NpuDecodeStreamRows(const std::uint8_t* const* streams,
