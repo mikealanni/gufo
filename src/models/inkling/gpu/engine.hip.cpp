@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -26,6 +27,9 @@
 #include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 
 namespace gufo::models::inkling::gpu {
+
+void TrimSnapshotPool();  // frees the cached snapshot buffers (defined below)
+
 namespace {
 
 using gufo::core::GgmlType;
@@ -3008,7 +3012,17 @@ public:
       while (c + run <= last && r.mapped[c + run] == 0)
         ++run;
       char* at = r.base + c * kChunk;
-      HIP_OK(hipMemCreate(&r.handles[c], run * kChunk, &prop, 0));
+      hipError_t err = hipMemCreate(&r.handles[c], run * kChunk, &prop, 0);
+      if (err == hipErrorOutOfMemory) {
+        // the cached snapshot buffers are the first memory to give back
+        (void)hipGetLastError();
+        TrimSnapshotPool();
+        err = hipMemCreate(&r.handles[c], run * kChunk, &prop, 0);
+      }
+      if (err != hipSuccess) {
+        (void)hipGetLastError();
+        throw std::runtime_error("out of GPU memory growing a session cache");
+      }
       HIP_OK(hipMemMap(at, run * kChunk, 0, r.handles[c], 0));
       hipMemAccessDesc access = {};
       access.location = prop.location;
@@ -6814,8 +6828,13 @@ struct Session::Impl : Scratch {
       }
     }
     // map the next chunk's cache rows while the GPU is busy with this one
-    if (n >= 1024)
-      EnsureCapacity(position + 2 * static_cast<std::uint32_t>(n));
+    if (n >= 1024) {
+      try {
+        EnsureCapacity(position + 2 * static_cast<std::uint32_t>(n));
+      } catch (const std::exception&) {
+        // optional look-ahead: the next chunk maps (or fails) on its own
+      }
+    }
     const int rows = all_rows ? n : 1;
     ArgMaxRow<<<rows, 256, 0, stream>>>(
         d_logits, static_cast<int>(c.vocab_unpadded), d_argmax, d_argmax);
@@ -7539,7 +7558,7 @@ public:
       }
     }
     // headroom: the next turn's snapshot is a little larger and must still fit
-    const std::size_t want = size + size / 4;
+    const std::size_t want = size + size / 8;
     const std::size_t cap = (want + kRound - 1) / kRound * kRound;
     void* p = nullptr;
     if (hipMalloc(&p, cap) != hipSuccess) {
@@ -7550,7 +7569,7 @@ public:
     return p;
   }
   void Put(void* p, std::size_t capacity) {
-    constexpr std::size_t kMaxPooled = 3;
+    constexpr std::size_t kMaxPooled = 1;
     std::lock_guard<std::mutex> lock(mu_);
     if (free_.size() >= kMaxPooled) {
       (void)hipFree(p);
@@ -7559,10 +7578,21 @@ public:
     free_.emplace_back(p, capacity);
   }
 
+  void Trim() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& [p, cap] : free_)
+      (void)hipFree(p);
+    free_.clear();
+  }
+
 private:
   std::mutex mu_;
   std::vector<std::pair<void*, std::size_t>> free_;
 };
+
+void TrimSnapshotPool() {
+  SnapshotDevicePool::Instance().Trim();
+}
 
 struct SessionSnapshot::Data {
   ~Data() {
@@ -7881,7 +7911,14 @@ bool Session::AppendAll(std::span<const std::int32_t> tokens,
   impl_->pos_before_last = impl_->position;
   impl_->last_rows = static_cast<int>(tokens.size());
   impl_->all_rows = true;
-  impl_->Forward(tokens);
+  try {
+    impl_->Forward(tokens);
+  } catch (const std::exception& e) {
+    impl_->all_rows = false;
+    if (error != nullptr)
+      *error = e.what();
+    return false;
+  }
   impl_->all_rows = false;
   return true;
 }
@@ -7949,9 +7986,15 @@ bool Session::Append(std::span<const std::int32_t> tokens, std::string* error) {
     return false;
   }
   const std::size_t chunk = impl_->banked ? 2 * impl_->bank_rows : kMaxBatch;
-  for (std::size_t off = 0; off < tokens.size(); off += chunk) {
-    impl_->Forward(
-        tokens.subspan(off, std::min<std::size_t>(chunk, tokens.size() - off)));
+  try {
+    for (std::size_t off = 0; off < tokens.size(); off += chunk) {
+      impl_->Forward(tokens.subspan(
+          off, std::min<std::size_t>(chunk, tokens.size() - off)));
+    }
+  } catch (const std::exception& e) {
+    if (error != nullptr)
+      *error = e.what();
+    return false;
   }
   return true;
 }
@@ -8144,7 +8187,11 @@ bool Model::StepBatch(std::span<Session* const> sessions,
   int off = 0;
   for (std::size_t b = 0; b < nb; ++b) {
     Session::Impl& r = *impls[b];
-    r.EnsureCapacity(r.position + static_cast<std::uint32_t>(rows[b]));
+    try {
+      r.EnsureCapacity(r.position + static_cast<std::uint32_t>(rows[b]));
+    } catch (const std::exception& e) {
+      return fail(e.what());
+    }
     r.Activate(0);
     r.pos_base = r.position;
     const int pos = static_cast<int>(r.position);
