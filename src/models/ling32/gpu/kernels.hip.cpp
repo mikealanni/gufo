@@ -707,7 +707,7 @@ __global__ __launch_bounds__(256) void KdaDecodeKernel(
   }
 }
 
-template <typename G>
+template<typename G>
 __global__ __launch_bounds__(128) void KdaDecodeOutKernel(
     const float* __restrict__ so, const G* __restrict__ ga,
     const float* __restrict__ norm_w, float* __restrict__ out, float eps) {
@@ -808,14 +808,13 @@ __global__ void EncodeQ8Kernel(const void* __restrict__ src,
 
 constexpr int kConvChunk = 64;
 
-template <typename T>
+template<typename T>
 __global__ void KdaConvBatchKernel(
     const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
-    const float* __restrict__ cq,
-    const float* __restrict__ ck, const float* __restrict__ cv,
-    const float* __restrict__ history, float* __restrict__ oq,
-    float* __restrict__ ok, float* __restrict__ ov, std::uint32_t channels,
-    std::uint32_t n) {
+    const float* __restrict__ cq, const float* __restrict__ ck,
+    const float* __restrict__ cv, const float* __restrict__ history,
+    float* __restrict__ oq, float* __restrict__ ok, float* __restrict__ ov,
+    std::uint32_t channels, std::uint32_t n) {
   const std::uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= channels)
     return;
@@ -848,7 +847,7 @@ __global__ void KdaConvBatchKernel(
   }
 }
 
-template <typename T>
+template<typename T>
 __global__ void KdaConvHistKernel(const T* __restrict__ q,
                                   const T* __restrict__ k,
                                   const T* __restrict__ v,
@@ -883,7 +882,7 @@ __device__ void WaveSumN(float (&a)[N]) {
       a[i] += XorLane(a[i], off);
 }
 
-template <typename F>
+template<typename F>
 __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
     const float* __restrict__ q, const float* __restrict__ k,
     const float* __restrict__ v, const F* __restrict__ fa,
@@ -1931,8 +1930,7 @@ void KdaDecode(const float* q, const float* k, const float* v, const float* fa,
                      dim3(256), 0, stream, q, k, v, fa, beta, dt, sa, state, so,
                      lower_bound, eps);
   hipLaunchKernelGGL(KdaDecodeOutKernel<float>, dim3(heads), dim3(128), 0,
-                     stream, so,
-                     ga, norm_w, out, eps);
+                     stream, so, ga, norm_w, out, eps);
 }
 
 __global__ void SplitHiLoKernel(const float* __restrict__ in,
@@ -1996,7 +1994,7 @@ void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
       dim3(128), 0, stream, src, static_cast<std::uint8_t*>(dst), blocks, type);
 }
 
-template <typename T>
+template<typename T>
 static void KdaConvBatchT(const T* q, const T* k, const T* v, const float* cq,
                           const float* ck, const float* cv, float* history,
                           float* oq, float* ok, float* ov,
@@ -2025,7 +2023,7 @@ void KdaConvBatch(const __half* q, const __half* k, const __half* v,
   KdaConvBatchT(q, k, v, cq, ck, cv, history, oq, ok, ov, channels, n, stream);
 }
 
-template <typename F>
+template<typename F>
 static void KdaRecurBatchT(const float* q, const float* k, const float* v,
                            const F* fa, const F* ga, const float* beta,
                            const float* dt, const float* sa,

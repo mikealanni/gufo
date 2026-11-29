@@ -1606,15 +1606,13 @@ struct Session::Impl {
                      static_cast<const float*>(w.conv_q.data),
                      static_cast<const float*>(w.conv_k.data),
                      static_cast<const float*>(w.conv_v.data),
-                     layers[l].conv.F(), oq.F(), ok.F(), ov.F(), di, n,
-                     stream);
+                     layers[l].conv.F(), oq.F(), ok.F(), ov.F(), di, n, stream);
       } else {
         KdaConvBatch(q.F(), k.F(), v.F(),
                      static_cast<const float*>(w.conv_q.data),
                      static_cast<const float*>(w.conv_k.data),
                      static_cast<const float*>(w.conv_v.data),
-                     layers[l].conv.F(), oq.F(), ok.F(), ov.F(), di, n,
-                     stream);
+                     layers[l].conv.F(), oq.F(), ok.F(), ov.F(), di, n, stream);
       }
       if (qkv_bank < 0 || !npu_fag) {
         Proj(w.ssm_f_a, xn.F(), fa.F(), di, h, n);

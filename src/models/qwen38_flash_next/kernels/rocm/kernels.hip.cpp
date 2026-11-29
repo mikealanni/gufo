@@ -10029,11 +10029,10 @@ __global__ void NpuDecodeOutputKernel(const std::uint8_t* __restrict__ in,
 }
 
 /// NpuDecodeOutputKernel writing F16 rows (no accumulate).
-__global__ void NpuDecodeOutputHalfKernel(const std::uint8_t* __restrict__ in,
-                                      __half* __restrict__ out,
-                                      std::uint32_t tokens, std::uint32_t cols,
-                                      std::size_t out_pitch, std::uint32_t col0,
-                                      std::uint32_t valid_cols) {
+__global__ void NpuDecodeOutputHalfKernel(
+    const std::uint8_t* __restrict__ in, __half* __restrict__ out,
+    std::uint32_t tokens, std::uint32_t cols, std::size_t out_pitch,
+    std::uint32_t col0, std::uint32_t valid_cols) {
   const std::size_t g = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
   const std::size_t total_groups =
       std::size_t{NpuPaddedRows(tokens)} * cols / 8;
