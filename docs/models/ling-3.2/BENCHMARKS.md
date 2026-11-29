@@ -3,6 +3,19 @@
 Measured 2026-11-25 on one Strix Halo (gfx1151) machine with the bartowski `Ling-3.2-air-Q4_K_M`
 GGUF, GPU + NPU as in [README.md](README.md), greedy, stock VM settings, nothing else using the GPU.
 
+## Prefill, 2026-11-29
+
+Fabric clock held (`bench-mode on`), NPU on, `gufo bench`, three runs each:
+
+| Prefill | tok/s | decode tok/s |
+| --- | --- | --- |
+| `-p 2048` | 1,924 to 1,936 | 37.0 |
+| `-p 8192` | 2,330 to 2,344 | 37.0 |
+| `-p 8192 -d 32768` | 2,125 to 2,132 | 34.7 |
+
+A 50k-token real prompt takes about 4,090 ms per 8,192-token pair (about 2,000 tok/s). The tables
+below are the earlier measurements.
+
 ## Prefill
 
 `gufo bench -p <n>`, three runs per cell, median shown, NPU through `GUFO_NPU_DIR`.
