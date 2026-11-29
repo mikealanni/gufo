@@ -87,3 +87,8 @@ with DFlash2 (3.56 accepted per step, verify 73 ms) and 49.7 with DSpark (2.84) 
 plain; prose 32.8 (1.60) and 27.4 (1.15) against 37.2 plain; documentation text at 8K depth
 about 39.4 with DFlash2 (2.37) against 34.3 plain, and at 24K about 30.4 (1.72) against 30.0
 (the last two from step times). Depths beyond 24K have not been measured for this model.
+
+After keeping `attn_rel` as Q8 (its F32 conversion had disabled the fused q/rel/k/v/gate decode kernel), plain greedy
+decode of the Coder is 40.2 tok/s on a short prompt and 35.8 at 8.8K depth (harness, alternating runs), 8K prefill with
+the NPU and GPTQ 2,890 ms (unchanged). The speculative rows above were measured before this change.
+
