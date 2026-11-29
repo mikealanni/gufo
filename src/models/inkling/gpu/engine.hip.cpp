@@ -1,7 +1,9 @@
 #include "src/models/inkling/gpu/engine.hpp"
 
+#include <dirent.h>
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
+#include <sys/resource.h>
 
 #include <algorithm>
 #include <atomic>
@@ -2956,6 +2958,15 @@ public:
   // one physical allocation never exceeds this: no large contiguous block
   static constexpr std::size_t kMaxRunChunks = 32;
   static inline std::atomic<std::size_t> mapped_bytes{0};
+  static std::size_t OpenFiles() {
+    std::size_t n = 0;
+    if (DIR* d = opendir("/proc/self/fd")) {
+      while (readdir(d) != nullptr)
+        ++n;
+      closedir(d);
+    }
+    return n;
+  }
   struct Region {
     char* base{nullptr};
     std::size_t reserved{0};
@@ -2970,6 +2981,16 @@ public:
       const char* e = std::getenv("INKLING_LAZY_KV");
       if (e == nullptr || e[0] != '1')
         return false;
+      // every hipMemCreate handle holds a dmabuf file descriptor: with the
+      // usual soft limit of 1024 the driver reports "out of memory" for a 2 MB
+      // request once about 1000 chunk runs are mapped. Lift it to the hard
+      // limit.
+      rlimit limit{};
+      if (getrlimit(RLIMIT_NOFILE, &limit) == 0 &&
+          limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        (void)setrlimit(RLIMIT_NOFILE, &limit);
+      }
       int dev = 0;
       int ok = 0;
       return hipGetDevice(&dev) == hipSuccess &&
@@ -3031,7 +3052,7 @@ public:
             std::string("out of GPU memory growing a session cache (") +
             hipGetErrorString(err) + ", " + std::to_string(run * kChunk >> 20) +
             " MB, " + std::to_string(mapped_bytes.load() >> 20) +
-            " MB mapped)");
+            " MB mapped, " + std::to_string(OpenFiles()) + " open files)");
       }
       HIP_OK(hipMemMap(at, run * kChunk, 0, r.handles[c], 0));
       hipMemAccessDesc access = {};
