@@ -40,9 +40,10 @@ requests (`--speculative mtp --mtp-model embedded`; sampled, penalised or gramma
 
 ## NPU prefill
 
-Two token banks of 4096 rows run layer-outer, bank-inner. The KDA q/k/v projections (12 slices of
-1,024 columns, K = 2,560) are submitted for the next layer while the other bank computes, and the
-shared-expert gate/up overlaps the routed experts. Weights are encoded on the GPU into pinned
+Two token banks of 4096 rows run layer-outer, bank-inner. The KDA q/k/v/f_a/g_a projections (20 slices of
+1,024 columns, K = 2,560, decoded to F16) are submitted for the next layer while the other bank
+computes. The shared-expert gate/up overlaps the router and the routed gate/up GEMM, and its down
+projection (K = 768, three slices) overlaps the routed down GEMM. Weights are encoded on the GPU into pinned
 memory and then moved to NPU-only pages. The activation and output buffers are released at the
 first decode token and recreated before the next prefill of 4,096 tokens or more. A weight buffer
 imported as a userptr mapping measurably stalls GPU decode (see the port notes), the private pages
@@ -52,7 +53,14 @@ do not. Prompts shorter than 8,192 tokens run the single-bank path (shared exper
 
 The NPU path uses block-float arithmetic; the final logits shift by 0.1 to 0.9 against the GPU-only
 path and the top token is unchanged on the prompts tested. Greedy outputs diverge from the GPU-only
-path at near-ties. No KL measurement has been made yet.
+path at near-ties.
+
+Last-token KL on five real-text windows of 16k to 20k tokens, new defaults against the earlier NPU
+configuration: 0.004 to 0.046, median 0.010. Against the GPU-only path the earlier NPU
+configuration measured 0.036 to 0.038 and the current one 0.043 to 0.068 on two windows. The KDA
+f_a/g_a offload, the shared-down offload and the hi/lo beta/gate each add part of that;
+`LING_NPU_FAG_OFF=1`, `LING_NPU_DOWN_OFF=1` and `LING_F32_SMALL=1` switch them off (about -8%,
+-0.7% and -1.2% prefill).
 
 ## Chat template, tools and reasoning effort
 
@@ -71,12 +79,14 @@ tokens, `medium` 4,096, `high` 16,384, `xhigh` and `max` uncapped.
 
 `LING_VALIDATE=1` (finite/range checks), `LING_GUARD=1` (buffer canaries), `LING_PF_TIMING=1`,
 `LING_PROF=1`, `LING_DEBUG_LAYERS=1`, `LING_NO_SYNC_SPARSE=1`, `LING_GRAPH=1`,
-`LING_SPEC_PREFILL_MLA=1` (verify with the prefill MLA path), `LING_F32_ROUTER=1`.
+`LING_SPEC_PREFILL_MLA=1` (verify with the prefill MLA path), `LING_F32_ROUTER=1`,
+`LING_NPU_FAG_OFF=1`, `LING_NPU_F32_OUT=1`, `LING_NPU_DOWN_OFF=1`, `LING_F32_SMALL=1`,
+`LING_ROUTER_NARROW=1`.
 
 ## Known limits
 
 - The first decode seconds after a long prefill include a one-time 0.4 to 0.8 s hiccup (NPU buffer
   release); plain decode at 16k to 64k tokens measures 30 to 34.5 tok/s over 300 tokens.
-- Real-text prefill is 1,600 to 1,700 tok/s at 10k to 24k tokens; the 1,800+ figures are `gufo bench`
-  with its repeating token pattern, which touches few experts.
+- Real-text prefill is about 2,000 tok/s on a 50k-token prompt; `gufo bench` (2,330 at 8k) uses a
+  repeating token pattern that touches few experts.
 - Serve MTP has no continuation snapshots yet (the Ling engine has none), so a repeated prefix is prefilled again.

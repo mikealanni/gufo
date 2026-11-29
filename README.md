@@ -44,7 +44,7 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 | Flint | UD-Q4_K_XL | shared expert and QKV, two-bank pipeline | prompt lookup (no draft model) |
 | GLM-5.3 Flash | AJ-IQ2_XXS / RCO-152E Q3_K_M | KDA q/k/v and shared expert, two-bank lock-step | DFlash2 with prompt-lookup drafts |
 | Laguna S 2.1 | UD-Q4_K_M | shared expert, two-bank pipeline | DFlash v1 (block-diffusion) |
-| Ling 3.2 Air | Q4_K_M | KDA q/k/v and shared expert, two-bank pipeline | MTP (embedded layer) |
+| Ling 3.2 Air | Q4_K_M | KDA q/k/v/f/g and shared expert gate/up/down, two-bank pipeline | MTP (embedded layer) |
 | Raon-1 mini | Q4_K_M | q/k/v/g, MLA gate and shared expert, two-bank pipeline | DFlash2 |
 
 ## Speed
@@ -184,12 +184,13 @@ Details: [docs/models/laguna](docs/models/laguna/)
 
 ### Ling 3.2 Air
 
-| Prefill, tok/s | GPU only | GPU + NPU |
+| Prefill with the NPU, tok/s | prefill | decode |
 | --- | --- | --- |
-| `-p 2048` | 1,828 | 1,821 (-0.4%) |
-| `-p 4096` | 1,815 | 1,842 (+1.5%) |
-| `-p 8192` | 1,701 | 1,854 (+9.0%) |
-| `-p 16384` | 1,624 | 1,566 (-3.5%) |
+| `-p 2048` | 1,930 | 37.0 |
+| `-p 8192` | **2,330 to 2,344** | 37.0 |
+| `-p 8192 -d 32768` | 2,125 to 2,132 | 34.7 |
+
+Real text (50k-token prompt, `gufo prompt`) prefills at about 2,000 tok/s.
 
 | Decode, tok/s | plain | MTP, 2 drafts |
 | --- | --- | --- |

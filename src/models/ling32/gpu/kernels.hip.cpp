@@ -16,6 +16,26 @@ constexpr int kMaxGroups = 8;
 constexpr int kMaxUsed = 8;
 constexpr int kMaxGroupsUsed = 4;
 
+__device__ __forceinline__ float Ld(const float& v) {
+  return v;
+}
+
+__device__ __forceinline__ float Ld(const __half& v) {
+  return __half2float(v);
+}
+
+__device__ __forceinline__ float4 Load4(const float* p) {
+  return *reinterpret_cast<const float4*>(p);
+}
+
+__device__ __forceinline__ float4 Load4(const __half* p) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(p);
+  const __half2 lo = *reinterpret_cast<const __half2*>(&raw.x);
+  const __half2 hi = *reinterpret_cast<const __half2*>(&raw.y);
+  return make_float4(__low2float(lo), __high2float(lo), __low2float(hi),
+                     __high2float(hi));
+}
+
 __device__ float Sigmoid(float v) {
   return 1.0F / (1.0F + __expf(-v));
 }
@@ -594,9 +614,34 @@ constexpr int kMlaHeadsPerWave = 4;
 constexpr int kMlaLaneLatent = kMlaLatent / kWave;
 constexpr int kMlaLaneRope = (kMlaKey - kMlaLatent) / kWave;
 
+__device__ __forceinline__ float XorLane(float v, int offset) {
+#if defined(__gfx1151__)
+  const int bits = __builtin_bit_cast(int, v);
+  switch (offset) {
+    case 1:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x161, 0xF, 0xF, false));
+    case 2:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x162, 0xF, 0xF, false));
+    case 4:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x164, 0xF, 0xF, false));
+    case 8:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_update_dpp(0, bits, 0x168, 0xF, 0xF, false));
+    case 16:
+      return __builtin_bit_cast(
+          float, __builtin_amdgcn_permlanex16(bits, bits, 0x76543210,
+                                              0xfedcba98, false, false));
+  }
+#endif
+  return __shfl_xor(v, offset);
+}
+
 __device__ float WaveSum32(float v) {
   for (int off = kWave / 2; off > 0; off >>= 1)
-    v += __shfl_xor(v, off);
+    v += XorLane(v, off);
   return v;
 }
 
@@ -662,8 +707,9 @@ __global__ __launch_bounds__(256) void KdaDecodeKernel(
   }
 }
 
+template<typename G>
 __global__ __launch_bounds__(128) void KdaDecodeOutKernel(
-    const float* __restrict__ so, const float* __restrict__ ga,
+    const float* __restrict__ so, const G* __restrict__ ga,
     const float* __restrict__ norm_w, float* __restrict__ out, float eps) {
   __shared__ float part[4];
   const std::size_t base = static_cast<std::size_t>(blockIdx.x) * 128;
@@ -675,7 +721,7 @@ __global__ __launch_bounds__(128) void KdaDecodeOutKernel(
   __syncthreads();
   const float total = part[0] + part[1] + part[2] + part[3];
   out[base + tid] =
-      val * rsqrtf(total + eps) * norm_w[tid] * Sigmoid(ga[base + tid]);
+      val * rsqrtf(total + eps) * norm_w[tid] * Sigmoid(Ld(ga[base + tid]));
 }
 
 // ---- batched prefill kernels ----
@@ -709,18 +755,32 @@ __global__ void MoeCombineBatchKernel(const __half* __restrict__ parts,
                                       const float* __restrict__ weights,
                                       const float* __restrict__ shared,
                                       float* __restrict__ out,
-                                      std::uint32_t used,
-                                      std::uint32_t hidden) {
-  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+                                      std::uint32_t used, std::uint32_t hidden,
+                                      bool accumulate) {
+  const std::uint32_t c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::size_t t = blockIdx.y;
   if (c >= hidden)
     return;
-  float acc = shared[t * hidden + c];
-  for (std::uint32_t e = 0; e < used; ++e) {
-    acc += weights[t * used + e] *
-           __half2float(parts[(t * used + e) * hidden + c]);
+  float4 acc = *reinterpret_cast<const float4*>(shared + t * hidden + c);
+  if (accumulate) {
+    const float4 r = *reinterpret_cast<const float4*>(out + t * hidden + c);
+    acc.x += r.x;
+    acc.y += r.y;
+    acc.z += r.z;
+    acc.w += r.w;
   }
-  out[t * hidden + c] = acc;
+  for (std::uint32_t e = 0; e < used; ++e) {
+    const float w = weights[t * used + e];
+    const uint2 raw =
+        *reinterpret_cast<const uint2*>(parts + (t * used + e) * hidden + c);
+    const __half2 lo = *reinterpret_cast<const __half2*>(&raw.x);
+    const __half2 hi = *reinterpret_cast<const __half2*>(&raw.y);
+    acc.x += w * __low2float(lo);
+    acc.y += w * __high2float(lo);
+    acc.z += w * __low2float(hi);
+    acc.w += w * __high2float(hi);
+  }
+  *reinterpret_cast<float4*>(out + t * hidden + c) = acc;
 }
 
 __global__ void EncodeQ8Kernel(const void* __restrict__ src,
@@ -748,19 +808,19 @@ __global__ void EncodeQ8Kernel(const void* __restrict__ src,
 
 constexpr int kConvChunk = 64;
 
+template<typename T>
 __global__ void KdaConvBatchKernel(
-    const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const float* __restrict__ cq,
-    const float* __restrict__ ck, const float* __restrict__ cv,
-    const float* __restrict__ history, float* __restrict__ oq,
-    float* __restrict__ ok, float* __restrict__ ov, std::uint32_t channels,
-    std::uint32_t n) {
+    const T* __restrict__ q, const T* __restrict__ k, const T* __restrict__ v,
+    const float* __restrict__ cq, const float* __restrict__ ck,
+    const float* __restrict__ cv, const float* __restrict__ history,
+    float* __restrict__ oq, float* __restrict__ ok, float* __restrict__ ov,
+    std::uint32_t channels, std::uint32_t n) {
   const std::uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= channels)
     return;
   const std::uint32_t t0 = blockIdx.y * kConvChunk;
   const std::uint32_t t1 = min(n, t0 + kConvChunk);
-  const float* in[3] = {q, k, v};
+  const T* in[3] = {q, k, v};
   const float* cw[3] = {cq, ck, cv};
   float* out[3] = {oq, ok, ov};
   const std::size_t hist_len = 3 * static_cast<std::size_t>(channels);
@@ -771,11 +831,12 @@ __global__ void KdaConvBatchKernel(
     for (int j = 0; j < 3; ++j) {
       const int src = static_cast<int>(t0) - 3 + j;
       h[j] = src >= 0
-                 ? in[bank][static_cast<std::size_t>(src) * channels + ch]
+                 ? Ld(in[bank][static_cast<std::size_t>(src) * channels + ch])
                  : hist[(src + 3) * static_cast<std::size_t>(channels) + ch];
     }
     for (std::uint32_t t = t0; t < t1; ++t) {
-      const float raw = in[bank][static_cast<std::size_t>(t) * channels + ch];
+      const float raw =
+          Ld(in[bank][static_cast<std::size_t>(t) * channels + ch]);
       const float acc =
           tap[3] * raw + tap[0] * h[0] + tap[1] * h[1] + tap[2] * h[2];
       out[bank][static_cast<std::size_t>(t) * channels + ch] = Silu(acc);
@@ -786,15 +847,16 @@ __global__ void KdaConvBatchKernel(
   }
 }
 
-__global__ void KdaConvHistKernel(const float* __restrict__ q,
-                                  const float* __restrict__ k,
-                                  const float* __restrict__ v,
+template<typename T>
+__global__ void KdaConvHistKernel(const T* __restrict__ q,
+                                  const T* __restrict__ k,
+                                  const T* __restrict__ v,
                                   float* __restrict__ history,
                                   std::uint32_t channels, std::uint32_t n) {
   const std::uint32_t ch = blockIdx.x * blockDim.x + threadIdx.x;
   if (ch >= channels)
     return;
-  const float* in[3] = {q, k, v};
+  const T* in[3] = {q, k, v};
   const std::size_t hist_len = 3 * static_cast<std::size_t>(channels);
   for (int bank = 0; bank < 3; ++bank) {
     float* hist = history + bank * hist_len;
@@ -802,7 +864,7 @@ __global__ void KdaConvHistKernel(const float* __restrict__ q,
     for (int j = 0; j < 3; ++j) {
       const int src = static_cast<int>(n) - 3 + j;
       h[j] = src >= 0
-                 ? in[bank][static_cast<std::size_t>(src) * channels + ch]
+                 ? Ld(in[bank][static_cast<std::size_t>(src) * channels + ch])
                  : hist[(src + 3) * static_cast<std::size_t>(channels) + ch];
     }
     for (int j = 0; j < 3; ++j)
@@ -810,12 +872,20 @@ __global__ void KdaConvHistKernel(const float* __restrict__ q,
   }
 }
 
-constexpr int kRecurRowsPerWave = 4;
-constexpr int kRecurRowsPerBlock = 32;
+constexpr int kRecurRowsPerWave = 16;
+constexpr int kRecurRowsPerBlock = 128;
 
+template<int N>
+__device__ void WaveSumN(float (&a)[N]) {
+  for (int off = kWave / 2; off > 0; off >>= 1)
+    for (int i = 0; i < N; ++i)
+      a[i] += XorLane(a[i], off);
+}
+
+template<typename F>
 __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
     const float* __restrict__ q, const float* __restrict__ k,
-    const float* __restrict__ v, const float* __restrict__ fa,
+    const float* __restrict__ v, const F* __restrict__ fa,
     const float* __restrict__ beta, const float* __restrict__ dt,
     const float* __restrict__ sa, float* __restrict__ state,
     float* __restrict__ so, std::uint32_t n, std::uint32_t heads,
@@ -825,77 +895,121 @@ __global__ __launch_bounds__(256) void KdaRecurBatchKernel(
   const int wave = threadIdx.x / kWave;
   const std::size_t di = static_cast<std::size_t>(heads) * 128;
   const std::size_t hoff = static_cast<std::size_t>(h) * 128;
+  const int row0 = blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave;
   const float a = sa[h];
   const float4 d4 = *reinterpret_cast<const float4*>(dt + hoff + lane * 4);
   float4 s[kRecurRowsPerWave];
   for (int r = 0; r < kRecurRowsPerWave; ++r) {
-    const int row =
-        blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
     s[r] = *(reinterpret_cast<const float4*>(
-                 state + (hoff + static_cast<std::size_t>(row)) * 128) +
+                 state + (hoff + static_cast<std::size_t>(row0 + r)) * 128) +
              lane);
   }
   const float out_scale = rsqrtf(128.0F);
-  for (std::uint32_t t = 0; t < n; ++t) {
+
+  float4 q4;
+  float4 k4;
+  float4 f4;
+  float vr[kRecurRowsPerWave];
+  float braw;
+  const auto load = [&](std::uint32_t t) {
     const std::size_t base = t * di + hoff;
-    const float4 q4 = *reinterpret_cast<const float4*>(q + base + lane * 4);
-    const float4 k4 = *reinterpret_cast<const float4*>(k + base + lane * 4);
-    const float4 f4 = *reinterpret_cast<const float4*>(fa + base + lane * 4);
-    float qv[4] = {q4.x, q4.y, q4.z, q4.w};
-    float kv[4] = {k4.x, k4.y, k4.z, k4.w};
+    q4 = *reinterpret_cast<const float4*>(q + base + lane * 4);
+    k4 = *reinterpret_cast<const float4*>(k + base + lane * 4);
+    f4 = Load4(fa + base + lane * 4);
+    for (int r = 0; r < kRecurRowsPerWave; ++r)
+      vr[r] = v[base + row0 + r];
+    braw = beta[static_cast<std::size_t>(t) * heads + h];
+  };
+  const auto partials = [&](float (&p)[3]) {
+    p[0] = q4.x * q4.x + q4.y * q4.y + q4.z * q4.z + q4.w * q4.w;
+    p[1] = k4.x * k4.x + k4.y * k4.y + k4.z * k4.z + k4.w * k4.w;
+    p[2] = q4.x * k4.x + q4.y * k4.y + q4.z * k4.z + q4.w * k4.w;
+  };
+
+  float qv[4];
+  float kv[4];
+  float dec[4];
+  float kq;
+  float b;
+  float vcur[kRecurRowsPerWave];
+  const auto finish = [&](const float (&p)[3]) {
+    const float qn = rsqrtf(p[0] + eps);
+    const float kn = rsqrtf(p[1] + eps);
+    const float qa[4] = {q4.x, q4.y, q4.z, q4.w};
+    const float ka[4] = {k4.x, k4.y, k4.z, k4.w};
     const float fv[4] = {f4.x + d4.x, f4.y + d4.y, f4.z + d4.z, f4.w + d4.w};
-    float dec[4];
-    float qq = 0.0F;
-    float kk = 0.0F;
     for (int e = 0; e < 4; ++e) {
+      qv[e] = qa[e] * qn;
+      kv[e] = ka[e] * kn;
       dec[e] = __expf(lower_bound * Sigmoid(fv[e] * a));
-      qq += qv[e] * qv[e];
-      kk += kv[e] * kv[e];
     }
-    const float qn = rsqrtf(WaveSum32(qq) + eps);
-    const float kn = rsqrtf(WaveSum32(kk) + eps);
-    for (int e = 0; e < 4; ++e) {
-      qv[e] *= qn;
-      kv[e] *= kn;
-    }
-    const float b = Sigmoid(beta[static_cast<std::size_t>(t) * heads + h]);
+    kq = p[2] * qn * kn;
+    b = Sigmoid(braw);
+    for (int r = 0; r < kRecurRowsPerWave; ++r)
+      vcur[r] = vr[r];
+  };
+
+  if (n > 0) {
+    load(0);
+    float p[3];
+    partials(p);
+    WaveSumN<3>(p);
+    finish(p);
+  }
+  for (std::uint32_t t = 0; t < n; ++t) {
+    const bool more = t + 1 < n;
+    if (more)
+      load(t + 1);
+    float red[2 * kRecurRowsPerWave + 3];
+    float4 sv[kRecurRowsPerWave];
     for (int r = 0; r < kRecurRowsPerWave; ++r) {
-      const int row =
-          blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
-      float4 sv = s[r];
-      sv.x *= dec[0];
-      sv.y *= dec[1];
-      sv.z *= dec[2];
-      sv.w *= dec[3];
-      const float u =
-          WaveSum32(sv.x * kv[0] + sv.y * kv[1] + sv.z * kv[2] + sv.w * kv[3]);
-      const float delta = (v[base + row] - u) * b;
-      sv.x += delta * kv[0];
-      sv.y += delta * kv[1];
-      sv.z += delta * kv[2];
-      sv.w += delta * kv[3];
-      const float o =
-          WaveSum32(sv.x * qv[0] + sv.y * qv[1] + sv.z * qv[2] + sv.w * qv[3]);
-      s[r] = sv;
+      sv[r] = s[r];
+      sv[r].x *= dec[0];
+      sv[r].y *= dec[1];
+      sv[r].z *= dec[2];
+      sv[r].w *= dec[3];
+      red[r] =
+          sv[r].x * kv[0] + sv[r].y * kv[1] + sv[r].z * kv[2] + sv[r].w * kv[3];
+      red[kRecurRowsPerWave + r] =
+          sv[r].x * qv[0] + sv[r].y * qv[1] + sv[r].z * qv[2] + sv[r].w * qv[3];
+    }
+    float p[3] = {0.0F, 0.0F, 0.0F};
+    if (more)
+      partials(p);
+    red[2 * kRecurRowsPerWave] = p[0];
+    red[2 * kRecurRowsPerWave + 1] = p[1];
+    red[2 * kRecurRowsPerWave + 2] = p[2];
+    WaveSumN<2 * kRecurRowsPerWave + 3>(red);
+    const std::size_t base = t * di + hoff;
+    for (int r = 0; r < kRecurRowsPerWave; ++r) {
+      const float delta = (vcur[r] - red[r]) * b;
+      sv[r].x += delta * kv[0];
+      sv[r].y += delta * kv[1];
+      sv[r].z += delta * kv[2];
+      sv[r].w += delta * kv[3];
+      s[r] = sv[r];
       if (lane == 0)
-        so[base + row] = o * out_scale;
+        so[base + row0 + r] =
+            (red[kRecurRowsPerWave + r] + delta * kq) * out_scale;
     }
     if (ckpt != nullptr) {
       for (int r = 0; r < kRecurRowsPerWave; ++r) {
-        const int row =
-            blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
         *(reinterpret_cast<float4*>(
               ckpt + static_cast<std::size_t>(t) * heads * 128 * 128 +
-              (hoff + static_cast<std::size_t>(row)) * 128) +
+              (hoff + static_cast<std::size_t>(row0 + r)) * 128) +
           lane) = s[r];
       }
     }
+    if (more) {
+      const float pn[3] = {red[2 * kRecurRowsPerWave],
+                           red[2 * kRecurRowsPerWave + 1],
+                           red[2 * kRecurRowsPerWave + 2]};
+      finish(pn);
+    }
   }
   for (int r = 0; r < kRecurRowsPerWave; ++r) {
-    const int row =
-        blockIdx.y * kRecurRowsPerBlock + wave * kRecurRowsPerWave + r;
-    *(reinterpret_cast<float4*>(state +
-                                (hoff + static_cast<std::size_t>(row)) * 128) +
+    *(reinterpret_cast<float4*>(
+          state + (hoff + static_cast<std::size_t>(row0 + r)) * 128) +
       lane) = s[r];
   }
 }
@@ -1175,19 +1289,20 @@ __global__ void BuildKvHalfKernel(const float* __restrict__ kn,
   }
 }
 
-constexpr int kWQ = 64;
-constexpr int kWK = 32;
+constexpr int kWQ = 128;
+constexpr int kWK = 64;
+constexpr int kWThreads = kWQ / 16 * 32;
 constexpr int kKS = 200;
-constexpr int kVS = 40;
-constexpr int kPS = 40;
+constexpr int kVS = kWK + 8;
+constexpr int kPS = kWK + 8;
 
-__global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
+__global__ __launch_bounds__(kWThreads) void MlaWmmaAttnKernel(
     const __half* __restrict__ q16, const __half* __restrict__ k16,
     const __half* __restrict__ v16, float* __restrict__ out, std::uint32_t n,
     std::uint32_t pos0, float scale) {
   __shared__ __attribute__((aligned(16))) _Float16 Ks[kWK][kKS];
   __shared__ __attribute__((aligned(16))) _Float16 Vt[128][kVS];
-  __shared__ __attribute__((aligned(16))) _Float16 Ps[4][16][kPS];
+  __shared__ __attribute__((aligned(16))) _Float16 Ps[kWQ / 16][16][kPS];
   const int tid = threadIdx.x;
   const int wave = tid / 32;
   const int lane = tid % 32;
@@ -1222,7 +1337,7 @@ __global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
   const std::uint32_t key_end = pos0 + last_q + 1;
   for (std::uint32_t k0 = 0; k0 < key_end; k0 += kWK) {
     __syncthreads();
-    for (int idx = tid; idx < kWK * 24; idx += 128) {
+    for (int idx = tid; idx < kWK * 24; idx += kWThreads) {
       const int r = idx / 24;
       const int c8 = idx % 24;
       const std::uint32_t s = k0 + r;
@@ -1232,7 +1347,7 @@ __global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
             k16 + (static_cast<std::size_t>(s) * 32 + h) * 192 + c8 * 8);
       *reinterpret_cast<uint4*>(&Ks[r][c8 * 8]) = val;
     }
-    for (int idx = tid; idx < kWK * 16; idx += 128) {
+    for (int idx = tid; idx < kWK * 16; idx += kWThreads) {
       const int r = idx / 16;
       const int c8 = idx % 16;
       const std::uint32_t s = k0 + r;
@@ -1245,8 +1360,8 @@ __global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
         Vt[c8 * 8 + j][r] = hv[j];
     }
     __syncthreads();
-    v8f sc[2];
-    for (int kt = 0; kt < 2; ++kt) {
+    v8f sc[kWK / 16];
+    for (int kt = 0; kt < kWK / 16; ++kt) {
       v8f acc = v8f{};
       for (int ks = 0; ks < 12; ++ks) {
         const v16h b =
@@ -1258,36 +1373,38 @@ __global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
     float corr[8];
     for (int i = 0; i < 8; ++i) {
       const std::uint32_t t = wq0 + 2 * i + half_id;
-      float v0 = sc[0][i] * scale;
-      float v1 = sc[1][i] * scale;
-      const std::uint32_t s0 = k0 + col;
-      const std::uint32_t s1 = k0 + 16 + col;
+      float v[kWK / 16];
       const bool ok_row = t < n;
-      if (!(ok_row && s0 <= pos0 + t && s0 < key_end))
-        v0 = -INFINITY;
-      if (!(ok_row && s1 <= pos0 + t && s1 < key_end))
-        v1 = -INFINITY;
-      float mx = fmaxf(v0, v1);
+      float mx = -INFINITY;
+      for (int kt = 0; kt < kWK / 16; ++kt) {
+        v[kt] = sc[kt][i] * scale;
+        const std::uint32_t s0 = k0 + kt * 16 + col;
+        if (!(ok_row && s0 <= pos0 + t && s0 < key_end))
+          v[kt] = -INFINITY;
+        mx = fmaxf(mx, v[kt]);
+      }
       for (int off = 8; off > 0; off >>= 1)
         mx = fmaxf(mx, __shfl_xor(mx, off, 16));
       const float mn = fmaxf(m[i], mx);
       corr[i] = mn == -INFINITY ? 1.0F : __expf(m[i] - mn);
-      const float p0 = v0 == -INFINITY ? 0.0F : __expf(v0 - mn);
-      const float p1 = v1 == -INFINITY ? 0.0F : __expf(v1 - mn);
-      lsum[i] = lsum[i] * corr[i] + p0 + p1;
+      float psum = 0.0F;
+      for (int kt = 0; kt < kWK / 16; ++kt) {
+        const float p = v[kt] == -INFINITY ? 0.0F : __expf(v[kt] - mn);
+        psum += p;
+        Ps[wave][2 * i + half_id][kt * 16 + col] = static_cast<_Float16>(p);
+      }
+      lsum[i] = lsum[i] * corr[i] + psum;
       m[i] = mn;
-      Ps[wave][2 * i + half_id][col] = static_cast<_Float16>(p0);
-      Ps[wave][2 * i + half_id][16 + col] = static_cast<_Float16>(p1);
     }
     for (int dt = 0; dt < 8; ++dt)
       for (int i = 0; i < 8; ++i)
         o[dt][i] *= corr[i];
     __syncthreads();
-    v16h pa[2];
-    for (int ks = 0; ks < 2; ++ks)
+    v16h pa[kWK / 16];
+    for (int ks = 0; ks < kWK / 16; ++ks)
       pa[ks] = *reinterpret_cast<const v16h*>(&Ps[wave][col][ks * 16]);
     for (int dt = 0; dt < 8; ++dt) {
-      for (int ks = 0; ks < 2; ++ks) {
+      for (int ks = 0; ks < kWK / 16; ++ks) {
         const v16h b =
             *reinterpret_cast<const v16h*>(&Vt[dt * 16 + col][ks * 16]);
         o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[ks], b, o[dt]);
@@ -1503,48 +1620,51 @@ __global__ void ProbeRopeKernel(const float* __restrict__ qrow,
   qvec[h * kMlaKey + kMlaLatent + i] = qrow[h * 192 + 128 + i];
 }
 
+constexpr int kSgemmTok = 64;
+
 __global__ __launch_bounds__(256) void SgemmKernel(const float* __restrict__ w,
                                                    const float* __restrict__ x,
                                                    float* __restrict__ out,
                                                    int m, int n, int k) {
-  __shared__ float Ws[16][33];
-  __shared__ float Xs[16][33];
-  const int tx = threadIdx.x % 16;
-  const int ty = threadIdx.x / 16;
+  __shared__ float Ws[32][33];
+  __shared__ float Xs[32][kSgemmTok + 1];
+  const int tx = threadIdx.x % 32;
+  const int ty = threadIdx.x / 32;
   const int m0 = blockIdx.x * 32;
-  const int n0 = blockIdx.y * 32;
-  float acc[2][2] = {{0.0F, 0.0F}, {0.0F, 0.0F}};
-  for (int k0 = 0; k0 < k; k0 += 16) {
-    for (int e = threadIdx.x; e < 512; e += 256) {
-      const int r = e / 16;
-      const int c = e % 16;
+  const int n0 = blockIdx.y * kSgemmTok;
+  float acc[8];
+  for (int i = 0; i < 8; ++i)
+    acc[i] = 0.0F;
+  for (int k0 = 0; k0 < k; k0 += 32) {
+    for (int e = threadIdx.x; e < 32 * 32; e += 256) {
+      const int r = e / 32;
+      const int c = e % 32;
       Ws[c][r] = (m0 + r < m && k0 + c < k)
                      ? w[static_cast<std::size_t>(m0 + r) * k + k0 + c]
                      : 0.0F;
+    }
+    for (int e = threadIdx.x; e < kSgemmTok * 32; e += 256) {
+      const int r = e / 32;
+      const int c = e % 32;
       Xs[c][r] = (n0 + r < n && k0 + c < k)
                      ? x[static_cast<std::size_t>(n0 + r) * k + k0 + c]
                      : 0.0F;
     }
     __syncthreads();
-    for (int kk = 0; kk < 16; ++kk) {
-      const float a0 = Ws[kk][tx * 2];
-      const float a1 = Ws[kk][tx * 2 + 1];
-      const float b0 = Xs[kk][ty * 2];
-      const float b1 = Xs[kk][ty * 2 + 1];
-      acc[0][0] += a0 * b0;
-      acc[1][0] += a1 * b0;
-      acc[0][1] += a0 * b1;
-      acc[1][1] += a1 * b1;
+    for (int kk = 0; kk < 32; ++kk) {
+      const float a = Ws[kk][tx];
+      for (int i = 0; i < 8; ++i)
+        acc[i] += a * Xs[kk][ty * 8 + i];
     }
     __syncthreads();
   }
-  for (int j = 0; j < 2; ++j) {
-    for (int i = 0; i < 2; ++i) {
-      const int row = m0 + tx * 2 + i;
-      const int tok = n0 + ty * 2 + j;
-      if (row < m && tok < n)
-        out[static_cast<std::size_t>(tok) * m + row] = acc[i][j];
-    }
+  const int row = m0 + tx;
+  if (row >= m)
+    return;
+  for (int i = 0; i < 8; ++i) {
+    const int tok = n0 + ty * 8 + i;
+    if (tok < n)
+      out[static_cast<std::size_t>(tok) * m + row] = acc[i];
   }
 }
 
@@ -1812,8 +1932,8 @@ void KdaDecode(const float* q, const float* k, const float* v, const float* fa,
   hipLaunchKernelGGL(KdaDecodeKernel, dim3(heads, 128 / kKdaRowsPerBlock),
                      dim3(256), 0, stream, q, k, v, fa, beta, dt, sa, state, so,
                      lower_bound, eps);
-  hipLaunchKernelGGL(KdaDecodeOutKernel, dim3(heads), dim3(128), 0, stream, so,
-                     ga, norm_w, out, eps);
+  hipLaunchKernelGGL(KdaDecodeOutKernel<float>, dim3(heads), dim3(128), 0,
+                     stream, so, ga, norm_w, out, eps);
 }
 
 __global__ void SplitHiLoKernel(const float* __restrict__ in,
@@ -1863,11 +1983,11 @@ void SwigluHalf(const float* gate, const float* up, __half* out, std::size_t n,
 
 void MoeCombineBatch(const __half* parts, const float* weights,
                      const float* shared, float* out, std::uint32_t tokens,
-                     std::uint32_t used, std::uint32_t hidden,
+                     std::uint32_t used, std::uint32_t hidden, bool accumulate,
                      hipStream_t stream) {
-  hipLaunchKernelGGL(MoeCombineBatchKernel, dim3((hidden + 255) / 256, tokens),
-                     dim3(256), 0, stream, parts, weights, shared, out, used,
-                     hidden);
+  hipLaunchKernelGGL(
+      MoeCombineBatchKernel, dim3((hidden / 4 + 255) / 256, tokens), dim3(256),
+      0, stream, parts, weights, shared, out, used, hidden, accumulate);
 }
 
 void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
@@ -1877,17 +1997,49 @@ void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,
       dim3(128), 0, stream, src, static_cast<std::uint8_t*>(dst), blocks, type);
 }
 
+template<typename T>
+static void KdaConvBatchT(const T* q, const T* k, const T* v, const float* cq,
+                          const float* ck, const float* cv, float* history,
+                          float* oq, float* ok, float* ov,
+                          std::uint32_t channels, std::uint32_t n,
+                          hipStream_t stream) {
+  hipLaunchKernelGGL(
+      KdaConvBatchKernel<T>,
+      dim3((channels + 255) / 256, (n + kConvChunk - 1) / kConvChunk),
+      dim3(256), 0, stream, q, k, v, cq, ck, cv, history, oq, ok, ov, channels,
+      n);
+  hipLaunchKernelGGL(KdaConvHistKernel<T>, dim3((channels + 255) / 256),
+                     dim3(256), 0, stream, q, k, v, history, channels, n);
+}
+
 void KdaConvBatch(const float* q, const float* k, const float* v,
                   const float* cq, const float* ck, const float* cv,
                   float* history, float* oq, float* ok, float* ov,
                   std::uint32_t channels, std::uint32_t n, hipStream_t stream) {
-  hipLaunchKernelGGL(
-      KdaConvBatchKernel,
-      dim3((channels + 255) / 256, (n + kConvChunk - 1) / kConvChunk),
-      dim3(256), 0, stream, q, k, v, cq, ck, cv, history, oq, ok, ov, channels,
-      n);
-  hipLaunchKernelGGL(KdaConvHistKernel, dim3((channels + 255) / 256), dim3(256),
-                     0, stream, q, k, v, history, channels, n);
+  KdaConvBatchT(q, k, v, cq, ck, cv, history, oq, ok, ov, channels, n, stream);
+}
+
+void KdaConvBatch(const __half* q, const __half* k, const __half* v,
+                  const float* cq, const float* ck, const float* cv,
+                  float* history, float* oq, float* ok, float* ov,
+                  std::uint32_t channels, std::uint32_t n, hipStream_t stream) {
+  KdaConvBatchT(q, k, v, cq, ck, cv, history, oq, ok, ov, channels, n, stream);
+}
+
+template<typename F>
+static void KdaRecurBatchT(const float* q, const float* k, const float* v,
+                           const F* fa, const F* ga, const float* beta,
+                           const float* dt, const float* sa,
+                           const float* norm_w, float* state, float* so,
+                           float* out, std::uint32_t n, std::uint32_t heads,
+                           float lower_bound, float eps, hipStream_t stream,
+                           float* ckpt) {
+  hipLaunchKernelGGL(KdaRecurBatchKernel<F>,
+                     dim3(heads, 128 / kRecurRowsPerBlock), dim3(256), 0,
+                     stream, q, k, v, fa, beta, dt, sa, state, so, n, heads,
+                     lower_bound, eps, ckpt);
+  hipLaunchKernelGGL(KdaDecodeOutKernel<F>, dim3(n * heads), dim3(128), 0,
+                     stream, so, ga, norm_w, out, eps);
 }
 
 void KdaRecurBatch(const float* q, const float* k, const float* v,
@@ -1896,11 +2048,18 @@ void KdaRecurBatch(const float* q, const float* k, const float* v,
                    float* state, float* so, float* out, std::uint32_t n,
                    std::uint32_t heads, float lower_bound, float eps,
                    hipStream_t stream, float* ckpt) {
-  hipLaunchKernelGGL(KdaRecurBatchKernel, dim3(heads, 128 / kRecurRowsPerBlock),
-                     dim3(256), 0, stream, q, k, v, fa, beta, dt, sa, state, so,
-                     n, heads, lower_bound, eps, ckpt);
-  hipLaunchKernelGGL(KdaDecodeOutKernel, dim3(n * heads), dim3(128), 0, stream,
-                     so, ga, norm_w, out, eps);
+  KdaRecurBatchT(q, k, v, fa, ga, beta, dt, sa, norm_w, state, so, out, n,
+                 heads, lower_bound, eps, stream, ckpt);
+}
+
+void KdaRecurBatch(const float* q, const float* k, const float* v,
+                   const __half* fa, const __half* ga, const float* beta,
+                   const float* dt, const float* sa, const float* norm_w,
+                   float* state, float* so, float* out, std::uint32_t n,
+                   std::uint32_t heads, float lower_bound, float eps,
+                   hipStream_t stream, float* ckpt) {
+  KdaRecurBatchT(q, k, v, fa, ga, beta, dt, sa, norm_w, state, so, out, n,
+                 heads, lower_bound, eps, stream, ckpt);
 }
 
 void MlaKvPrep(const float* kvall, const float* norm_w, float* cache,
@@ -1962,7 +2121,8 @@ void MlaWmmaAttention(const __half* q16, const __half* k16, const __half* v16,
                       float* out, std::uint32_t n, std::uint32_t pos0,
                       float scale, hipStream_t stream) {
   hipLaunchKernelGGL(MlaWmmaAttnKernel, dim3((n + kWQ - 1) / kWQ, 32),
-                     dim3(128), 0, stream, q16, k16, v16, out, n, pos0, scale);
+                     dim3(kWThreads), 0, stream, q16, k16, v16, out, n, pos0,
+                     scale);
 }
 
 void KdaHistRestore(const float* old_hist, const float* raw, float* hist,
@@ -2020,7 +2180,8 @@ void SetI32(std::int32_t* dst, std::int32_t v, hipStream_t stream) {
 
 void SgemmF32(const float* w, const float* x, float* out, std::uint32_t m,
               std::uint32_t n, std::uint32_t k, hipStream_t stream) {
-  hipLaunchKernelGGL(SgemmKernel, dim3((m + 31) / 32, (n + 31) / 32), dim3(256),
+  hipLaunchKernelGGL(SgemmKernel, dim3((m + 31) / 32, (n + kSgemmTok - 1) / kSgemmTok),
+                     dim3(256),
                      0, stream, w, x, out, static_cast<int>(m),
                      static_cast<int>(n), static_cast<int>(k));
 }
