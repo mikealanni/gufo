@@ -2976,10 +2976,10 @@ public:
   };
   static bool Enabled() {
     static const bool on = [] {
-      // opt-in: INKLING_LAZY_KV=1 (off by default until it has survived
-      // two-session agent traffic, see LEARNINGS.md)
+      // On by default; INKLING_LAZY_KV=0 reserves every session's full cache
+      // at creation.
       const char* e = std::getenv("INKLING_LAZY_KV");
-      if (e == nullptr || e[0] != '1')
+      if (e != nullptr && e[0] == '0')
         return false;
       // every hipMemCreate handle holds a dmabuf file descriptor: with the
       // usual soft limit of 1024 the driver reports "out of memory" for a 2 MB
