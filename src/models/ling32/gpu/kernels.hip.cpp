@@ -735,17 +735,31 @@ __global__ void MoeCombineBatchKernel(const __half* __restrict__ parts,
                                       const float* __restrict__ shared,
                                       float* __restrict__ out,
                                       std::uint32_t used,
-                                      std::uint32_t hidden) {
-  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+                                      std::uint32_t hidden, bool accumulate) {
+  const std::uint32_t c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   const std::size_t t = blockIdx.y;
   if (c >= hidden)
     return;
-  float acc = shared[t * hidden + c];
-  for (std::uint32_t e = 0; e < used; ++e) {
-    acc += weights[t * used + e] *
-           __half2float(parts[(t * used + e) * hidden + c]);
+  float4 acc = *reinterpret_cast<const float4*>(shared + t * hidden + c);
+  if (accumulate) {
+    const float4 r = *reinterpret_cast<const float4*>(out + t * hidden + c);
+    acc.x += r.x;
+    acc.y += r.y;
+    acc.z += r.z;
+    acc.w += r.w;
   }
-  out[t * hidden + c] = acc;
+  for (std::uint32_t e = 0; e < used; ++e) {
+    const float w = weights[t * used + e];
+    const uint2 raw = *reinterpret_cast<const uint2*>(
+        parts + (t * used + e) * hidden + c);
+    const __half2 lo = *reinterpret_cast<const __half2*>(&raw.x);
+    const __half2 hi = *reinterpret_cast<const __half2*>(&raw.y);
+    acc.x += w * __low2float(lo);
+    acc.y += w * __high2float(lo);
+    acc.z += w * __low2float(hi);
+    acc.w += w * __high2float(hi);
+  }
+  *reinterpret_cast<float4*>(out + t * hidden + c) = acc;
 }
 
 __global__ void EncodeQ8Kernel(const void* __restrict__ src,
@@ -1942,11 +1956,12 @@ void SwigluHalf(const float* gate, const float* up, __half* out, std::size_t n,
 
 void MoeCombineBatch(const __half* parts, const float* weights,
                      const float* shared, float* out, std::uint32_t tokens,
-                     std::uint32_t used, std::uint32_t hidden,
+                     std::uint32_t used, std::uint32_t hidden, bool accumulate,
                      hipStream_t stream) {
-  hipLaunchKernelGGL(MoeCombineBatchKernel, dim3((hidden + 255) / 256, tokens),
-                     dim3(256), 0, stream, parts, weights, shared, out, used,
-                     hidden);
+  hipLaunchKernelGGL(MoeCombineBatchKernel,
+                     dim3((hidden / 4 + 255) / 256, tokens), dim3(256), 0,
+                     stream, parts, weights, shared, out, used, hidden,
+                     accumulate);
 }
 
 void EncodeQ8(const void* src, void* dst, std::size_t blocks, int type,

@@ -1454,7 +1454,7 @@ struct Session::Impl {
     if (npu_sh_on)
       shared_expert();
     MoeCombineBatch(static_cast<const __half*>(pf_down_e.data), weights.F(),
-                    shared_part.F(), out, n, used, h, stream);
+                    shared_part.F(), out, n, used, h, true, stream);
     return true;
   }
 
@@ -1717,11 +1717,12 @@ struct Session::Impl {
       QuantTiled(dense_act.F(), n, ff);
       Proj(w.ffn_down, dense_act.F(), ffn.F(), h, ff, n);
     } else if (!(spec ? MoeSmall(w, fin.F(), ffn.F(), l, n, error)
-                      : MoePrefill(w, fin.F(), ffn.F(), l, n, error))) {
+                      : MoePrefill(w, fin.F(), x.F(), l, n, error))) {
       return false;
     }
     PROF_END(2);
-    AddTo(x.F(), ffn.F(), static_cast<std::size_t>(n) * h, stream);
+    if (spec || c.IsDense(l))
+      AddTo(x.F(), ffn.F(), static_cast<std::size_t>(n) * h, stream);
     DumpLayer(l, n);
     if (ValidateOn() &&
         !CheckFloats("x", x.F(), static_cast<std::size_t>(n) * h, l, pos0)) {
