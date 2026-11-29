@@ -87,6 +87,8 @@ struct LayerWeights {
   DeviceTensor ffn_down;
   DeviceTensor router;
   DeviceTensor router3;
+  DeviceTensor beta3;
+  DeviceTensor gate3;
   DeviceTensor router_bias;
   DeviceTensor expert_gate;
   DeviceTensor expert_up;
@@ -442,7 +444,8 @@ struct Session::Impl {
   int npu_c[2]{-1, -1};
   std::vector<std::array<int, 2>> npu_sh;
   std::uint64_t npu_ticket{0};
-  static constexpr int kQkvSlices = 12;
+  int qkv_slices = 12;
+  bool npu_fag = false;
   int npu_qa[2]{-1, -1};
   std::vector<int> npu_qc[2];
   std::vector<std::vector<int>> npu_qkv;
@@ -1019,6 +1022,19 @@ struct Session::Impl {
     Dense(w, x, out, rows, cols, n, nullptr);
   }
 
+  bool SgemmHiLo(const DeviceTensor& w3, const void* w, const float* x,
+                 float* out, std::uint32_t m, std::uint32_t n, std::uint32_t k,
+                 std::string* error) {
+    if (w3.data == nullptr)
+      return Sgemm(w, x, out, m, n, k, error);
+    SplitHiLo(x, static_cast<__half*>(pf_x3.data), n, k, false, stream);
+    if (!qfn::DenseHalfWeightGemm(static_cast<const __half*>(w3.data),
+                                  static_cast<const __half*>(pf_x3.data), out,
+                                  n, m, 3U * k, stream))
+      return Fail(error, "hi/lo GEMM failed");
+    return true;
+  }
+
   bool Sgemm(const void* w, const float* x, float* out, std::uint32_t m,
              std::uint32_t n, std::uint32_t k, std::string* error) {
     static const bool kBlas = std::getenv("LING_HIPBLAS") != nullptr;
@@ -1105,7 +1121,7 @@ struct Session::Impl {
       if (npu_qa[b] < 0)
         return false;
       npu_qc[b].clear();
-      for (int i = 0; i < kQkvSlices; ++i) {
+      for (int i = 0; i < qkv_slices; ++i) {
         const int id = npu->NewBuffer(npu->CBytes(), err);
         if (id < 0)
           return false;
@@ -1204,15 +1220,20 @@ struct Session::Impl {
     std::uint32_t qkv_staged = 0;
     if (ok && c.KdaDim() == 4U * npu->n()) {
       npu_has_qkv = true;
+      npu_fag = std::getenv("LING_NPU_FAG_OFF") == nullptr;
+      qkv_slices = npu_fag ? 20 : 12;
       ok = NpuAllocActivations(true, &err);
       for (std::uint32_t l = 0; ok && l < m.n_layers; ++l) {
         const LayerWeights& w = m.layers[l];
         if (!c.IsKda(l) || w.attn_q.type != GgmlType::kQ8_0 ||
             w.attn_k.type != GgmlType::kQ8_0 ||
-            w.attn_v.type != GgmlType::kQ8_0)
+            w.attn_v.type != GgmlType::kQ8_0 ||
+            (npu_fag && (w.ssm_f_a.type != GgmlType::kQ8_0 ||
+                         w.ssm_g_a.type != GgmlType::kQ8_0)))
           continue;
-        const DeviceTensor* src[3] = {&w.attn_q, &w.attn_k, &w.attn_v};
-        for (int t = 0; ok && t < 3; ++t) {
+        const DeviceTensor* src[5] = {&w.attn_q, &w.attn_k, &w.attn_v,
+                                      &w.ssm_f_a, &w.ssm_g_a};
+        for (int t = 0; ok && t < (npu_fag ? 5 : 3); ++t) {
           for (std::uint32_t sl = 0; ok && sl < 4; ++sl) {
             const int id = npu->NewWeightBuffer(npu->BBytes(), &err);
             ok = id >= 0;
@@ -1223,7 +1244,8 @@ struct Session::Impl {
             npu_qkv[l].push_back(id);
           }
         }
-        if (ok && w.attn_output.type == GgmlType::kQ8_0 && h == 4U * npu->n()) {
+        if (ok && std::getenv("LING_NPU_OUT_OFF") == nullptr &&
+            w.attn_output.type == GgmlType::kQ8_0 && h == 4U * npu->n()) {
           for (std::uint32_t sl = 0; ok && sl < 4; ++sl) {
             const int id = npu->NewWeightBuffer(npu->BBytes(), &err);
             ok = id >= 0;
@@ -1453,15 +1475,15 @@ struct Session::Impl {
                               h, 0, h, npu->Device(npu_qa[bank]), stream,
                               false);
     npu->Submit(stream, npu_qa[bank], npu_qkv[layer].data(),
-                npu_qc[bank].data(), kQkvSlices);
+                npu_qc[bank].data(), qkv_slices);
     npu_qticket[bank] = npu->Ticket();
   }
 
   void QkvFinish(int bank, std::uint32_t n) {
     const std::uint32_t di = config().KdaDim();
     npu->Wait(stream, npu_qticket[bank]);
-    float* out[3] = {q.F(), k.F(), v.F()};
-    for (int t = 0; t < 3; ++t)
+    float* out[5] = {q.F(), k.F(), v.F(), fa.F(), ga.F()};
+    for (int t = 0; t < (npu_fag ? 5 : 3); ++t)
       for (std::uint32_t sl = 0; sl < 4; ++sl)
         qfn::NpuDecodeOutput(npu->Staged(stream, npu_qc[bank][t * 4 + sl]),
                              out[t], n, npu->n(), di, sl * npu->n(), false,
@@ -1567,9 +1589,12 @@ struct Session::Impl {
                    static_cast<const float*>(w.conv_k.data),
                    static_cast<const float*>(w.conv_v.data), layers[l].conv.F(),
                    oq.F(), ok.F(), ov.F(), di, n, stream);
-      Proj(w.ssm_f_a, xn.F(), fa.F(), di, h, n);
-      Proj(w.ssm_g_a, xn.F(), ga.F(), di, h, n);
-      if (!Sgemm(w.ssm_beta.data, xn.F(), beta.F(), nh, n, h, error))
+      if (qkv_bank < 0 || !npu_fag) {
+        Proj(w.ssm_f_a, xn.F(), fa.F(), di, h, n);
+        Proj(w.ssm_g_a, xn.F(), ga.F(), di, h, n);
+      }
+      if (!SgemmHiLo(w.beta3, w.ssm_beta.data, xn.F(), beta.F(), nh, n, h,
+                     error))
         return false;
       KdaRecurBatch(oq.F(), ok.F(), ov.F(), fa.F(), ga.F(), beta.F(),
                     static_cast<const float*>(w.ssm_dt.data),
@@ -1601,7 +1626,8 @@ struct Session::Impl {
       QuantTiled(xn.F(), n, h);
       Proj(w.attn_q, xn.F(), qall.F(), nh * qk, h, n);
       Proj(w.attn_kv_a, xn.F(), kvall.F(), key, h, n);
-      if (!Sgemm(w.attn_gate.data, xn.F(), gate.F(), nh, n, h, error))
+      if (!SgemmHiLo(w.gate3, w.attn_gate.data, xn.F(), gate.F(), nh, n, h,
+                     error))
         return false;
       float* cache = layers[l].cache.F();
       MlaKvPrep(kvall.F(), static_cast<const float*>(w.attn_kv_norm.data),
@@ -2467,6 +2493,31 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
     if (!impl.config.IsDense(l) &&
         !stack({&w.shared_gate, &w.shared_up}, &w.shared_gu)) {
       return nullptr;
+    }
+    if (std::getenv("LING_F32_ROUTER") == nullptr &&
+        std::getenv("LING_F32_SMALL") == nullptr) {
+      const auto split = [&](const DeviceTensor& src, DeviceTensor* dst) {
+        if (src.type != GgmlType::kF32 || src.data == nullptr)
+          return true;
+        const std::uint32_t rk = impl.config.hidden_size;
+        const std::uint32_t rows = impl.config.num_heads;
+        const std::size_t bytes =
+            static_cast<std::size_t>(rows) * 3U * rk * sizeof(__half);
+        void* buf = nullptr;
+        if (hipMalloc(&buf, bytes) != hipSuccess)
+          return false;
+        SplitHiLo(static_cast<const float*>(src.data),
+                  static_cast<__half*>(buf), rows, rk, true, impl.stream);
+        dst->data = buf;
+        dst->bytes = bytes;
+        dst->type = GgmlType::kF16;
+        return true;
+      };
+      if (impl.config.IsKda(l) && !split(w.ssm_beta, &w.beta3))
+        return nullptr;
+      if (!impl.config.IsKda(l) && w.attn_gate.data != nullptr &&
+          !split(w.attn_gate, &w.gate3))
+        return nullptr;
     }
     if (!impl.config.IsDense(l) && w.router.type == GgmlType::kF32 &&
         std::getenv("LING_F32_ROUTER") == nullptr) {
