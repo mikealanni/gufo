@@ -161,6 +161,6 @@ valid). Measured with `gufo serve` at `-c 262144`, two sessions, DFlash2, NPU an
 profile (Coder weights): 29.5 GB of GPU memory after load against 55.1 GB with every session
 reserved in full, and 51.0 GB against 75.0 GB after two concurrent requests of 8.5K and 12.4K
 tokens; output, drafter acceptance and decode speed are unchanged, prefill is within 1%.
-`INKLING_LAZY_KV=1` turns the on-demand mapping on; it is off by default because it failed under two-session agent traffic (a mapping call failed with free memory left) and has not been root-caused. By default every session reserves its full cache at creation. The int4 prefill copy of the experts
+`INKLING_LAZY_KV=0` turns the on-demand mapping off and reserves every session's full cache at creation. It is on by default. Each mapped chunk run holds a file descriptor, so the engine raises the open-file limit to the hard limit when it starts.
 (about 13.5 GB, built on the first prefill) stays resident because decode and verification read
 the exact NVFP4 weights. The resource claim still counts the full reservation.
