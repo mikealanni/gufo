@@ -8,6 +8,7 @@ namespace gufo::models::inkling {
 namespace {
 
 constexpr std::string_view kArchitecture = "inkling2";
+constexpr std::string_view kLoopArchitecture = "inkling2_loop";
 
 struct Reader {
   const core::GgufReader& gguf;
@@ -103,16 +104,18 @@ std::optional<Config> ParseConfig(const core::GgufReader& reader,
                                   std::string* error_msg) {
   Reader r{reader, error_msg};
   const auto architecture = reader.GetMetadataString("general.architecture");
-  if (!architecture || *architecture != kArchitecture) {
-    r.Fail("artifact is not inkling2");
+  if (!architecture ||
+      (*architecture != kArchitecture && *architecture != kLoopArchitecture)) {
+    r.Fail("artifact is not inkling2 or inkling2_loop");
     return std::nullopt;
   }
 
   Config c;
-  const auto key = [](std::string_view name) {
-    return std::string(kArchitecture) + "." + std::string(name);
+  c.loop_arch = *architecture == kLoopArchitecture;
+  const auto key = [&](std::string_view name) {
+    return std::string(*architecture) + "." + std::string(name);
   };
-  c.num_layers = r.U32(key("block_count"));
+  const std::uint32_t block_count = r.U32(key("block_count"));
   c.context_length = r.U32(key("context_length"));
   c.hidden_size = r.U32(key("embedding_length"));
   c.dense_ff = r.U32(key("feed_forward_length"));
@@ -123,10 +126,20 @@ std::optional<Config> ParseConfig(const core::GgufReader& reader,
   c.expert_used = r.U32(key("expert_used_count"));
   c.expert_ff = r.U32(key("expert_feed_forward_length"));
   c.sliding_window = r.U32(key("attention.sliding_window"));
-  c.loop_num_loops = r.U32(key("num_loops"));
-  c.loop_core_start = r.U32(key("loop.core_start"));
-  c.loop_core_end = r.U32(key("loop.core_end"));
-  c.loop_gate_rank = r.U32(key("loop.gate_rank"));
+  if (c.loop_arch) {
+    c.num_physical_layers = block_count;
+    c.loop_num_loops = r.U32(key("loop.count"));
+    c.loop_core_start = r.U32(key("loop.start"));
+    c.loop_core_end = r.U32(key("loop.end"));
+    c.loop_gate_rank = r.U32(key("loop.gate_rank"));
+    c.loop_varying = r.Bool(key("loop.varying"), false);
+  } else {
+    c.num_layers = block_count;
+    c.loop_num_loops = r.U32(key("num_loops"));
+    c.loop_core_start = r.U32(key("loop.core_start"));
+    c.loop_core_end = r.U32(key("loop.core_end"));
+    c.loop_gate_rank = r.U32(key("loop.gate_rank"));
+  }
   c.attn_res_block_size = r.U32(key("attn_res.block_size"));
   c.shortconv_l_cache = r.U32(key("shortconv.l_cache"));
   c.relative_length = r.U32(key("attention.relative_length"));
@@ -144,9 +157,37 @@ std::optional<Config> ParseConfig(const core::GgufReader& reader,
   c.vocab_unpadded = r.U32(key("vocab_size_unpadded"));
   c.rope_dimension_count = r.U32(key("rope.dimension_count"));
   c.has_relative = c.relative_length > 0;
-  c.is_swa = r.BoolArray(key("attention.sliding_window_pattern"));
+  const std::vector<bool> pattern =
+      r.BoolArray(key("attention.sliding_window_pattern"));
 
-  Expect(r, "block_count", c.num_layers, 48);
+  if (c.loop_arch) {
+    if (c.loop_core_end <= c.loop_core_start || c.num_physical_layers == 0) {
+      r.Fail("Inkling: invalid loop core");
+    } else {
+      c.num_layers =
+          c.num_physical_layers +
+          (c.loop_num_loops - 1) * (c.loop_core_end - c.loop_core_start);
+    }
+    if (!r.ok) {
+      return std::nullopt;
+    }
+    if (pattern.size() != c.num_physical_layers) {
+      r.Fail("Inkling: sliding_window_pattern entries");
+    } else {
+      c.is_swa.resize(c.num_layers);
+      for (std::uint32_t slot = 0; slot < c.num_layers; ++slot) {
+        c.is_swa[slot] = pattern[c.PhysicalLayer(slot)];
+      }
+    }
+  } else {
+    c.num_physical_layers =
+        c.num_layers -
+        (c.loop_num_loops - 1) * (c.loop_core_end - c.loop_core_start);
+    c.is_swa = pattern;
+  }
+
+  Expect(r, "block_count", block_count, c.loop_arch ? 24 : 48);
+  Expect(r, "num_layers", c.num_layers, 48);
   Expect(r, "embedding_length", c.hidden_size, 2304);
   Expect(r, "feed_forward_length", c.dense_ff, 1152);
   Expect(r, "attention.head_count", c.num_heads, 24);
