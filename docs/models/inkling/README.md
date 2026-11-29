@@ -143,8 +143,9 @@ experts), so the loader converts them when the model loads:
 
 Everything else is shared with Inkling 2 Mini: the int4 fast profile (`INKLING_IU4=2
 INKLING_F16_BLOCKS=1`), the NPU banks (`INKLING_NPU=1 INKLING_NPU_M=4096`), graph decode and
-`JOBS=2` batched decode. The Mini drafters were not trained for these weights, so decode is
-plain. `GUFO_MODEL=inkling-coder` in `run-gufo.sh` starts it with GPTQ artifacts built for this
+`JOBS=2` batched decode. It uses the Mini drafters (DFlash2 by default, DSpark with
+`GUFO_INKLING_DFLASH=off`, plain with `GUFO_SPEC=off`); they were not trained on these weights, so
+they help on code and not on prose (see [BENCHMARKS.md](BENCHMARKS.md)). `GUFO_MODEL=inkling-coder` in `run-gufo.sh` starts it with GPTQ artifacts built for this
 file (`INKLING_GPTQ_DIR=/mnt/raid0/gptq-art-3d`, `INKLING_GPTQ_PARTS=1`); the artifacts come from
 `INKLING_GPTQ_CAPTURE=<layers> gufo_inkling_gpu_check <gguf> --gptq <text> 48 4096 <dir>` (four
 passes of six layers, about 13 minutes). `INKLING_EXACT_GGML=1` keeps the file's own quantized
