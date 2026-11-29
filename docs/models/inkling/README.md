@@ -151,3 +151,16 @@ file (`INKLING_GPTQ_DIR=/mnt/raid0/gptq-art-3d`, `INKLING_GPTQ_PARTS=1`); the ar
 passes of six layers, about 13 minutes). `INKLING_EXACT_GGML=1` keeps the file's own quantized
 tensors and runs them through the generic quantized GEMMs, which is slow and decode-only; it is
 the reference for the KL numbers.
+
+## Session memory
+
+A session reserves address space for the full context (`-c`) but maps physical pages only as it
+fills: the full-attention K/V (8 slots, 8 KV heads) and the drafter feature buffer grow in 2 MB
+chunks as the position advances, zero-filled, at fixed addresses (captured decode graphs stay
+valid). Measured with `gufo serve` at `-c 262144`, two sessions, DFlash2, NPU and the fast
+profile (Coder weights): 29.5 GB of GPU memory after load against 55.1 GB with every session
+reserved in full, and 51.0 GB against 75.0 GB after two concurrent requests of 8.5K and 12.4K
+tokens; output, drafter acceptance and decode speed are unchanged, prefill is within 1%.
+`INKLING_LAZY_KV=0` reserves everything at creation. The int4 prefill copy of the experts
+(about 13.5 GB, built on the first prefill) stays resident because decode and verification read
+the exact NVFP4 weights. The resource claim still counts the full reservation.
