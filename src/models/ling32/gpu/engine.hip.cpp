@@ -1126,8 +1126,8 @@ struct Session::Impl {
         npu_da = npu->NewBuffer(npu->ABytes(config().shared_ff), err);
         for (int i = 0; i < 3; ++i)
           npu_dc[i] = npu->NewBuffer(npu->CBytes(), err);
-        npu_act_live = npu_da >= 0 && npu_dc[0] >= 0 && npu_dc[1] >= 0 &&
-                       npu_dc[2] >= 0;
+        npu_act_live =
+            npu_da >= 0 && npu_dc[0] >= 0 && npu_dc[1] >= 0 && npu_dc[2] >= 0;
       }
       return npu_act_live;
     }
@@ -1215,14 +1215,14 @@ struct Session::Impl {
       std::fprintf(stderr, "NPU off: %s\n", err.c_str());
       return;
     }
-    if (std::getenv("LING_NPU_DOWN_OFF") == nullptr && c.shared_ff <= npu->n() &&
-        h <= 3U * npu->n()) {
+    if (std::getenv("LING_NPU_DOWN_OFF") == nullptr &&
+        c.shared_ff <= npu->n() && h <= 3U * npu->n()) {
       std::string perr;
-      npu_prog_down = npu->AddProgram(
-          std::string(dir) + "/runtime_mk/insts_" +
-              std::to_string(kPrefillTile) + "x" +
-              std::to_string(c.shared_ff) + "x1024_128x64x128.txt",
-          &perr);
+      npu_prog_down = npu->AddProgram(std::string(dir) + "/runtime_mk/insts_" +
+                                          std::to_string(kPrefillTile) + "x" +
+                                          std::to_string(c.shared_ff) +
+                                          "x1024_128x64x128.txt",
+                                      &perr);
     }
     bool ok = NpuAllocActivations(false, &err);
     const Model::Impl& m = *model->impl_;
@@ -1261,8 +1261,7 @@ struct Session::Impl {
         hipMemcpyAsync(padded, w.shared_down.data, h * row_bytes,
                        hipMemcpyDeviceToDevice, stream);
         for (std::uint32_t sl = 0; ok && sl < 3; ++sl) {
-          const int id =
-              npu->NewWeightBuffer(npu->BBytes(c.shared_ff), &err);
+          const int id = npu->NewWeightBuffer(npu->BBytes(c.shared_ff), &err);
           ok = id >= 0;
           if (!ok)
             break;
@@ -1354,15 +1353,14 @@ struct Session::Impl {
     NarrowRows(fin, static_cast<__half*>(pf_fin16.data),
                static_cast<std::size_t>(n) * h, stream);
     const bool npu_sh_on = NpuReady(layer, n);
-    const bool npu_down_on = npu_sh_on && npu_prog_down >= 0 &&
-                             npu_da >= 0 && npu_dn[layer].size() == 3;
+    const bool npu_down_on = npu_sh_on && npu_prog_down >= 0 && npu_da >= 0 &&
+                             npu_dn[layer].size() == 3;
     const auto shared_expert = [&]() {
       if (npu_down_on) {
         npu->Wait(stream, npu_dticket);
         for (int i = 0; i < 3; ++i)
-          qfn::NpuDecodeOutput(npu->Staged(stream, npu_dc[i]),
-                               shared_part.F(), n, npu->n(), h, i * npu->n(),
-                               false, stream,
+          qfn::NpuDecodeOutput(npu->Staged(stream, npu_dc[i]), shared_part.F(),
+                               n, npu->n(), h, i * npu->n(), false, stream,
                                i == 2 ? h - 2U * npu->n() : 0U);
         return;
       }
