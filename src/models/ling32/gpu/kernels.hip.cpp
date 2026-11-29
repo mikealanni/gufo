@@ -1176,11 +1176,11 @@ __global__ void BuildKvHalfKernel(const float* __restrict__ kn,
 }
 
 constexpr int kWQ = 128;
-constexpr int kWK = 32;
+constexpr int kWK = 64;
 constexpr int kWThreads = kWQ / 16 * 32;
 constexpr int kKS = 200;
-constexpr int kVS = 40;
-constexpr int kPS = 40;
+constexpr int kVS = kWK + 8;
+constexpr int kPS = kWK + 8;
 
 __global__ __launch_bounds__(kWThreads) void MlaWmmaAttnKernel(
     const __half* __restrict__ q16, const __half* __restrict__ k16,
@@ -1246,8 +1246,8 @@ __global__ __launch_bounds__(kWThreads) void MlaWmmaAttnKernel(
         Vt[c8 * 8 + j][r] = hv[j];
     }
     __syncthreads();
-    v8f sc[2];
-    for (int kt = 0; kt < 2; ++kt) {
+    v8f sc[kWK / 16];
+    for (int kt = 0; kt < kWK / 16; ++kt) {
       v8f acc = v8f{};
       for (int ks = 0; ks < 12; ++ks) {
         const v16h b =
@@ -1259,36 +1259,38 @@ __global__ __launch_bounds__(kWThreads) void MlaWmmaAttnKernel(
     float corr[8];
     for (int i = 0; i < 8; ++i) {
       const std::uint32_t t = wq0 + 2 * i + half_id;
-      float v0 = sc[0][i] * scale;
-      float v1 = sc[1][i] * scale;
-      const std::uint32_t s0 = k0 + col;
-      const std::uint32_t s1 = k0 + 16 + col;
+      float v[kWK / 16];
       const bool ok_row = t < n;
-      if (!(ok_row && s0 <= pos0 + t && s0 < key_end))
-        v0 = -INFINITY;
-      if (!(ok_row && s1 <= pos0 + t && s1 < key_end))
-        v1 = -INFINITY;
-      float mx = fmaxf(v0, v1);
+      float mx = -INFINITY;
+      for (int kt = 0; kt < kWK / 16; ++kt) {
+        v[kt] = sc[kt][i] * scale;
+        const std::uint32_t s0 = k0 + kt * 16 + col;
+        if (!(ok_row && s0 <= pos0 + t && s0 < key_end))
+          v[kt] = -INFINITY;
+        mx = fmaxf(mx, v[kt]);
+      }
       for (int off = 8; off > 0; off >>= 1)
         mx = fmaxf(mx, __shfl_xor(mx, off, 16));
       const float mn = fmaxf(m[i], mx);
       corr[i] = mn == -INFINITY ? 1.0F : __expf(m[i] - mn);
-      const float p0 = v0 == -INFINITY ? 0.0F : __expf(v0 - mn);
-      const float p1 = v1 == -INFINITY ? 0.0F : __expf(v1 - mn);
-      lsum[i] = lsum[i] * corr[i] + p0 + p1;
+      float psum = 0.0F;
+      for (int kt = 0; kt < kWK / 16; ++kt) {
+        const float p = v[kt] == -INFINITY ? 0.0F : __expf(v[kt] - mn);
+        psum += p;
+        Ps[wave][2 * i + half_id][kt * 16 + col] = static_cast<_Float16>(p);
+      }
+      lsum[i] = lsum[i] * corr[i] + psum;
       m[i] = mn;
-      Ps[wave][2 * i + half_id][col] = static_cast<_Float16>(p0);
-      Ps[wave][2 * i + half_id][16 + col] = static_cast<_Float16>(p1);
     }
     for (int dt = 0; dt < 8; ++dt)
       for (int i = 0; i < 8; ++i)
         o[dt][i] *= corr[i];
     __syncthreads();
-    v16h pa[2];
-    for (int ks = 0; ks < 2; ++ks)
+    v16h pa[kWK / 16];
+    for (int ks = 0; ks < kWK / 16; ++ks)
       pa[ks] = *reinterpret_cast<const v16h*>(&Ps[wave][col][ks * 16]);
     for (int dt = 0; dt < 8; ++dt) {
-      for (int ks = 0; ks < 2; ++ks) {
+      for (int ks = 0; ks < kWK / 16; ++ks) {
         const v16h b =
             *reinterpret_cast<const v16h*>(&Vt[dt * 16 + col][ks * 16]);
         o[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa[ks], b, o[dt]);
