@@ -1397,9 +1397,15 @@ struct Session::Impl {
 
     if (w.router3.data != nullptr) {
       SplitHiLo(fin, static_cast<__half*>(pf_x3.data), n, h, false, stream);
-      if (!qfn::DenseHalfWeightGemm(static_cast<const __half*>(w.router3.data),
-                                    static_cast<const __half*>(pf_x3.data),
-                                    pf_router.F(), n, experts, 3U * h, stream))
+      static const bool kNarrow = std::getenv("LING_ROUTER_NARROW") != nullptr;
+      if (!(kNarrow ? qfn::DenseHalfWeightGemm(
+                          static_cast<const __half*>(w.router3.data),
+                          static_cast<const __half*>(pf_x3.data),
+                          pf_router.F(), n, experts, 3U * h, stream)
+                    : qfn::DenseHalfWeightGemmWide(
+                          static_cast<const __half*>(w.router3.data),
+                          static_cast<const __half*>(pf_x3.data),
+                          pf_router.F(), n, experts, 3U * h, stream)))
         return Fail(error, "router GEMM failed");
     } else if (!Sgemm(w.router.data, fin, pf_router.F(), experts, n, h,
                       error)) {
