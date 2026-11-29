@@ -147,3 +147,22 @@ no-pruning 0.0143, so no layers are cheap to prune.
 HumanEval (164 tasks, greedy, thinking off, 1,024 new tokens, `gufo serve` with the drafter),
 3K profile: 146/164 (89.0%), against 147/164 for the default engine and 149/164 for the fast
 profile. Four tasks the default engine passes fail and three it fails pass.
+
+## Inkling 2 Mini 3D Coder (Q4_K_M converted at load, 2026-11-29)
+
+KL(exact || candidate) on the last token of 16 windows of 192 tokens of documentation and source,
+exact = the file's own Q4_K/Q5_0/Q6_K/Q8_0 tensors through the generic quantized GEMMs (token by
+token). Small sample: top-1 agreement moves between 81% and 94% across rows and means little.
+
+| Setting | KL mean | KL max |
+| --- | --- | --- |
+| conversion only (Q8 dense, NVFP4 experts), token by token | 0.017 | 0.084 |
+| conversion only, batched prefill | 0.014 | 0.050 |
+| fast profile (`INKLING_IU4=2 INKLING_F16_BLOCKS=1`), plain rounding | 0.040 | 0.126 |
+| fast profile + GPTQ gate/up (`INKLING_GPTQ_PARTS=1`) | 0.027 | 0.084 |
+| fast profile + GPTQ gate/up and down (`INKLING_GPTQ_PARTS=3`) | 0.029 | 0.151 |
+
+The two-bank NPU path adds 0.0013 mean KL against the same profile without the NPU (six windows of
+3,300 tokens). GPTQ calibration: 48 windows of 4,096 tokens of repository source and
+documentation (files not used for the KL windows); experts with fewer than 64 calibration tokens
+(1 to 10 per layer) fall back to plain rounding.
