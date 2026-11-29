@@ -11,9 +11,10 @@
 namespace gufo::models::inkling {
 
 struct Config {
-  // Slot count of the artifact (loop expansion included): 24 physical layers
-  // plus one slot per extra pass over the looped core.
+  // Slot count of the artifact (loop expansion included) and the number of
+  // physical layers whose weights it carries.
   std::uint32_t num_layers{0};
+  std::uint32_t num_physical_layers{0};
   std::uint32_t context_length{0};
   std::uint32_t hidden_size{0};
   std::uint32_t dense_ff{0};
@@ -33,6 +34,8 @@ struct Config {
   std::uint32_t loop_core_start{0};
   std::uint32_t loop_core_end{0};
   std::uint32_t loop_gate_rank{0};
+  bool loop_arch{false};
+  bool loop_varying{false};
 
   // Inkling 2 hybrid-attention controls.
   std::uint32_t attn_res_block_size{0};
@@ -55,6 +58,13 @@ struct Config {
   bool has_relative{false};
   std::vector<bool> is_swa;
 
+  [[nodiscard]] std::uint32_t PhysicalLayer(std::uint32_t slot) const {
+    if (slot < num_physical_layers) {
+      return slot;
+    }
+    const std::uint32_t span = loop_core_end - loop_core_start;
+    return loop_core_start + (slot - num_physical_layers) % span;
+  }
   [[nodiscard]] bool HasRope() const { return rope_dimension_count > 0; }
   [[nodiscard]] bool HasRelative() const { return has_relative; }
 };
