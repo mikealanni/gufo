@@ -6813,6 +6813,9 @@ struct Session::Impl : Scratch {
         last = allocated_bytes;
       }
     }
+    // map the next chunk's cache rows while the GPU is busy with this one
+    if (n >= 1024)
+      EnsureCapacity(position + 2 * static_cast<std::uint32_t>(n));
     const int rows = all_rows ? n : 1;
     ArgMaxRow<<<rows, 256, 0, stream>>>(
         d_logits, static_cast<int>(c.vocab_unpadded), d_argmax, d_argmax);
@@ -8426,6 +8429,8 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
       }
     }
   }
+  // the first 16K tokens are mapped now, off the prefill's critical path
+  i.EnsureCapacity(16000);
   return s;
 }
 
