@@ -43,7 +43,23 @@ int main(int argc, char** argv) {
     const auto ids = tok->Encode(prompt_text, {});
     std::vector<std::int32_t> in(ids.begin(), ids.end());
     std::printf("prompt tokens: %zu\n", in.size());
-    (void)session->Append(in, &err);
+    if (std::getenv("INKLING_WARMUP") != nullptr) {
+      auto warm = model->CreateSession(kContext, &err);
+      (void)warm->Append(in, &err);
+      warm.reset();
+    }
+    if (std::getenv("INKLING_SERIAL_APPEND") != nullptr) {
+      const std::size_t chunk =
+          std::max(2, std::atoi(std::getenv("INKLING_SERIAL_APPEND")));
+      (void)session->Append(std::span(in.data(), 2), &err);
+      for (std::size_t q = 2; q < in.size();) {
+        const std::size_t cnt = chunk == 2 ? 1 : std::min(chunk, in.size() - q);
+        (void)session->Append(std::span(&in[q], cnt), &err);
+        q += cnt;
+      }
+    } else {
+      (void)session->Append(in, &err);
+    }
     for (int i = 0; i < kGenerate; ++i) {
       const auto logits = session->Logits();
       const auto best = static_cast<std::int32_t>(
@@ -123,8 +139,10 @@ int main(int argc, char** argv) {
       }
       if (std::getenv("INKLING_WINDOW_SERIAL") != nullptr) {
         // one token per step: the decode kernels (fp32 loop control)
-        for (const auto token : win) {
-          if (!session->Append(std::span(&token, 1), &err))
+        if (!session->Append(std::span(win.data(), 2), &err))
+          return 1;
+        for (std::size_t q = 2; q < win.size(); ++q) {
+          if (!session->Append(std::span(&win[q], 1), &err))
             return 1;
         }
       } else if (!session->Append(win, &err)) {
@@ -613,7 +631,8 @@ int main(int argc, char** argv) {
       std::vector<std::int32_t> prefix;
       const std::size_t off = static_cast<std::size_t>(b) * 977;
       for (int i = 0; i < len; ++i)
-        prefix.push_back(static_cast<std::int32_t>(ids[(off + i) % ids.size()]));
+        prefix.push_back(
+            static_cast<std::int32_t>(ids[(off + i) % ids.size()]));
       for (auto* v : {&ref, &bat}) {
         v->push_back(model->CreateSession(kContext, &err));
         if (v->back() == nullptr || !v->back()->Append(prefix, &err)) {
@@ -651,7 +670,8 @@ int main(int argc, char** argv) {
     for (int t = 0; t < gen; ++t) {
       toks.clear();
       for (int r = 0; r < k; ++r)
-        toks.push_back(static_cast<std::int32_t>(ids[(2000 + 7 * t + r) % ids.size()]));
+        toks.push_back(
+            static_cast<std::int32_t>(ids[(2000 + 7 * t + r) % ids.size()]));
       for (int b = 0; b < nb; ++b)
         if (!ref[b]->AppendAll(toks, &err)) {
           std::fprintf(stderr, "solo AppendAll failed: %s\n", err.c_str());
@@ -673,10 +693,13 @@ int main(int argc, char** argv) {
         bat[b]->KeepRows(keep);
       }
     }
-    std::printf("VBAT nb=%d k=%d gen=%d ctx=%u: max |dlogit| %.5f, argmax mismatch %d/%d\n",
-                nb, k, gen, kContext, maxd, mismatch, checks);
+    std::printf(
+        "VBAT nb=%d k=%d gen=%d ctx=%u: max |dlogit| %.5f, argmax mismatch "
+        "%d/%d\n",
+        nb, k, gen, kContext, maxd, mismatch, checks);
     for (int b = 0; b < nb; ++b)
-      ref[b]->KeepRows(static_cast<std::uint32_t>(k)), bat[b]->KeepRows(static_cast<std::uint32_t>(k));
+      ref[b]->KeepRows(static_cast<std::uint32_t>(k)),
+          bat[b]->KeepRows(static_cast<std::uint32_t>(k));
     const auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < kReps; ++r) {
       for (int b = 0; b < nb; ++b)
@@ -698,8 +721,10 @@ int main(int argc, char** argv) {
         std::chrono::duration<double, std::milli>(t1 - t0).count() / kReps;
     const double batched =
         std::chrono::duration<double, std::milli>(t2 - t1).count() / kReps;
-    std::printf("VTIME nb=%d k=%d: %d solo AppendAll(%d) %.2f ms, one StepBatch %.2f ms (%.2fx)\n",
-                nb, k, nb, k, solo, batched, solo / batched);
+    std::printf(
+        "VTIME nb=%d k=%d: %d solo AppendAll(%d) %.2f ms, one StepBatch %.2f "
+        "ms (%.2fx)\n",
+        nb, k, nb, k, solo, batched, solo / batched);
     if (model->HasDrafter()) {
       int same = 0, total = 0;
       for (int b = 0; b < nb; ++b) {
@@ -714,7 +739,8 @@ int main(int argc, char** argv) {
           ++total;
         }
       }
-      std::printf("VDRAFT nb=%d k=%d: drafted tokens equal %d/%d\n", nb, k, same, total);
+      std::printf("VDRAFT nb=%d k=%d: drafted tokens equal %d/%d\n", nb, k,
+                  same, total);
     }
     return 0;
   }
@@ -782,8 +808,7 @@ int main(int argc, char** argv) {
         const auto a = ref[b]->Logits();
         const auto c = bat[b]->Logits();
         for (std::size_t j = 0; j < a.size(); ++j)
-          maxd = std::max(maxd,
-                          std::fabs(static_cast<double>(a[j]) - c[j]));
+          maxd = std::max(maxd, std::fabs(static_cast<double>(a[j]) - c[j]));
         mismatch += ref[b]->Argmax() != bat[b]->Argmax() ? 1 : 0;
         ++checks;
         if (ref[b]->Position() != bat[b]->Position()) {
@@ -808,10 +833,11 @@ int main(int argc, char** argv) {
       }
       compare();
     }
-    std::printf("BATCH nb=%d gen=%d prefix=%d..%d ctx=%u: max |dlogit| %.5f, "
-                "argmax mismatch %d/%d\n",
-                nb, gen, prefix0, prefix0 + 61 * (nb - 1), kContext, maxd,
-                mismatch, checks);
+    std::printf(
+        "BATCH nb=%d gen=%d prefix=%d..%d ctx=%u: max |dlogit| %.5f, "
+        "argmax mismatch %d/%d\n",
+        nb, gen, prefix0, prefix0 + 61 * (nb - 1), kContext, maxd, mismatch,
+        checks);
     for (int b = 0; b < nb; ++b)
       toks[b] = ref[b]->Argmax();
     const auto t0 = std::chrono::steady_clock::now();
@@ -826,15 +852,17 @@ int main(int argc, char** argv) {
         std::chrono::duration<double, std::milli>(t1 - t0).count() / kReps;
     const double batched =
         std::chrono::duration<double, std::milli>(t2 - t1).count() / kReps;
-    std::printf("TIME nb=%d: %d solo steps %.2f ms, one batched step %.2f ms "
-                "(%.2fx, %.1f vs %.1f tok/s)\n",
-                nb, nb, solo, batched, solo / batched, nb * 1000.0 / solo,
-                nb * 1000.0 / batched);
+    std::printf(
+        "TIME nb=%d: %d solo steps %.2f ms, one batched step %.2f ms "
+        "(%.2fx, %.1f vs %.1f tok/s)\n",
+        nb, nb, solo, batched, solo / batched, nb * 1000.0 / solo,
+        nb * 1000.0 / batched);
     maxd = 0.0;
     mismatch = checks = 0;
     compare();
-    std::printf("AFTER-TIMING nb=%d: max |dlogit| %.5f, argmax mismatch %d/%d\n",
-                nb, maxd, mismatch, checks);
+    std::printf(
+        "AFTER-TIMING nb=%d: max |dlogit| %.5f, argmax mismatch %d/%d\n", nb,
+        maxd, mismatch, checks);
     if (model->HasDrafter()) {
       int same = 0, total = 0;
       for (int b = 0; b < nb; ++b) {

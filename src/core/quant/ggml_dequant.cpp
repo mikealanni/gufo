@@ -279,6 +279,22 @@ void DequantizeQ4_0(const void* src, float* dst, std::size_t k) {
   }
 }
 
+void DequantizeQ5_0(const void* src, float* dst, std::size_t k) {
+  const auto* blocks = static_cast<const block_q5_0*>(src);
+  const std::size_t nb = k / 32;
+
+  for (std::size_t b = 0; b < nb; ++b) {
+    const float d = Fp16ToFloat(blocks[b].d);
+    for (std::size_t i = 0; i < 32; ++i) {
+      const std::uint8_t q =
+          i < 16 ? (blocks[b].qs[i] & 0x0FU) : (blocks[b].qs[i - 16] >> 4U);
+      const std::uint8_t high =
+          (blocks[b].qh[i / 8] >> static_cast<unsigned>(i % 8)) & 1U;
+      dst[(b * 32) + i] = d * (static_cast<float>(q | (high << 4U)) - 16.0F);
+    }
+  }
+}
+
 void DequantizeQ4_K(const void* src, float* dst, std::size_t k) {
   const auto* blocks = static_cast<const block_q4_K*>(src);
   const std::size_t nb = k / 256;

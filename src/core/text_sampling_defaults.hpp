@@ -42,7 +42,8 @@ inline TextModelPreset TextPreset(const core::ModelConfig& config) {
     return TextModelPreset::kDeepSeekV4Flash;
   if (config.architecture == "flint")
     return TextModelPreset::kFlint;
-  if (config.architecture == "inkling2")
+  if (config.architecture == "inkling2" ||
+      config.architecture == "inkling2_loop")
     return TextModelPreset::kInkling;
   if (config.architecture == "bailingmoe3")
     return TextModelPreset::kLing32;

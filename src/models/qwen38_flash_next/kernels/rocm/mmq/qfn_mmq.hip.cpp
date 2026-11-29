@@ -976,6 +976,71 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
                           out_f32, K, M, N, input_stride, stream);
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
+namespace {
+
+template <ggml_type type>
+int dense_dispatch(const void* W, const float* X, float* out, int M, int N,
+                   int K, hipStream_t stream) {
+  return qfn_mmq_dense_impl<type>("qfn_mmq_dense_q", W, X, out, M, N, K,
+                                  stream);
+}
+
+template <ggml_type type>
+int moe_dispatch(const void* W, const float* X, const int32_t* ids, float* out,
+                 int M, int K, int tokens, int experts, int used,
+                 hipStream_t stream) {
+  return qfn_mmq_moe_impl<type>("qfn_mmq_moe_q", W, X, ids, out, M, K, tokens,
+                                experts, used, stream);
+}
+
+}  // namespace
+
+extern "C" int qfn_mmq_dense_q(int weight_type, const void* W,
+                               const float* X_f32, float* out_f32, int M, int N,
+                               int K, hipStream_t stream) {
+  switch (static_cast<ggml_type>(weight_type)) {
+    case GGML_TYPE_Q4_K:
+      return dense_dispatch<GGML_TYPE_Q4_K>(W, X_f32, out_f32, M, N, K, stream);
+    case GGML_TYPE_Q5_K:
+      return dense_dispatch<GGML_TYPE_Q5_K>(W, X_f32, out_f32, M, N, K, stream);
+    case GGML_TYPE_Q5_0:
+      return dense_dispatch<GGML_TYPE_Q5_0>(W, X_f32, out_f32, M, N, K, stream);
+    case GGML_TYPE_Q6_K:
+      return dense_dispatch<GGML_TYPE_Q6_K>(W, X_f32, out_f32, M, N, K, stream);
+    case GGML_TYPE_Q8_0:
+      return dense_dispatch<GGML_TYPE_Q8_0>(W, X_f32, out_f32, M, N, K, stream);
+    default:
+      fprintf(stderr, "qfn_mmq_dense_q: unsupported type %d\n", weight_type);
+      return -1;
+  }
+}
+
+extern "C" int qfn_mmq_moe_q(int weight_type, const void* W,
+                             const float* X_f32, const int32_t* ids, float* out,
+                             int M, int K, int n_tokens, int n_experts,
+                             int n_expert_used, hipStream_t stream) {
+  switch (static_cast<ggml_type>(weight_type)) {
+    case GGML_TYPE_Q4_K:
+      return moe_dispatch<GGML_TYPE_Q4_K>(W, X_f32, ids, out, M, K, n_tokens,
+                                          n_experts, n_expert_used, stream);
+    case GGML_TYPE_Q5_K:
+      return moe_dispatch<GGML_TYPE_Q5_K>(W, X_f32, ids, out, M, K, n_tokens,
+                                          n_experts, n_expert_used, stream);
+    case GGML_TYPE_Q5_0:
+      return moe_dispatch<GGML_TYPE_Q5_0>(W, X_f32, ids, out, M, K, n_tokens,
+                                          n_experts, n_expert_used, stream);
+    case GGML_TYPE_Q6_K:
+      return moe_dispatch<GGML_TYPE_Q6_K>(W, X_f32, ids, out, M, K, n_tokens,
+                                          n_experts, n_expert_used, stream);
+    case GGML_TYPE_Q8_0:
+      return moe_dispatch<GGML_TYPE_Q8_0>(W, X_f32, ids, out, M, K, n_tokens,
+                                          n_experts, n_expert_used, stream);
+    default:
+      fprintf(stderr, "qfn_mmq_moe_q: unsupported type %d\n", weight_type);
+      return -1;
+  }
+}
+
 template void mul_mat_q_case<GGML_TYPE_Q8_0>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q4_K>(
@@ -983,6 +1048,10 @@ template void mul_mat_q_case<GGML_TYPE_Q4_K>(
 template void mul_mat_q_case<GGML_TYPE_Q5_1>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_Q5_K>(
+    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+template void mul_mat_q_case<GGML_TYPE_Q5_0>(
+    ggml_backend_hip_context&, const mmq_args&, hipStream_t);
+template void mul_mat_q_case<GGML_TYPE_Q6_K>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
 template void mul_mat_q_case<GGML_TYPE_IQ3_S>(
     ggml_backend_hip_context&, const mmq_args&, hipStream_t);
