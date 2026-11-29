@@ -454,6 +454,11 @@ void NpuDecodeOutput(const void* src, float* out, std::uint32_t tokens,
                      std::uint32_t col0, bool accumulate, hipStream_t stream,
                      std::uint32_t valid_cols = 0);
 
+void NpuDecodeOutputHalf(const void* src, __half* out, std::uint32_t tokens,
+                         std::uint32_t cols, std::size_t out_pitch,
+                         std::uint32_t col0, hipStream_t stream,
+                         std::uint32_t valid_cols = 0);
+
 void NpuDecodeStreamRows(const std::uint8_t* const* streams,
                          std::uint32_t stream_stride,
                          std::uint32_t stream_tokens, float* out,
