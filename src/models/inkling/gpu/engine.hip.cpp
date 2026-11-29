@@ -3271,7 +3271,7 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
     t.row_bytes = info.size_bytes / t.rows;
     const bool repack = (t.type == kTypeQ8 || t.type == kTypeNvfp4) &&
                         info.name != "token_embd.weight";
-    if (repack && t.gtype >= 0 && t.rows <= 512) {
+    if (repack && t.gtype >= 0 && t.rows <= 64) {
       // small projections stay F32, like the original artifact's
       void* raw = nullptr;
       HIP_OK(hipMalloc(&raw, info.size_bytes));
@@ -6813,6 +6813,9 @@ struct Session::Impl : Scratch {
         last = allocated_bytes;
       }
     }
+    // map the next chunk's cache rows while the GPU is busy with this one
+    if (n >= 1024)
+      EnsureCapacity(position + 2 * static_cast<std::uint32_t>(n));
     const int rows = all_rows ? n : 1;
     ArgMaxRow<<<rows, 256, 0, stream>>>(
         d_logits, static_cast<int>(c.vocab_unpadded), d_argmax, d_argmax);
@@ -8426,6 +8429,8 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
       }
     }
   }
+  // the first 16K tokens are mapped now, off the prefill's critical path
+  i.EnsureCapacity(16000);
   return s;
 }
 
