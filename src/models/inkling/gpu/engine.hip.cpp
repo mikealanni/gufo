@@ -2941,6 +2941,112 @@ __global__ void RepackRows(const unsigned char* src, std::size_t src_stride,
   }
 }
 
+// Address space reserved up front, physical pages mapped as a session grows:
+// a session sized for a long context only holds the memory it has filled.
+// Addresses never change, so captured decode graphs stay valid. New chunks are
+// zero-filled, the state a fresh full-size buffer had.
+class LazyVm {
+public:
+  static constexpr std::size_t kChunk = std::size_t{2} << 20;
+  struct Region {
+    char* base{nullptr};
+    std::size_t reserved{0};
+    std::vector<hipMemGenericAllocationHandle_t> handles;  ///< at a run's start
+    std::vector<std::uint32_t> runs;  ///< chunks in the run starting here
+    std::vector<char> mapped;
+  };
+  static bool Enabled() {
+    static const bool on = [] {
+      const char* e = std::getenv("INKLING_LAZY_KV");
+      if (e != nullptr && e[0] == '0')
+        return false;
+      int dev = 0;
+      int ok = 0;
+      return hipGetDevice(&dev) == hipSuccess &&
+             hipDeviceGetAttribute(
+                 &ok, hipDeviceAttributeVirtualMemoryManagementSupported,
+                 dev) == hipSuccess &&
+             ok != 0;
+    }();
+    return on;
+  }
+  static hipMemAllocationProp Prop() {
+    int dev = 0;
+    HIP_OK(hipGetDevice(&dev));
+    hipMemAllocationProp prop = {};
+    prop.type = hipMemAllocationTypePinned;
+    prop.location.type = hipMemLocationTypeDevice;
+    prop.location.id = dev;
+    return prop;
+  }
+  static void Reserve(Region& r, std::size_t bytes) {
+    r.reserved = (bytes + kChunk - 1) / kChunk * kChunk;
+    void* base = nullptr;
+    HIP_OK(hipMemAddressReserve(&base, r.reserved, 0, nullptr, 0));
+    r.base = static_cast<char*>(base);
+    r.handles.assign(r.reserved / kChunk, 0);
+    r.runs.assign(r.reserved / kChunk, 0);
+    r.mapped.assign(r.reserved / kChunk, 0);
+  }
+  // Maps (and, unless the caller overwrites it, zeroes) every chunk
+  // overlapping [off, off + len).
+  static void Ensure(Region& r, std::size_t off, std::size_t len,
+                     bool zero = true) {
+    if (len == 0)
+      return;
+    const std::size_t last =
+        std::min((off + len - 1) / kChunk, r.mapped.size() - 1);
+    const hipMemAllocationProp prop = Prop();
+    std::size_t c = off / kChunk;
+    while (c <= last) {
+      if (r.mapped[c] != 0) {
+        ++c;
+        continue;
+      }
+      // one physical allocation per run of unmapped chunks
+      std::size_t run = 1;
+      while (c + run <= last && r.mapped[c + run] == 0)
+        ++run;
+      char* at = r.base + c * kChunk;
+      HIP_OK(hipMemCreate(&r.handles[c], run * kChunk, &prop, 0));
+      HIP_OK(hipMemMap(at, run * kChunk, 0, r.handles[c], 0));
+      hipMemAccessDesc access = {};
+      access.location = prop.location;
+      access.flags = hipMemAccessFlagsProtReadWrite;
+      HIP_OK(hipMemSetAccess(at, run * kChunk, &access, 1));
+      if (zero)
+        HIP_OK(hipMemset(at, 0, run * kChunk));
+      r.runs[c] = static_cast<std::uint32_t>(run);
+      for (std::size_t k = 0; k < run; ++k)
+        r.mapped[c + k] = 1;
+      c += run;
+    }
+  }
+  // Zeroes the mapped part of [off, off + len); unmapped chunks are zero.
+  static void ZeroMapped(Region& r, std::size_t off, std::size_t len,
+                         hipStream_t stream) {
+    const std::size_t end = std::min(off + len, r.reserved);
+    for (std::size_t c = off / kChunk; c * kChunk < end; ++c) {
+      if (r.mapped[c] == 0)
+        continue;
+      const std::size_t a = std::max(off, c * kChunk);
+      const std::size_t b = std::min(end, (c + 1) * kChunk);
+      HIP_OK(hipMemsetAsync(r.base + a, 0, b - a, stream));
+    }
+  }
+  static void Release(Region& r) {
+    for (std::size_t c = 0; c < r.runs.size(); ++c) {
+      if (r.runs[c] == 0)
+        continue;
+      (void)hipMemUnmap(r.base + c * kChunk, r.runs[c] * kChunk);
+      (void)hipMemRelease(r.handles[c]);
+    }
+    if (r.base != nullptr)
+      (void)hipMemAddressFree(r.base, r.reserved);
+    r = Region{};
+  }
+};
+
 struct Tensor {
   void* dev{nullptr};
   int type{kTypeF32};
@@ -4133,6 +4239,8 @@ struct Session::Impl : Scratch {
   struct Slot {
     __half* k{nullptr};
     __half* v{nullptr};
+    int lk{-1};  ///< lazy region of k / v (-1: eagerly allocated)
+    int lv{-1};
     int ring{0};
     int vblocks{0};
     __half* kmm{nullptr};
@@ -4351,15 +4459,26 @@ struct Session::Impl : Scratch {
         continue;
       const std::size_t rows_total = static_cast<std::size_t>(sl.vblocks) * 64;
       const std::size_t rows = std::min<std::size_t>(pos, rows_total);
-      if (rows < rows_total)
-        HIP_OK(hipMemsetAsync(sl.k + rows * kv, 0, (rows_total - rows) * kv * 2,
-                              stream));
+      if (rows < rows_total) {
+        if (sl.lk >= 0)
+          LazyVm::ZeroMapped(lazy[sl.lk], rows * kv * 2,
+                             (rows_total - rows) * kv * 2, stream);
+        else
+          HIP_OK(hipMemsetAsync(sl.k + rows * kv, 0,
+                                (rows_total - rows) * kv * 2, stream));
+      }
       const std::size_t nb = (rows + 63) / 64;
       if (nb < static_cast<std::size_t>(sl.vblocks)) {
-        for (int g = 0; g < c.num_kv; ++g)
-          HIP_OK(hipMemsetAsync(
-              sl.v + (static_cast<std::size_t>(g) * sl.vblocks + nb) * 128 * 64,
-              0, (sl.vblocks - nb) * 128 * 64 * 2, stream));
+        for (int g = 0; g < c.num_kv; ++g) {
+          const std::size_t at =
+              (static_cast<std::size_t>(g) * sl.vblocks + nb) * 128 * 64;
+          if (sl.lv >= 0)
+            LazyVm::ZeroMapped(lazy[sl.lv], at * 2,
+                               (sl.vblocks - nb) * 128 * 64 * 2, stream);
+          else
+            HIP_OK(hipMemsetAsync(sl.v + at, 0,
+                                  (sl.vblocks - nb) * 128 * 64 * 2, stream));
+        }
       }
       if (sl.kmm != nullptr) {
         const std::size_t total = ctx / kBlockKeys + 2;
@@ -4371,6 +4490,52 @@ struct Session::Impl : Scratch {
                                 stream));
       }
     }
+  }
+  std::vector<LazyVm::Region> lazy;
+  std::uint32_t lazy_rows{0};  ///< rows of every lazy buffer already mapped
+  int feat_region{-1};
+  // Reserves bytes of address space; pages are mapped by EnsureCapacity. The
+  // measured state still counts the whole buffer (the resource claim).
+  void* LazyAlloc(std::size_t bytes, int* index) {
+    LazyVm::Region r;
+    LazyVm::Reserve(r, bytes);
+    lazy.push_back(std::move(r));
+    *index = static_cast<int>(lazy.size()) - 1;
+    allocated_bytes += bytes;
+    return lazy.back().base;
+  }
+  // Maps the cache rows a forward pass reaching `end` positions can touch
+  // (attention reads whole 64-key tiles, so a margin is kept).
+  // `zero` false: the caller overwrites the rows below its position and
+  // ClearPast clears the rest (snapshot restore).
+  void EnsureCapacity(std::uint32_t end, bool zero = true) {
+    if (lazy.empty() || end <= lazy_rows)
+      return;
+    constexpr std::size_t kStepRows = 8192;
+    constexpr std::size_t kMarginRows = 256;
+    const Config& c = m->config;
+    const std::size_t kv = static_cast<std::size_t>(c.num_kv) * c.head_dim;
+    const std::size_t total_rows =
+        (static_cast<std::size_t>(ctx) + 63) / 64 * 64;
+    const std::size_t target =
+        std::min(total_rows,
+                 (end + kMarginRows + kStepRows - 1) / kStepRows * kStepRows);
+    for (auto& sl : slots) {
+      if (sl.lk < 0)
+        continue;
+      LazyVm::Ensure(lazy[sl.lk], 0, target * kv * 2, zero);
+      const std::size_t group_bytes =
+          static_cast<std::size_t>(sl.vblocks) * 128 * 64 * 2;
+      for (int g = 0; g < c.num_kv; ++g)
+        LazyVm::Ensure(lazy[sl.lv], static_cast<std::size_t>(g) * group_bytes,
+                       target / 64 * 128 * 64 * 2, zero);
+    }
+    if (feat_region >= 0)
+      LazyVm::Ensure(
+          lazy[feat_region], 0,
+          std::min<std::size_t>(target, ctx) * kTapCount * c.hidden_size * 2,
+          false);
+    lazy_rows = static_cast<std::uint32_t>(target);
   }
   void* AllocBytes(std::size_t bytes) {
     void* p = nullptr;
@@ -4405,6 +4570,8 @@ struct Session::Impl : Scratch {
       (void)hipStreamDestroy(stream);
     for (void* p : allocs)
       (void)hipFree(p);
+    for (auto& r : lazy)
+      LazyVm::Release(r);
   }
 
   const int* gemm_skip{nullptr};
@@ -6602,6 +6769,7 @@ struct Session::Impl : Scratch {
   void Forward(std::span<const std::int32_t> tokens) {
     static const bool time_forward = std::getenv("INKLING_FWD_TIME") != nullptr;
     const auto fwd_t0 = std::chrono::steady_clock::now();
+    EnsureCapacity(position + static_cast<std::uint32_t>(tokens.size()));
     Activate(0);
     const Config& c = m->config;
     const int n = static_cast<int>(tokens.size());
@@ -7507,6 +7675,7 @@ bool Session::RestoreSnapshot(const SessionSnapshot& snapshot,
     return false;
   }
   const auto& d = *snapshot.data_;
+  i.EnsureCapacity(d.position, false);
   if (d.drafter && !i.dready && i.m->has_dspark)
     i.DraftEnsure();
   const auto regions = i.SnapRegions(d.position, d.dwarmed, d.drafter);
@@ -7637,6 +7806,7 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> payload,
   const bool drafter = header.drafter != 0;
   if (drafter && !i.dready && i.m->has_dspark)
     i.DraftEnsure();
+  i.EnsureCapacity(header.position, false);
   const auto regions = i.SnapRegions(header.position, header.dwarmed, drafter);
   std::size_t total = 0;
   for (const auto& r : regions)
@@ -7971,6 +8141,7 @@ bool Model::StepBatch(std::span<Session* const> sessions,
   int off = 0;
   for (std::size_t b = 0; b < nb; ++b) {
     Session::Impl& r = *impls[b];
+    r.EnsureCapacity(r.position + static_cast<std::uint32_t>(rows[b]));
     r.Activate(0);
     r.pos_base = r.position;
     const int pos = static_cast<int>(r.position);
@@ -8062,13 +8233,16 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
     const std::size_t rows =
         (use_ring ? ring_rows : max_context + 63) / 64 * 64;
     sl.vblocks = static_cast<int>(rows / 64);
-    sl.k = static_cast<__half*>(i.AllocBytes(rows * kv * 2));
+    const bool lazy_kv = LazyVm::Enabled() && !use_ring;
+    sl.k = lazy_kv ? static_cast<__half*>(i.LazyAlloc(rows * kv * 2, &sl.lk))
+                   : static_cast<__half*>(i.AllocBytes(rows * kv * 2));
     if (i.sparse && !c.is_swa[slot_index]) {
       sl.kmm = static_cast<__half*>(
           i.AllocBytes(static_cast<std::size_t>(max_context / kBlockKeys + 2) *
                        c.num_kv * 2 * kFlashHd * 2));
     }
-    sl.v = static_cast<__half*>(i.AllocBytes(rows * kv * 2));
+    sl.v = lazy_kv ? static_cast<__half*>(i.LazyAlloc(rows * kv * 2, &sl.lv))
+                   : static_cast<__half*>(i.AllocBytes(rows * kv * 2));
     sl.hist_k =
         static_cast<float*>(i.AllocBytes(kv * (kHistory + kWinLen) * 4));
     sl.hist_v =
@@ -8212,8 +8386,11 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
                 &g_tap_layers[2], &g_tap_layers[3]);
   }
   if (std::getenv("INKLING_DRAFT") != nullptr || state_->has_draft) {
-    i.feat = static_cast<__half*>(i.AllocBytes(
-        static_cast<std::size_t>(max_context) * kTapCount * h * 2));
+    const std::size_t feat_bytes =
+        static_cast<std::size_t>(max_context) * kTapCount * h * 2;
+    i.feat = LazyVm::Enabled()
+                 ? static_cast<__half*>(i.LazyAlloc(feat_bytes, &i.feat_region))
+                 : static_cast<__half*>(i.AllocBytes(feat_bytes));
   }
   {
     std::vector<HistEntry> entries;
