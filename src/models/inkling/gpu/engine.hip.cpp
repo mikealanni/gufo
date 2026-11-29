@@ -2961,8 +2961,10 @@ public:
   };
   static bool Enabled() {
     static const bool on = [] {
+      // opt-in: INKLING_LAZY_KV=1 (off by default until it has survived
+      // two-session agent traffic, see LEARNINGS.md)
       const char* e = std::getenv("INKLING_LAZY_KV");
-      if (e != nullptr && e[0] == '0')
+      if (e == nullptr || e[0] != '1')
         return false;
       int dev = 0;
       int ok = 0;
@@ -3021,7 +3023,10 @@ public:
       }
       if (err != hipSuccess) {
         (void)hipGetLastError();
-        throw std::runtime_error("out of GPU memory growing a session cache");
+        throw std::runtime_error(
+            std::string("out of GPU memory growing a session cache (") +
+            hipGetErrorString(err) + ", " + std::to_string(run * kChunk >> 20) +
+            " MB)");
       }
       HIP_OK(hipMemMap(at, run * kChunk, 0, r.handles[c], 0));
       hipMemAccessDesc access = {};
