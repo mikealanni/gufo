@@ -1175,19 +1175,20 @@ __global__ void BuildKvHalfKernel(const float* __restrict__ kn,
   }
 }
 
-constexpr int kWQ = 64;
+constexpr int kWQ = 128;
 constexpr int kWK = 32;
+constexpr int kWThreads = kWQ / 16 * 32;
 constexpr int kKS = 200;
 constexpr int kVS = 40;
 constexpr int kPS = 40;
 
-__global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
+__global__ __launch_bounds__(kWThreads) void MlaWmmaAttnKernel(
     const __half* __restrict__ q16, const __half* __restrict__ k16,
     const __half* __restrict__ v16, float* __restrict__ out, std::uint32_t n,
     std::uint32_t pos0, float scale) {
   __shared__ __attribute__((aligned(16))) _Float16 Ks[kWK][kKS];
   __shared__ __attribute__((aligned(16))) _Float16 Vt[128][kVS];
-  __shared__ __attribute__((aligned(16))) _Float16 Ps[4][16][kPS];
+  __shared__ __attribute__((aligned(16))) _Float16 Ps[kWQ / 16][16][kPS];
   const int tid = threadIdx.x;
   const int wave = tid / 32;
   const int lane = tid % 32;
@@ -1222,7 +1223,7 @@ __global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
   const std::uint32_t key_end = pos0 + last_q + 1;
   for (std::uint32_t k0 = 0; k0 < key_end; k0 += kWK) {
     __syncthreads();
-    for (int idx = tid; idx < kWK * 24; idx += 128) {
+    for (int idx = tid; idx < kWK * 24; idx += kWThreads) {
       const int r = idx / 24;
       const int c8 = idx % 24;
       const std::uint32_t s = k0 + r;
@@ -1232,7 +1233,7 @@ __global__ __launch_bounds__(128) void MlaWmmaAttnKernel(
             k16 + (static_cast<std::size_t>(s) * 32 + h) * 192 + c8 * 8);
       *reinterpret_cast<uint4*>(&Ks[r][c8 * 8]) = val;
     }
-    for (int idx = tid; idx < kWK * 16; idx += 128) {
+    for (int idx = tid; idx < kWK * 16; idx += kWThreads) {
       const int r = idx / 16;
       const int c8 = idx % 16;
       const std::uint32_t s = k0 + r;
@@ -1962,7 +1963,8 @@ void MlaWmmaAttention(const __half* q16, const __half* k16, const __half* v16,
                       float* out, std::uint32_t n, std::uint32_t pos0,
                       float scale, hipStream_t stream) {
   hipLaunchKernelGGL(MlaWmmaAttnKernel, dim3((n + kWQ - 1) / kWQ, 32),
-                     dim3(128), 0, stream, q16, k16, v16, out, n, pos0, scale);
+                     dim3(kWThreads), 0, stream, q16, k16, v16, out, n, pos0,
+                     scale);
 }
 
 void KdaHistRestore(const float* old_hist, const float* raw, float* hist,
