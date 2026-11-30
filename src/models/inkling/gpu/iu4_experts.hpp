@@ -64,6 +64,18 @@ void DownGemm(const std::uint8_t* tiles, const std::uint16_t* scales,
               const std::int32_t* rows_out, __half* y, int rows, int k,
               const float* expert_scale, hipStream_t stream);
 
+/// Small-n (n <= 8) routed GEMV for the IU4 tile-major layout: rotates the
+/// activation row with the same signed Hadamard (256 before and 256 after the
+/// butterfly) into act_rot, then dots it with the int4 weights (one scale per
+/// 128 K values). y is fp32 [items][rows]. x is fp32 [rows_x][k_src]; xrow is
+/// an int32 per item selecting the x row to read (xrow_token: item / nu,
+/// xrow_item: item). act_rot is an [items][k] fp16 scratch buffer.
+void SmallGemv(const std::uint8_t* tiles, const std::uint16_t* scales,
+               const float* x, const std::int32_t* ids,
+               const std::int32_t* xrow, const float* expert_scale, float* y,
+               int rows, int k, int items, int k_src, __half* act_rot,
+               const float* signs, hipStream_t stream);
+
 /// act[slot][ff] = situ(gate, up) for every routed row, gate/up from the int4
 /// GEMM with the expert scale applied. rows = 2 * ff rows per expert.
 void GateUpSitu(const std::uint8_t* tiles, const std::uint16_t* scales,
