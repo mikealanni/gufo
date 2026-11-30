@@ -162,6 +162,35 @@ decode path now reads exactly the weights prefill uses, and its logits sit far
 closer to the lossless reference than HEAD's NVFP4 decode did under the same
 IU4 profile (KL mean 0.0154 against 4.894).
 
+## Both Inkling models
+
+The int4 path lives in `Moe()` and is selected by `INKLING_IU4`, not by model,
+so it was measured on each model rather than assumed.
+
+Non-loop Inkling-2-Mini (`Inkling-2-Mini-UD-Q4_K_XL.gguf`, no GPTQ artifacts, so
+its int4 copy is repacked from the NVFP4 weights at load):
+
+- The path runs: 48 expert tensors released, device GTT peak **19.73 GB**.
+- Prefill under the int4 profile against the mini's own lossless run: KL mean
+  0.04578, max 0.10403, top-1 0.88.
+- `--windows` output is identical between this build and HEAD under the same
+  profile (KL 0.00000, top-1 1.00), so prefill is unaffected here too.
+- Decode path (`--dwindows`, 8-row appends) against the mini's lossless decode:
+  this build KL mean 0.02157 / top-1 0.93, HEAD 0.01294 / top-1 0.94. Both sit
+  inside the 0.0300 budget; here NVFP4 decode is slightly closer to lossless.
+
+Coder (`Inkling-2-Mini-3D-Coder-Q4_K_M.gguf`, GPTQ artifacts):
+
+- Decode against the lossless decode path: this build KL mean 0.01536, max
+  0.25930, top-1 0.95, while HEAD under the same IU4 profile measured KL mean
+  4.894, max 20.768, top-1 0.14. On this model decoding on the int4 copy is a
+  large improvement, because prefill already reads those weights and HEAD decoded
+  from a second, differently quantized copy.
+
+So: works on both, saves memory on both, is a clear quality win on the coder,
+and on the mini costs a little decode accuracy relative to HEAD while staying
+within the budget.
+
 Outstanding:
 
 - DFlash2 acceptance rate (gate 4) and the BENCHMARKS.md / QUALITY.md entries
