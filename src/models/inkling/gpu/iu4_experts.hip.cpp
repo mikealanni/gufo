@@ -586,6 +586,129 @@ __global__ void __launch_bounds__(256)
                              c_end, rows_out, out, es, beta, lb, lds);
 }
 
+// Small-n (n <= 8) routed GEMV for the IU4 tile-major layout. The activation
+// row is rotated with the same signed Hadamard (256 before and 256 after the
+// butterfly), then dotted with the int4 weights, the per-128 scale of the
+// weights applied per output row.
+__global__ void __launch_bounds__(32)
+    RotateActsKernel(const float* __restrict__ x,
+                     const std::int32_t* __restrict__ xrow, int k_src, int k,
+                     __half* __restrict__ act_rot,
+                     const float* __restrict__ signs) {
+  const int item = blockIdx.x;
+  const int block = blockIdx.y;
+  const int lane = threadIdx.x;
+  const int token = xrow[item];
+  const int col = block * 256 + lane * 8;
+  const bool inside = col < k_src;
+  const float* src = x + static_cast<std::size_t>(token) * k_src + col;
+  float v[8];
+  if (inside) {
+    const float4 a = *reinterpret_cast<const float4*>(src);
+    const float4 b = *reinterpret_cast<const float4*>(src + 4);
+    v[0] = a.x;
+    v[1] = a.y;
+    v[2] = a.z;
+    v[3] = a.w;
+    v[4] = b.x;
+    v[5] = b.y;
+    v[6] = b.z;
+    v[7] = b.w;
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      v[i] = 0.0f;
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    v[i] *= signs[lane * 8 + i];
+#pragma unroll
+  for (int st = 1; st < 8; st <<= 1)
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      if ((i & st) == 0) {
+        const float a = v[i], b = v[i + st];
+        v[i] = a + b;
+        v[i + st] = a - b;
+      }
+  const auto stage = [&](auto mask_tag) {
+    constexpr int m = decltype(mask_tag)::value;
+    const bool hi = (lane & m) != 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float o = XorLanes<m>(v[i]);
+      v[i] = hi ? (o - v[i]) : (v[i] + o);
+    }
+  };
+  stage(std::integral_constant<int, 1>{});
+  stage(std::integral_constant<int, 2>{});
+  stage(std::integral_constant<int, 4>{});
+  stage(std::integral_constant<int, 8>{});
+  stage(std::integral_constant<int, 16>{});
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    v[i] *= 0.0625f * signs[256 + lane * 8 + i];
+  if (col < k) {
+    __half2* o2 = reinterpret_cast<__half2*>(
+        act_rot + static_cast<std::size_t>(item) * k + col);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+      o2[i] = __floats2half2_rn(v[2 * i], v[2 * i + 1]);
+  }
+}
+
+__global__ void __launch_bounds__(128)
+    SmallGemvKernel(const std::uint8_t* __restrict__ tiles,
+                    const std::uint16_t* __restrict__ scales,
+                    const __half* __restrict__ act_rot,
+                    const std::int32_t* __restrict__ ids,
+                    const float* __restrict__ expert_scale,
+                    float* __restrict__ y, int rows, int k) {
+  const int item = blockIdx.x;
+  const int expert = ids[item];
+  const int row = blockIdx.y * 128 + threadIdx.x;
+  if (row >= rows)
+    return;
+  if (expert < 0) {  // pruned expert: the routing weight is zero anyway
+    y[static_cast<std::size_t>(item) * rows + row] = 0.0f;
+    return;
+  }
+  const int groups = k >> 7;
+  const std::uint8_t* tiles_e =
+      tiles + static_cast<std::size_t>(expert) * groups * rows * 64;
+  const std::uint16_t* scales_e =
+      scales + static_cast<std::size_t>(expert) * groups * rows;
+  const __half* act_row = act_rot + static_cast<std::size_t>(item) * k;
+  float acc = 0.0f;
+  for (int g = 0; g < groups; ++g) {
+    const float scale = __half2float(
+        __ushort_as_half(scales_e[static_cast<std::size_t>(g) * rows + row]));
+    const std::uint8_t* row_tile = tiles_e +
+                                   static_cast<std::size_t>(g) * rows * 64 +
+                                   (row >> 4) * 1024 + (row & 15) * 16;
+    float s = 0.0f;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      const uint4 w = *reinterpret_cast<const uint4*>(row_tile + q * 256);
+      const unsigned char* bytes = reinterpret_cast<const unsigned char*>(&w);
+#pragma unroll
+      for (int b = 0; b < 16; ++b) {
+        const int c0 = bytes[b] & 0x0F;
+        const int c1 = bytes[b] >> 4;
+        const int i0 = q * 32 + b * 2;
+        const int i1 = q * 32 + b * 2 + 1;
+        const int v0 = c0 < 8 ? c0 : c0 - 16;
+        const int v1 = c1 < 8 ? c1 : c1 - 16;
+        s += __half2float(act_row[g * 128 + i0]) * v0 +
+             __half2float(act_row[g * 128 + i1]) * v1;
+      }
+    }
+    acc += s * scale;
+  }
+  y[static_cast<std::size_t>(item) * rows + row] =
+      acc * (expert_scale != nullptr ? expert_scale[expert] : 1.0f);
+}
+
 }  // namespace
 
 void FillSigns(float* host_512) {
@@ -688,6 +811,18 @@ void QuantizeRoutedActsOnce(const __half* x, int n, int k_src, int k,
   GatherActs<<<(max_rows + 3) / 4, 256, 0, stream>>>(
       tok_tiles, tok_scales, tok_padded, rows_in, rows_out, pad_bounds,
       experts, k >> 7, tiles, scales, padded_rows);
+}
+
+void SmallGemv(const std::uint8_t* tiles, const std::uint16_t* scales,
+               const float* x, const std::int32_t* ids,
+               const std::int32_t* xrow, const float* expert_scale, float* y,
+               int rows, int k, int items, int k_src, __half* act_rot,
+               const float* signs, hipStream_t stream) {
+  const dim3 rgrid(static_cast<unsigned>(items), k / 256);
+  RotateActsKernel<<<rgrid, 32, 0, stream>>>(x, xrow, k_src, k, act_rot, signs);
+  const dim3 ggrid(static_cast<unsigned>(items), (rows + 127) / 128);
+  SmallGemvKernel<<<ggrid, 128, 0, stream>>>(tiles, scales, act_rot, ids,
+                                             expert_scale, y, rows, k);
 }
 
 void GateUpSitu(const std::uint8_t* tiles, const std::uint16_t* scales,
