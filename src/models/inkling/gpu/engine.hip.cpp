@@ -3138,6 +3138,9 @@ struct ModelState {
   std::vector<std::pair<std::uint8_t*, std::uint16_t*>> iu4_dw =
       std::vector<std::pair<std::uint8_t*, std::uint16_t*>>(64,
                                                             {nullptr, nullptr});
+  // Bumped whenever a weight is released: a captured decode graph that was
+  // recorded against the old pointers has to be recorded again.
+  std::uint64_t weights_gen{0};
   float* iu4_signs{nullptr};
   void* ModelAlloc(std::size_t bytes) {
     void* p = nullptr;
@@ -3152,6 +3155,23 @@ struct ModelState {
     npu.reset();
     for (void* p : allocations)
       (void)hipFree(p);
+  }
+  // Release a resident weight whose rotated int4 copy took over (INKLING_IU4):
+  // the pointer leaves `allocations` and stops counting as resident memory.
+  void Release(const std::string& name) {
+    const auto it = tensors.find(name);
+    if (it == tensors.end() || it->second.dev == nullptr)
+      return;
+    void* p = it->second.dev;
+    for (auto& a : allocations)
+      if (a == p) {
+        a = nullptr;
+        break;
+      }
+    resident_bytes -= it->second.row_bytes * it->second.rows;
+    HIP_OK(hipFree(p));
+    it->second.dev = nullptr;
+    ++weights_gen;
   }
   const Tensor& T(const std::string& name) const {
     const auto it = tensors.find(name);
@@ -4277,6 +4297,7 @@ struct Scratch {
   int npu_a[3]{-1, -1, -1};
   int npu_c[8]{-1, -1, -1, -1, -1, -1, -1, -1};
   int npu_ao{-1};
+  __half* iu4_act_rot{nullptr};  // small-n IU4 routed GEMV scratch
 };
 
 struct Session::Impl : Scratch {
@@ -4486,6 +4507,7 @@ struct Session::Impl : Scratch {
   }
   hipGraph_t graph{nullptr};
   hipGraphExec_t graph_exec{nullptr};
+  std::uint64_t graph_weights_gen{0};
 
   float* Alloc(std::size_t floats) {
     void* p = nullptr;
@@ -6358,6 +6380,36 @@ struct Session::Impl : Scratch {
         m->T(m->P(p, "ffn_gate_up_exps.weight")).type == kTypeNvfp4 &&
         std::getenv("INKLING_OWN_EXPERTS") == nullptr;
     const float prune_prefill = compact_path ? prune_prefill_cfg : 0.0F;
+    static const int iu4_level = std::getenv("INKLING_IU4") != nullptr
+                                     ? std::atoi(std::getenv("INKLING_IU4"))
+                                     : 0;
+    // INKLING_IU4_SKIP=<physical layers, comma separated> keeps those layers
+    // on the NVFP4 experts
+    static const bool alloc_log = std::getenv("INKLING_ALLOC_LOG") != nullptr;
+    // Debug paths (GPTQ capture, MoE dumps, the int4 self-check) read the
+    // NVFP4 experts, so those runs keep both copies.
+    static const bool kKeepNvfp4Experts =
+        std::getenv("INKLING_KEEP_NVFP4") != nullptr ||
+        std::getenv("INKLING_GPTQ_CAPTURE") != nullptr ||
+        std::getenv("INKLING_DUMP_MOE") != nullptr ||
+        std::getenv("INKLING_IU4_CHECK") != nullptr;
+    static const std::uint64_t iu4_skip = [] {
+      std::uint64_t mask = 0;
+      if (const char* e = std::getenv("INKLING_IU4_SKIP")) {
+        const std::string str = e;
+        std::size_t pos = 0;
+        while (pos < str.size()) {
+          const std::size_t end = str.find(',', pos);
+          const int v = std::atoi(str.substr(pos, end - pos).c_str());
+          if (v >= 0 && v < 64)
+            mask |= 1ULL << v;
+          if (end == std::string::npos)
+            break;
+          pos = end + 1;
+        }
+      }
+      return mask;
+    }();
     Route<<<n, 256, 0, stream>>>(
         router,
         static_cast<const float*>(m->T(m->P(p, "exp_probs_b.bias")).dev), ne,
@@ -6491,28 +6543,6 @@ struct Session::Impl : Scratch {
       static const bool iu4_emu = std::getenv("INKLING_IU4_EMU") != nullptr;
       static const int emu_mode =
           iu4_emu ? std::atoi(std::getenv("INKLING_IU4_EMU")) : 0;
-      static const int iu4_level = std::getenv("INKLING_IU4") != nullptr
-                                       ? std::atoi(std::getenv("INKLING_IU4"))
-                                       : 0;
-      // INKLING_IU4_SKIP=<physical layers, comma separated> keeps those layers
-      // on the NVFP4 experts
-      static const std::uint64_t iu4_skip = [] {
-        std::uint64_t mask = 0;
-        if (const char* e = std::getenv("INKLING_IU4_SKIP")) {
-          const std::string str = e;
-          std::size_t pos = 0;
-          while (pos < str.size()) {
-            const std::size_t end = str.find(',', pos);
-            const int v = std::atoi(str.substr(pos, end - pos).c_str());
-            if (v >= 0 && v < 64)
-              mask |= 1ULL << v;
-            if (end == std::string::npos)
-              break;
-            pos = end + 1;
-          }
-        }
-        return mask;
-      }();
       const bool iu4_on = iu4_level >= 1 && ((iu4_skip >> p) & 1ULL) == 0;
       bool iu4_down_done = false;
       if (iu4_on) {
@@ -6546,6 +6576,14 @@ struct Session::Impl : Scratch {
                                  m->iu4_signs, stream);
             HIP_OK(hipStreamSynchronize(stream));
             m->iu4_w[p] = {tiles, scales};
+            if (kKeepNvfp4Experts == false) {
+              m->Release(m->P(p, "ffn_gate_up_exps.weight"));
+              if (alloc_log)
+                std::fprintf(stderr,
+                             "inkling: layer %u int4 gate/up built, NVFP4 "
+                             "released, resident %.2f GB\n",
+                             p, m->resident_bytes / 1e9);
+            }
           }
           if (iu4_level >= 2 && m->iu4_dw[p].first == nullptr) {
             auto* tiles = static_cast<std::uint8_t*>(
@@ -6564,6 +6602,14 @@ struct Session::Impl : Scratch {
                                  m->iu4_signs, stream);
             HIP_OK(hipStreamSynchronize(stream));
             m->iu4_dw[p] = {tiles, scales};
+            if (kKeepNvfp4Experts == false) {
+              m->Release(m->P(p, "ffn_down_exps.weight"));
+              if (alloc_log)
+                std::fprintf(stderr,
+                             "inkling: layer %u int4 down built, NVFP4 "
+                             "released, resident %.2f GB\n",
+                             p, m->resident_bytes / 1e9);
+            }
           }
         }
         iu4_signs = m->iu4_signs;
@@ -6802,13 +6848,32 @@ struct Session::Impl : Scratch {
                                                             nullptr, nullptr);
       return;
     }
-    xrow = xrow_token;
-    Routed(m->T(m->P(p, "ffn_gate_up_exps.weight")), 2 * ff, items, nullptr, x,
-           gu);
+    // Decode and verify rows read the rotated int4 experts once a layer has
+    // them: the NVFP4 copy is gone by then (INKLING_IU4), and the int4 form is
+    // smaller to stream (4 bits plus one fp16 scale per 128 values).
+    namespace iu4d = gufo::models::inkling::iu4;
+    const int kd = (ff + 255) / 256 * 256;
+    const bool iu4_gu = m->iu4_w[p].first != nullptr;
+    const bool iu4_dn = m->iu4_dw[p].first != nullptr;
+    if (iu4_gu) {
+      iu4d::SmallGemv(m->iu4_w[p].first, m->iu4_w[p].second, x, ids, xrow_token,
+                      nullptr, gu, 2 * ff, h, items, h, iu4_act_rot,
+                      m->iu4_signs, stream);
+    } else {
+      xrow = xrow_token;
+      Routed(m->T(m->P(p, "ffn_gate_up_exps.weight")), 2 * ff, items, nullptr,
+             x, gu);
+    }
     Situ<<<items, 256, 0, stream>>>(gu, ids, s_gu, act, ff, c.situ_beta,
                                     c.situ_linear_beta);
-    xrow = xrow_item;
-    Routed(m->T(m->P(p, "ffn_down_exps.weight")), h, items, s_dn, act, y);
+    if (iu4_dn) {
+      iu4d::SmallGemv(m->iu4_dw[p].first, m->iu4_dw[p].second, act, ids,
+                      xrow_item, s_dn, y, h, kd, items, ff, iu4_act_rot,
+                      m->iu4_signs, stream);
+    } else {
+      xrow = xrow_item;
+      Routed(m->T(m->P(p, "ffn_down_exps.weight")), h, items, s_dn, act, y);
+    }
     Combine<<<dim3(n, (h + 255) / 256), 256, 0, stream>>>(y, wts, moe, nu, h,
                                                           nullptr, nullptr);
   }
@@ -6829,6 +6894,12 @@ struct Session::Impl : Scratch {
       pos_base = position;
       HIP_OK(hipMemcpy(d_pos, &pos, 4, hipMemcpyHostToDevice));
       if (n == 1) {
+        if (graph_exec != nullptr && graph_weights_gen != m->weights_gen) {
+          (void)hipGraphExecDestroy(graph_exec);
+          (void)hipGraphDestroy(graph);
+          graph_exec = nullptr;
+          graph = nullptr;
+        }
         if (graph_exec == nullptr) {
           if (m->config.loop_arch) {
             // the quantized-GEMM arena is allocated on first use, which
@@ -6844,6 +6915,7 @@ struct Session::Impl : Scratch {
           Body(1);
           HIP_OK(hipStreamEndCapture(stream, &graph));
           HIP_OK(hipGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+          graph_weights_gen = m->weights_gen;
         }
         HIP_OK(hipGraphLaunch(graph_exec, stream));
       } else {
@@ -8437,6 +8509,11 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
         i.AllocBytes((b * c.expert_used / kTileM + c.expert_count) * 3 * 4));
     sc.ids = static_cast<int*>(i.AllocBytes(b * c.expert_used * 4));
     sc.xrow = static_cast<int*>(i.AllocBytes(b * c.expert_used * 4));
+    // The small-n IU4 routed GEMV rotates each active row into this before the
+    // dot product. It must exist before the decode graph is captured, so it is
+    // reserved with the rest of the bank's scratch rather than on first use.
+    sc.iu4_act_rot = static_cast<__half*>(i.AllocBytes(
+        static_cast<std::size_t>(kMaxVerifyRows) * c.expert_used * h * 2));
     for (auto& p : sc.block_pool)
       p = i.Alloc(b * h);
     if (state_->npu) {
