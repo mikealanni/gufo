@@ -170,7 +170,9 @@ so it was measured on each model rather than assumed.
 Non-loop Inkling-2-Mini (`Inkling-2-Mini-UD-Q4_K_XL.gguf`, no GPTQ artifacts, so
 its int4 copy is repacked from the NVFP4 weights at load):
 
-- The path runs: 48 expert tensors released, device GTT peak **19.73 GB**.
+- The path runs: 48 expert tensors released and tracked weight bytes down from
+  15.31 GB to 1.88 GB, i.e. **13.4 GB freed here too**. Device GTT peak on the
+  int4 profile was 19.73 GB on a free device.
 - Prefill under the int4 profile against the mini's own lossless run: KL mean
   0.04578, max 0.10403, top-1 0.88.
 - `--windows` output is identical between this build and HEAD under the same
@@ -187,9 +189,15 @@ Coder (`Inkling-2-Mini-3D-Coder-Q4_K_M.gguf`, GPTQ artifacts):
   large improvement, because prefill already reads those weights and HEAD decoded
   from a second, differently quantized copy.
 
-So: works on both, saves memory on both, is a clear quality win on the coder,
-and on the mini costs a little decode accuracy relative to HEAD while staying
-within the budget.
+So: works on both, frees the duplicate on both, is a clear quality win on the
+coder, and on the mini costs a little decode accuracy relative to HEAD while
+staying within the budget.
+
+Keeping both copies on the mini (`INKLING_KEEP_NVFP4=1`) produced identical
+logits (KL mean 0.04578, top-1 0.88, the same numbers as with the release), so
+the release itself changes no arithmetic. A clean GTT figure for that control
+run was not obtained: two attempts were contaminated by a second model becoming
+resident mid-run (traces starting at 87.8 GB and peaking at 90 to 96 GB).
 
 Outstanding:
 
