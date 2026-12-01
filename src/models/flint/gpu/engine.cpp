@@ -7,12 +7,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <memory>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/models/flint/gpu/device_model.hpp"
 #include "src/models/flint/gpu/kernels/kernels.hpp"
+#include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen/state.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
@@ -28,6 +31,9 @@ constexpr float kShexpNpuScale = 64.0F;
 // Routed-expert activations are stored divided by this (F16 range); the
 // combine multiplies it back.
 constexpr float kRoutedActScale = 64.0F;
+// Global layers before this one stay exact: sparse attention there costs the
+// most quality (KL 0.04-0.05 per group of early layers against 0.014 for 25-48).
+constexpr std::uint32_t kSparseFirstLayer = 25;
 constexpr std::uint32_t kSparseSinkBlocks = 2;
 constexpr std::uint32_t kSparseLocalBlocks = 32;
 constexpr std::uint32_t kVecExpertRows = 32;
@@ -219,6 +225,19 @@ bool DenseVecType(GgmlType type) {
          type == GgmlType::kQ5_1 || type == GgmlType::kQ6_K;
 }
 
+models::QwenTensorRef DflashTensorRef(const DeviceTensor& tensor) {
+  models::QwenTensorRef ref;
+  ref.data = tensor.data;
+  ref.type = tensor.type;
+  ref.num_elements = static_cast<std::size_t>(tensor.rows) * tensor.cols;
+  return ref;
+}
+
+bool DflashBindableType(GgmlType type) {
+  return type == GgmlType::kQ4_K || type == GgmlType::kQ6_K ||
+         type == GgmlType::kQ8_0;
+}
+
 }  // namespace
 
 struct ModelState {
@@ -226,6 +245,9 @@ struct ModelState {
   std::shared_ptr<core::GgufReader> reader;
   Config config;
   std::unique_ptr<DeviceModel> device;
+  std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model;
+  std::vector<std::uint32_t> dflash_layers;
+  std::uint32_t dflash_window{0};
 };
 
 struct Session::Impl {
@@ -264,6 +286,10 @@ struct Session::Impl {
   bool sparse{false};
   std::uint32_t sparse_top{256};
   std::uint32_t sparse_nblk{0};
+  /// Sparse attention runs only on global layers in [sparse_lo, sparse_hi]:
+  /// the early layers lose the most quality (FLINT_SPARSE_LAYERS=lo,hi).
+  std::uint32_t sparse_lo{kSparseFirstLayer};
+  std::uint32_t sparse_hi{~0U};
   std::uint32_t chunk_first{0};
   DeviceBuffer<std::int32_t> tokens, zero_ids;
   /// Routing of one bank: the expert choice stays alive until its experts run.
@@ -339,6 +365,10 @@ struct Session::Impl {
   DeviceBuffer<float> gate_e, up_e, down_e, sh_gate, sh_up, sh_out;
   DeviceBuffer<float> expert_scale, shared_scale, shared_const, expert_const;
   DeviceBuffer<float> dense_gate, dense_up, last, d_logits, attn_part;
+  DeviceBuffer<float> dflash_capture;
+  std::unique_ptr<hip::QwenDFlashGpuExecutor> dflash;
+  std::uint32_t dflash_capture_rows{0};
+  std::uint32_t dflash_capture_position{0};
 
   ~Impl() {
     if (stream != nullptr) {
@@ -383,6 +413,11 @@ struct Session::Impl {
   };
 
   bool Init(std::uint32_t max_context, std::string* error_msg);
+  bool InitDflash(std::uint32_t max_context, std::string* error_msg);
+  bool InjectDflash(std::uint32_t rows, std::string* error_msg);
+  bool CommitDflash(std::uint32_t verified_rows, std::uint32_t kept_rows,
+                    std::string* error_msg);
+  void ResetDflash() noexcept;
   void SetBank(int bank) {
     cx = bank != 0 ? x1.get() : x.get();
     cxn = bank != 0 ? xn1.get() : xn.get();
@@ -406,7 +441,7 @@ struct Session::Impl {
     return npu_banks && n >= kBankMinTokens;
   }
   bool Forward(std::span<const std::int32_t> tokens, bool all_rows,
-               std::string* error_msg);
+               bool inject_dflash, std::string* error_msg);
   bool Enqueue(std::uint32_t n, bool all_rows, std::string* error_msg);
   bool Quantize(const float* x, std::uint32_t n, std::uint32_t k, void* slot,
                 Q8Rows* out, std::string* error_msg);
@@ -477,7 +512,15 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
     sparse_nblk = capacity / 64 + 2;
     if (const char* t = std::getenv("FLINT_SPARSE_TOPK"))
       sparse_top = static_cast<std::uint32_t>(std::atoi(t));
-    sparse = sparse_nblk <= 4096 && sparse_top >= 1 && sparse_top <= 400;
+    if (const char* r = std::getenv("FLINT_SPARSE_LAYERS")) {
+      unsigned lo = 0;
+      unsigned hi = 0;
+      if (std::sscanf(r, "%u,%u", &lo, &hi) == 2) {
+        sparse_lo = lo;
+        sparse_hi = hi;
+      }
+    }
+    sparse = sparse_nblk <= 4608 && sparse_top >= 1 && sparse_top <= 400;
     if (sparse) {
       kmm.resize(c.num_layers);
       for (std::uint32_t il = 0; il < c.num_layers; ++il) {
@@ -519,7 +562,7 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
        act_half.Allocate(slots * c.expert_ff) &&
        q_half.Allocate(std::size_t{tile} * q_row) &&
        hipHostMalloc(reinterpret_cast<void**>(&h_tiles),
-                     2 * std::size_t{tile_capacity_for(slots, c.expert_count)} *
+                     4 * std::size_t{tile_capacity_for(slots, c.expert_count)} *
                          sizeof(std::int32_t)) == hipSuccess &&
        expert_scale.Allocate(slots) && shared_scale.Allocate(tile) &&
        shared_const.Allocate(tile) && expert_const.Allocate(slots) &&
@@ -619,7 +662,66 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
   std::fill(h_logits,
             h_logits + std::size_t{Session::kMaxVerifyRows} * c.vocab_size,
             0.0F);
+  return InitDflash(max_context, error_msg);
+}
+
+bool Session::Impl::InitDflash(std::uint32_t max_context,
+                               std::string* error_msg) {
+  if (model->dflash_model == nullptr)
+    return true;
+  auto executor = hip::QwenDFlashGpuExecutor::Create(model->dflash_model,
+                                                     max_context, error_msg);
+  if (executor == nullptr)
+    return false;
+  const std::size_t taps = model->dflash_layers.size();
+  const std::uint32_t window = std::min(model->dflash_window, max_context);
+  if (taps == 0 || window == 0 ||
+      !dflash_capture.Allocate(static_cast<std::size_t>(window) * taps *
+                               model->config.hidden_size)) {
+    return Fail(error_msg, "Flint DFlash capture allocation failed");
+  }
+  dflash = std::move(executor);
+  dflash_capture_rows = 0;
+  dflash_capture_position = 0;
   return true;
+}
+
+bool Session::Impl::InjectDflash(std::uint32_t rows, std::string* error_msg) {
+  if (dflash == nullptr || rows == 0 || rows > dflash_capture_rows)
+    return true;
+  if (!dflash->InjectTargetContextDevice(dflash_capture.get(),
+                                         dflash_capture_position, rows)) {
+    return Fail(error_msg, "Flint DFlash context injection failed");
+  }
+  return true;
+}
+
+bool Session::Impl::CommitDflash(std::uint32_t verified_rows,
+                                 std::uint32_t kept_rows,
+                                 std::string* error_msg) {
+  if (dflash == nullptr)
+    return Fail(error_msg, "Flint DFlash commit without a drafter");
+  if (kept_rows == 0 || kept_rows > verified_rows ||
+      verified_rows > dflash_capture_rows || verified_rows > position) {
+    return Fail(error_msg, "Flint DFlash commit has invalid row counts");
+  }
+  const std::uint32_t target_position = position - (verified_rows - kept_rows);
+  if (!InjectDflash(kept_rows, error_msg))
+    return false;
+  position = target_position;
+  logit_rows = 1;
+  const std::size_t vocab = model->config.vocab_size;
+  std::copy_n(h_logits + static_cast<std::size_t>(kept_rows - 1) * vocab, vocab,
+              h_logits);
+  dflash_capture_rows = 0;
+  return true;
+}
+
+void Session::Impl::ResetDflash() noexcept {
+  if (dflash != nullptr)
+    dflash->Reset();
+  dflash_capture_rows = 0;
+  dflash_capture_position = 0;
 }
 
 bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
@@ -837,10 +939,12 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   FLINT_HIP(hipEventSynchronize(rt->ready));
   std::uint32_t pair_tiles = 0;
   std::uint32_t down_tiles = 0;
-  std::int32_t* host_pair = h_tiles;
-  std::int32_t* host_down =
-      h_tiles +
+  // One host staging area per bank: a bank's async tile-map upload may still
+  // be pending when the other bank builds its maps.
+  const std::size_t tile_cap =
       tile_capacity_for(static_cast<std::size_t>(tile) * used, experts);
+  std::int32_t* host_pair = h_tiles + (rt - rb) * 2 * tile_cap;
+  std::int32_t* host_down = host_pair + tile_cap;
   for (std::uint32_t e = 0; e < experts; ++e) {
     const std::uint32_t padded =
         (rt->h_counts[e] + kRoutePadRows - 1) / kRoutePadRows * kRoutePadRows;
@@ -1203,7 +1307,7 @@ bool Session::Impl::AttnCore(std::uint32_t il, std::uint32_t n, bool prune,
       lq8 = q8_a;
     }
     const bool use_sparse =
-        sparse && window == 0 &&
+        sparse && window == 0 && il >= sparse_lo && il <= sparse_hi &&
         chunk_start + n >
             (kSparseSinkBlocks + kSparseLocalBlocks + sparse_top + 1) * 64;
     if (use_sparse
@@ -1323,6 +1427,25 @@ bool Session::Impl::Enqueue(std::uint32_t n, bool all_rows,
                      : Ffn(L, cn->ln, next_gamma, error_msg))) {
         return false;
       }
+      if (dflash_capture.get() != nullptr && !model->dflash_layers.empty()) {
+        const auto tap = std::find(model->dflash_layers.begin(),
+                                   model->dflash_layers.end(), il);
+        if (tap != model->dflash_layers.end()) {
+          const std::uint32_t rows =
+              std::min(n, std::min(model->dflash_window, capacity));
+          const std::uint32_t begin = n - rows;
+          const std::uint32_t lo = std::max(begin, boff[b]);
+          const std::uint32_t hi = std::min(n, boff[b] + bn[b]);
+          if (hi > lo) {
+            rocm::CaptureTapRows(
+                cx + static_cast<std::size_t>(lo - boff[b]) * c.hidden_size,
+                dflash_capture.get(), hi - lo, c.hidden_size, lo - begin,
+                static_cast<std::uint32_t>(tap - model->dflash_layers.begin()),
+                static_cast<std::uint32_t>(model->dflash_layers.size()),
+                stream);
+          }
+        }
+      }
       return !(banked && !last) || QkvSubmit(dm.layers()[il + 1], bn[b]);
     };
     for (int b = 0; b < nbanks; ++b) {
@@ -1382,8 +1505,10 @@ bool Session::Impl::Enqueue(std::uint32_t n, bool all_rows,
 }
 
 bool Session::Impl::Forward(std::span<const std::int32_t> input, bool all_rows,
-                            std::string* error_msg) {
+                            bool inject_dflash, std::string* error_msg) {
   const auto n = static_cast<std::uint32_t>(input.size());
+  dflash_capture_rows = 0;
+  dflash_capture_position = position;
   std::copy(input.begin(), input.end(), h_tokens);
   const bool banked = !all_rows && n > kVecBatch && Banked(n);
   const std::uint32_t first = banked ? (n + 1) / 2 : n;
@@ -1424,7 +1549,13 @@ bool Session::Impl::Forward(std::span<const std::int32_t> input, bool all_rows,
   } else if (!Enqueue(n, graphable, error_msg)) {
     return false;
   }
+  if (dflash != nullptr && !model->dflash_layers.empty()) {
+    dflash_capture_rows = std::min(n, std::min(model->dflash_window, capacity));
+    dflash_capture_position = position + n - dflash_capture_rows;
+  }
   FLINT_HIP(hipStreamSynchronize(stream));
+  if (inject_dflash && !InjectDflash(dflash_capture_rows, error_msg))
+    return false;
   timer.Finish(n);
   position += n;
   return true;
@@ -1446,7 +1577,7 @@ bool Session::Append(std::span<const std::int32_t> tokens,
     const std::size_t remaining = tokens.size() - off;
     const std::size_t n = std::min(remaining, chunk_max);
     const bool single = tokens.size() == 1;
-    if (!impl_->Forward(tokens.subspan(off, n), single, error_msg))
+    if (!impl_->Forward(tokens.subspan(off, n), single, true, error_msg))
       return false;
     off += n;
   }
@@ -1461,12 +1592,38 @@ bool Session::AppendAll(std::span<const std::int32_t> tokens,
   if (impl_->position + tokens.size() > impl_->capacity) {
     return Fail(error_msg, "Flint: context capacity exceeded");
   }
-  return impl_->Forward(tokens, true, error_msg);
+  return impl_->Forward(tokens, true, false, error_msg);
 }
 
 void Session::Rewind(std::uint32_t position) noexcept {
-  if (position < impl_->position)
+  if (position < impl_->position) {
     impl_->position = position;
+    impl_->ResetDflash();
+    return;
+  }
+  impl_->dflash_capture_rows = 0;
+}
+
+bool Session::HasDflash() const noexcept {
+  return impl_->dflash != nullptr;
+}
+
+bool Session::DflashReady() const noexcept {
+  return impl_->dflash != nullptr &&
+         impl_->dflash->GetInjectedContextLength() == impl_->position;
+}
+
+bool Session::InjectDflash(std::uint32_t rows, std::string* error_msg) {
+  return impl_->InjectDflash(rows, error_msg);
+}
+
+bool Session::CommitDflash(std::uint32_t verified_rows, std::uint32_t kept_rows,
+                           std::string* error_msg) {
+  return impl_->CommitDflash(verified_rows, kept_rows, error_msg);
+}
+
+hip::QwenDFlashGpuExecutor* Session::DflashExecutor() const noexcept {
+  return impl_->dflash.get();
 }
 
 std::span<const float> Session::Logits() const noexcept {
@@ -1504,16 +1661,32 @@ std::size_t Model::SessionBytes(std::uint32_t max_context) const noexcept {
   const std::uint32_t tile = state_->options.prefill_tile;
   const std::size_t q_row = std::size_t{c.num_heads} * c.head_dim;
   // KV caches plus the prefill scratch that scales with the tile.
-  return std::size_t{c.num_layers} * 2 * max_context * kv_row * sizeof(__half) +
-         std::size_t{tile} *
-             (4 * std::size_t{c.hidden_size} * sizeof(float) +
-              (3 * q_row + 2 * kv_row) * sizeof(float) +
-              std::size_t{c.expert_used} * (3 * c.expert_ff + c.hidden_size) *
-                  sizeof(float));
+  std::size_t total =
+      std::size_t{c.num_layers} * 2 * max_context * kv_row * sizeof(__half) +
+      std::size_t{tile} *
+          (4 * std::size_t{c.hidden_size} * sizeof(float) +
+           (3 * q_row + 2 * kv_row) * sizeof(float) +
+           std::size_t{c.expert_used} * (3 * c.expert_ff + c.hidden_size) *
+               sizeof(float));
+  if (state_->dflash_model != nullptr) {
+    const std::uint32_t context =
+        std::min(max_context, state_->config.context_length);
+    try {
+      const auto drafter = hip::QwenDFlashGpuExecutor::EstimateMemoryUsage(
+          *state_->dflash_model, context, 1);
+      total += drafter.TotalBytes();
+    } catch (const std::exception&) {
+    }
+    const std::uint32_t window = std::min(state_->dflash_window, max_context);
+    total += static_cast<std::size_t>(window) * state_->dflash_layers.size() *
+             c.hidden_size * sizeof(float);
+  }
+  return total;
 }
 
 void Session::Reset() noexcept {
   impl_->position = 0;
+  impl_->ResetDflash();
 }
 
 std::size_t Session::AllocatedBytes() const noexcept {
@@ -1524,6 +1697,9 @@ std::size_t Session::AllocatedBytes() const noexcept {
     total += b.bytes();
   for (const auto& b : impl_->kmm)
     total += b.bytes();
+  total += impl_->dflash_capture.bytes();
+  if (impl_->dflash != nullptr)
+    total += impl_->dflash->GetMemoryUsage().TotalBytes();
   return total;
 }
 
@@ -1594,6 +1770,7 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> payload,
     return Fail(error_msg, "Flint: snapshot payload has the wrong size");
   if (hipStreamSynchronize(impl_->stream) != hipSuccess)
     return Fail(error_msg, "Flint: device synchronization failed");
+  impl_->ResetDflash();
   const std::uint8_t* at = payload.data() + kSnapshotHeaderBytes;
   for (std::uint32_t il = 0; il < c.num_layers; ++il) {
     for (auto* cache : {&impl_->k_cache[il], &impl_->v_cache[il]}) {
@@ -1652,6 +1829,40 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     Fail(error_msg, "failed to upload Flint weights: " + err);
     return nullptr;
   }
+  if (!options.dflash_model_path.empty()) {
+    const auto& embedding = impl->device->token_embd();
+    const auto& output = impl->device->output();
+    if (!DflashBindableType(embedding.type) ||
+        !DflashBindableType(output.type)) {
+      Fail(error_msg,
+           "Flint DFlash requires Q4_K, Q6_K or Q8_0 embedding and output");
+      return nullptr;
+    }
+    auto dflash_reader =
+        core::GgufReader::OpenFile(options.dflash_model_path, &err);
+    if (!dflash_reader) {
+      Fail(error_msg, "failed to open Flint DFlash GGUF: " + err);
+      return nullptr;
+    }
+    auto dflash_model = hip::QwenDFlashGpuModel::Create(
+        std::move(dflash_reader), impl->config.hidden_size,
+        impl->config.vocab_size, impl->config.num_layers,
+        DflashTensorRef(embedding), DflashTensorRef(output), &err);
+    if (!dflash_model) {
+      Fail(error_msg, "failed to create Flint DFlash drafter: " + err);
+      return nullptr;
+    }
+    const auto& dflash_config = dflash_model->GetDFlashConfig();
+    if (dflash_config.block_size < 2 ||
+        dflash_config.target_layer_ids.empty() ||
+        dflash_config.sliding_window == 0) {
+      Fail(error_msg, "Flint DFlash GGUF has invalid drafter metadata");
+      return nullptr;
+    }
+    impl->dflash_layers = dflash_config.target_layer_ids;
+    impl->dflash_window = dflash_config.sliding_window;
+    impl->dflash_model = std::move(dflash_model);
+  }
   model->state_ = std::move(impl);
   return model;
 }
@@ -1668,7 +1879,7 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
   for (const std::uint32_t width : {1U, kWarmTokens}) {
     if (width > max_context)
       break;
-    if (!session->impl_->Forward({warm, width}, false, error_msg)) {
+    if (!session->impl_->Forward({warm, width}, false, false, error_msg)) {
       return nullptr;
     }
     session->impl_->position = 0;
@@ -1679,8 +1890,17 @@ std::unique_ptr<Session> Model::CreateSession(std::uint32_t max_context,
 const Config& Model::config() const noexcept {
   return state_->config;
 }
+bool Model::HasDflash() const noexcept {
+  return state_->dflash_model != nullptr;
+}
+const hip::QwenDFlashGpuModel* Model::DflashModel() const noexcept {
+  return state_->dflash_model.get();
+}
 std::size_t Model::ResidentBytes() const noexcept {
-  return state_->device->resident_bytes();
+  std::size_t bytes = state_->device->resident_bytes();
+  if (state_->dflash_model != nullptr)
+    bytes += state_->dflash_model->GetPackedWeightBytes();
+  return bytes;
 }
 
 }  // namespace gufo::models::flint::gpu

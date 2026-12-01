@@ -108,7 +108,7 @@ or divided by 64 (NPU path), with the factor folded into the combine weights.
 Q8_1 block sums are also half precision and overflow for the same tokens.
 
 **Validate with logits, not text.** A final-token KL against the previous build
-(`KL` of 1e-8 to 4e-6 for every change kept) catches numeric regressions that a
+(`KL` of 1e-8 to 4e-6 for every change kept on short GPU-only prompts) catches numeric regressions that a
 greedy text diff hides; text diverges at near-ties for harmless reasons.
 
 ## Long context
@@ -126,8 +126,9 @@ memory-bound (larger query blocks made it slower).
   Exact while there are 256 or fewer older blocks (about the first 19k tokens).
   128k: 89.2 s to 48.3 s (2,716 tok/s).
 - Retrieval check: a planted code in 34k, 63k and 111k-token haystacks at 25% and
-  75% depth was found by both dense and sparse in 6 of 6 cases. No logit
-  divergence measurement or multi-distractor test yet.
+  75% depth was found by both dense and sparse in 6 of 6 cases. Logit divergence
+  was measured later and is not small beyond 32k: see Sparse attention and the
+  NPU, measured, in README.md.
 
 ## NPU
 

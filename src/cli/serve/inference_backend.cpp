@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,6 +63,7 @@
 #include "src/models/qwen/hip/mtp.hpp"
 #include "src/models/qwen38_flash_next/engine.hpp"
 #include "src/models/qwen38_flash_next/jev_model.hpp"
+#include "src/models/qwen38_flash_next/mtp_sampling.hpp"
 #include "src/models/raon1/engine.hpp"
 #if defined(GUFO_NPU)
 #include "src/models/qwen38_flash_next/jev_npu.hpp"
@@ -3300,12 +3302,68 @@ constexpr std::string_view kFlintStateAbi = "flint-rocm-session-v1";
 
 using FlintModel = models::flint::gpu::Model;
 using FlintSession = models::flint::gpu::Session;
+namespace qfn = models::qwen38_flash_next;
+
+qfn::MtpProposal FlintDflashProposal(std::span<const sampling::TokenId> ids,
+                                     std::span<const float> probabilities,
+                                     sampling::TokenId token) {
+  constexpr std::uint32_t kUnits = 1U << 24;
+  qfn::MtpProposal proposal;
+  if (ids.empty() || ids.size() > qfn::kMtpCandidates ||
+      ids.size() != probabilities.size()) {
+    return proposal;
+  }
+  double total = 0.0;
+  std::size_t largest = 0;
+  for (std::size_t i = 0; i < probabilities.size(); ++i) {
+    if (!std::isfinite(probabilities[i]) || probabilities[i] < 0.0F) {
+      return proposal;
+    }
+    total += probabilities[i];
+    if (probabilities[i] > probabilities[largest]) {
+      largest = i;
+    }
+  }
+  if (!(total > 0.0)) {
+    return proposal;
+  }
+  std::array<std::uint32_t, qfn::kMtpCandidates> mass{};
+  std::uint32_t sum = 0;
+  for (std::size_t i = 0; i < probabilities.size(); ++i) {
+    mass[i] = static_cast<std::uint32_t>(
+        std::floor(probabilities[i] / total * kUnits));
+    sum += mass[i];
+  }
+  mass[largest] += kUnits - sum;
+  proposal.size = ids.size();
+  double selected = 0.0;
+  bool found = false;
+  for (std::size_t i = 0; i < ids.size(); ++i) {
+    proposal.ids[i] = ids[i];
+    proposal.probabilities[i] = static_cast<float>(mass[i]) / kUnits;
+    if (ids[i] == token) {
+      selected += static_cast<double>(proposal.probabilities[i]);
+      found = true;
+    }
+  }
+  if (!found) {
+    return {};
+  }
+  proposal.token = token;
+  proposal.probability = static_cast<float>(selected);
+  return proposal;
+}
 
 std::vector<std::uint8_t> FlintCompatibilityIdentity(
-    std::string_view artifact_fingerprint, std::uint32_t max_context) {
+    std::string_view artifact_fingerprint, std::string_view draft_fingerprint,
+    bool has_draft, std::uint32_t max_context, std::uint32_t max_draft_tokens) {
   if (!IsSha256Hex(artifact_fingerprint)) {
     throw std::invalid_argument(
         "Flint disk cache requires an artifact fingerprint");
+  }
+  if (has_draft && !IsSha256Hex(draft_fingerprint)) {
+    throw std::invalid_argument(
+        "Flint DFlash disk cache requires a draft artifact fingerprint");
   }
   std::ostringstream identity;
   identity << "schema=gufo-text-continuation-v2\n"
@@ -3320,6 +3378,12 @@ std::vector<std::uint8_t> FlintCompatibilityIdentity(
            << "context_tokens=" << max_context << '\n'
            << "position_policy=absolute-v1\n"
            << "adapters=none\n";
+  if (has_draft) {
+    identity << "draft_backend=flint-dflash2-history-v1\n"
+             << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
+             << draft_fingerprint << '\n'
+             << "draft_max_tokens=" << max_draft_tokens << '\n';
+  }
   const std::string canonical = identity.str();
   return {canonical.begin(), canonical.end()};
 }
@@ -3402,20 +3466,33 @@ class FlintTextRunner final : public HipTextModelRunner {
 public:
   static constexpr std::size_t kPrefillChunk = 8192;
   static constexpr std::size_t kWarmupTokens = 9000;
+  static constexpr std::uint32_t kMaxDraftTokens =
+      FlintSession::kMaxVerifyRows - 1;
 
   FlintTextRunner(std::shared_ptr<FlintModel> model,
                   std::unique_ptr<tokenization::QwenTokenizer> tokenizer,
                   std::vector<std::int32_t> stop_tokens,
                   std::uint32_t max_context,
-                  std::string artifact_fingerprint = {})
+                  std::string artifact_fingerprint = {},
+                  TextSpeculativeConfig speculative_config = {},
+                  std::string draft_fingerprint = {})
       : model_(std::move(model)),
         tokenizer_(std::move(tokenizer)),
         stop_tokens_(std::move(stop_tokens)),
-        max_context_(max_context) {
+        max_context_(max_context),
+        use_draft_(speculative_config.backend ==
+                       TextSpeculativeBackend::kDFlash &&
+                   model_->HasDflash()),
+        max_draft_tokens_(
+            use_draft_
+                ? std::min(speculative_config.max_draft_tokens, kMaxDraftTokens)
+                : 0) {
     if (!artifact_fingerprint.empty()) {
       persistence_ = TextRunnerPersistenceDescriptor{
-          .compatibility_identity =
-              FlintCompatibilityIdentity(artifact_fingerprint, max_context_),
+          .compatibility_identity = FlintCompatibilityIdentity(
+              artifact_fingerprint,
+              use_draft_ ? draft_fingerprint : std::string{}, use_draft_,
+              max_context_, max_draft_tokens_),
           .payload_version = FlintSession::kSnapshotPayloadVersion,
       };
     }
@@ -3481,8 +3558,11 @@ public:
                 .fork = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
+                .multi_token_decode = use_draft_,
+                .batched_multi_token_decode = false,
+                .batched_multi_token_decode_max_width = 0,
                 .prefix_reuse = true,
-                .prefill_grid_tokens = 4096,
+                .prefill_grid_tokens = 8192,
             },
         .persistence = persistence_,
     };
@@ -3524,26 +3604,28 @@ public:
     return tokenizer_->Encode(text);
   }
 
+  [[nodiscard]] bool ToolsHandledByTemplate() const override { return true; }
+
   [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
       const ChatRequest& request) const override {
-    if (!request.tools.empty() &&
-        request.tool_choice != ChatRequest::ToolChoice::kNone) {
-      throw std::invalid_argument("Flint does not support tools yet");
-    }
-    std::vector<models::flint::ChatMessage> messages;
+    std::vector<tokenization::ChatMessage> messages;
     messages.reserve(request.messages.size());
     for (const auto& message : request.messages) {
       if (!message.images.empty())
         throw std::invalid_argument("Flint does not support image input");
-      messages.push_back({std::string(tokenization::ToString(message.role)),
-                          message.content + message.framing_suffix,
-                          message.thought});
-      if (message.role == tokenization::ChatRole::kDeveloper)
-        messages.back().role = "developer";
+      messages.push_back(message);
     }
-    tokenization::TokenizerOptions options;
-    options.parse_special_tokens = true;
-    return tokenizer_->Encode(models::flint::RenderPrompt(messages), options);
+    models::flint::ChatTemplateOptions options;
+    options.enable_thinking = request.reasoning.enabled.value_or(false);
+    const auto text = models::flint::RenderChat(
+        messages,
+        request.tool_choice == ChatRequest::ToolChoice::kNone
+            ? std::span<const tokenization::ChatTool>{}
+            : std::span<const tokenization::ChatTool>{request.tools},
+        options);
+    tokenization::TokenizerOptions tokenize_options;
+    tokenize_options.parse_special_tokens = true;
+    return tokenizer_->Encode(text, tokenize_options);
   }
 
   [[nodiscard]] std::string Decode(
@@ -3608,6 +3690,161 @@ public:
       throw std::runtime_error("Flint decode failed: " + error);
     }
     flint.set_position(flint.position() + 1);
+  }
+
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    auto& flint = RequireFlintState(state);
+    if (!use_draft_ || max_tokens == 1 || flint.position() >= max_context_)
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    if (max_tokens == 0)
+      throw std::invalid_argument(
+          "Flint decode budget must be at least one token");
+    const std::size_t room = max_context_ - flint.position();
+    const std::size_t cap = std::min<std::size_t>(
+        {max_tokens, room, static_cast<std::size_t>(max_draft_tokens_) + 1,
+         static_cast<std::size_t>(FlintSession::kMaxVerifyRows)});
+    if (cap <= 1)
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+
+    sampling::SamplerState working = sampler;
+    const std::uint64_t rng_before = working.rng_state();
+    const auto logits = flint.session().Logits();
+    if (logits.empty())
+      throw std::runtime_error("Flint token selection has no logits");
+    const auto is_stop = [&](std::int32_t token) {
+      return flint.stop_at_eos() && IsStop(token);
+    };
+    const std::int32_t anchor =
+        static_cast<std::int32_t>(working.Sample(logits));
+    if (is_stop(anchor))
+      return {.selections = {}, .stop = true};
+
+    const auto base = static_cast<std::uint32_t>(flint.position());
+    const bool sampled = working.config().uses_random_sampling();
+    std::vector<std::int32_t> chain{anchor};
+    std::vector<qfn::MtpProposal> proposals;
+    bool speculative = false;
+    auto* executor = flint.session().DflashExecutor();
+    if (flint.session().DflashReady() && executor != nullptr) {
+      const std::uint32_t want = static_cast<std::uint32_t>(cap - 1);
+      const auto selector =
+          model_->DflashModel()->GetDFlashConfig().selector_top_k;
+      std::uint64_t draft_rng = rng_before;
+      std::vector<float> uniforms;
+      std::vector<sampling::TokenId> candidate_ids;
+      std::vector<float> candidate_probabilities;
+      if (sampled) {
+        draft_rng = sampling::NextRandom(working.mutable_rng_state());
+        uniforms.reserve(want);
+        for (std::uint32_t row = 0; row < want; ++row)
+          uniforms.push_back(static_cast<float>(sampling::Uniform(&draft_rng)));
+      }
+      std::vector<tokenization::TokenId> drafted;
+      try {
+        drafted = executor->ForwardBlock(
+            static_cast<tokenization::TokenId>(anchor), base, want,
+            sampled ? working.config().temperature : 0.0F, uniforms, nullptr,
+            sampled ? &candidate_ids : nullptr,
+            sampled ? &candidate_probabilities : nullptr);
+      } catch (const std::exception&) {
+        drafted.clear();
+      }
+      bool complete = !drafted.empty() && (!sampled || selector != 0);
+      if (complete && sampled) {
+        complete = drafted.size() * selector == candidate_ids.size() &&
+                   candidate_ids.size() == candidate_probabilities.size();
+        for (std::size_t row = 0; complete && row < drafted.size(); ++row) {
+          auto proposal = FlintDflashProposal(
+              std::span(candidate_ids).subspan(row * selector, selector),
+              std::span(candidate_probabilities)
+                  .subspan(row * selector, selector),
+              static_cast<sampling::TokenId>(drafted[row]));
+          complete =
+              proposal.size != 0 &&
+              proposal.token == static_cast<sampling::TokenId>(drafted[row]);
+          if (complete)
+            proposals.push_back(proposal);
+        }
+      }
+      if (complete && drafted.size() <= cap - 1) {
+        for (const auto token : drafted)
+          chain.push_back(static_cast<std::int32_t>(token));
+        speculative = true;
+      }
+    }
+    if (!speculative) {
+      working.SetRngState(rng_before);
+      working.DeferSample(static_cast<sampling::TokenId>(anchor));
+      sampler.CopyDrawStateFrom(working);
+      Advance(state, static_cast<TextRunnerToken>(anchor));
+      return {.selections = {{.stop = false,
+                              .token = static_cast<TextRunnerToken>(anchor),
+                              .piece = std::string(
+                                  tokenizer_->DecodeToken(anchor))}},
+              .stop = false};
+    }
+
+    std::string error;
+    if (!flint.session().AppendAll(chain, &error)) {
+      flint.Invalidate();
+      throw std::runtime_error("Flint speculative decode failed: " + error);
+    }
+    working.Accept(static_cast<sampling::TokenId>(anchor));
+    const auto k = static_cast<std::uint32_t>(chain.size());
+    std::uint32_t keep = 1;
+    std::optional<std::int32_t> correction;
+    bool stop = false;
+    while (keep < k) {
+      const auto row = flint.session().Logits(keep - 1);
+      if (sampled) {
+        const auto verified =
+            qfn::VerifyMtpProposal(row, proposals[keep - 1], working);
+        const auto token = static_cast<std::int32_t>(verified.token);
+        if (is_stop(token)) {
+          stop = true;
+          break;
+        }
+        if (!verified.accepted) {
+          correction = token;
+          break;
+        }
+        working.Accept(verified.token);
+        ++keep;
+        continue;
+      }
+      const auto decision =
+          qfn::VerifyDraft(row, chain[keep], working, is_stop);
+      if (decision != qfn::DraftDecision::kAccept) {
+        stop = decision == qfn::DraftDecision::kStop;
+        break;
+      }
+      ++keep;
+    }
+    if (!flint.session().CommitDflash(k, keep, &error)) {
+      flint.Invalidate();
+      throw std::runtime_error("Flint DFlash commit failed: " + error);
+    }
+    flint.set_position(flint.session().Position());
+    if (correction.has_value() && !stop)
+      working.DeferSample(static_cast<sampling::TokenId>(*correction));
+    sampler.CopyDrawStateFrom(working);
+
+    TextDecodeStep step;
+    step.stop = stop;
+    step.draft_rounds = 1;
+    step.draft_tokens = k - 1;
+    step.draft_accepted_tokens = keep - 1;
+    step.selections.reserve(keep);
+    for (std::uint32_t i = 0; i < keep; ++i) {
+      step.selections.push_back({
+          .stop = false,
+          .token = static_cast<TextRunnerToken>(chain[i]),
+          .piece = std::string(tokenizer_->DecodeToken(chain[i])),
+      });
+    }
+    return step;
   }
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
@@ -3708,6 +3945,8 @@ private:
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::vector<std::int32_t> stop_tokens_;
   std::uint32_t max_context_;
+  bool use_draft_;
+  std::uint32_t max_draft_tokens_;
   std::optional<TextRunnerPersistenceDescriptor> persistence_;
 };
 
@@ -7159,8 +7398,24 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
   if (reader->GetMetadataString("general.architecture") == "flint") {
-    if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
-      SetError(error, "Flint does not support draft-model speculation");
+    const bool dflash =
+        speculative_config.backend == TextSpeculativeBackend::kDFlash;
+    if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+        !dflash) {
+      SetError(error, "Flint HTTP models support DFlash2 drafting");
+      return false;
+    }
+    if (dflash && speculative_config.draft_model_path.empty()) {
+      SetError(error, "Flint DFlash2 HTTP decoding requires --dflash-model");
+      return false;
+    }
+    if (dflash && (speculative_config.max_draft_tokens == 0 ||
+                   speculative_config.max_draft_tokens >
+                       models::flint::gpu::Session::kMaxVerifyRows - 1 ||
+                   speculative_config.min_draft_tokens != 1)) {
+      SetError(error,
+               "Flint drafting requires one to four draft tokens and "
+               "--min-draft-tokens 1");
       return false;
     }
     std::string tokenizer_error;
@@ -7189,7 +7444,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
           stop_tokens.push_back(static_cast<std::int32_t>(id));
       }
     }
-    auto model = models::flint::gpu::Model::Load(model_path, {}, &load_error);
+    auto model = models::flint::gpu::Model::Load(
+        model_path,
+        models::flint::gpu::EngineOptions{
+            .dflash_model_path =
+                dflash ? speculative_config.draft_model_path : std::string{},
+        },
+        &load_error);
     if (model == nullptr) {
       SetError(error, "Failed to create Flint model: " + load_error);
       return false;
@@ -7201,10 +7462,18 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
       return false;
     }
+    if (DiskCacheEnabled(resolved_disk_cache_config) && dflash &&
+        resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
+        !FingerprintArtifactFile(
+            "Flint DFlash2", speculative_config.draft_model_path,
+            &resolved_disk_cache_config.draft_model_artifact_fingerprint,
+            error)) {
+      return false;
+    }
     return load(std::move(model), std::move(tokenizer), std::move(stop_tokens),
                 error, max_context, session_count, prefill_policy,
-                scheduler_policy, std::move(resolved_disk_cache_config),
-                ram_cache_config);
+                scheduler_policy, speculative_config,
+                std::move(resolved_disk_cache_config), ram_cache_config);
   }
   if (reader->GetMetadataString("general.architecture") == "laguna") {
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled) {
@@ -7888,6 +8157,7 @@ bool InferenceBackend::load(
     std::vector<std::int32_t> stop_tokens, std::string* error,
     std::uint32_t max_context, std::size_t session_count,
     TextPrefillPolicy prefill_policy, TextSchedulerPolicy scheduler_policy,
+    TextSpeculativeConfig speculative_config,
     TextDiskCacheConfig disk_cache_config,
     TextRunnerRamCacheOptions ram_cache_config) {
   if (model == nullptr || tokenizer == nullptr) {
@@ -7905,8 +8175,25 @@ bool InferenceBackend::load(
     SetError(error, "HTTP context exceeds the loaded Flint model context");
     return false;
   }
+  const bool use_dflash =
+      speculative_config.backend == TextSpeculativeBackend::kDFlash;
+  if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
+      (!use_dflash || !model->HasDflash())) {
+    SetError(error,
+             "Flint speculative decoding requires a DFlash2 sidecar model");
+    return false;
+  }
+  if (use_dflash &&
+      (speculative_config.max_draft_tokens == 0 ||
+       speculative_config.max_draft_tokens > FlintTextRunner::kMaxDraftTokens ||
+       speculative_config.min_draft_tokens != 1)) {
+    SetError(error, "Flint drafting requires one to four draft tokens");
+    return false;
+  }
   if (DiskCacheEnabled(disk_cache_config) &&
       (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
+       (use_dflash &&
+        !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
        disk_cache_config.capacity_bytes == 0)) {
     SetError(error, "Flint persistent disk cache configuration is invalid");
     return false;
@@ -7917,7 +8204,8 @@ bool InferenceBackend::load(
     new_state->sampling_defaults.supplied = {};
     auto runner = std::make_shared<FlintTextRunner>(
         std::move(model), std::move(tokenizer), std::move(stop_tokens),
-        max_context, disk_cache_config.model_artifact_fingerprint);
+        max_context, disk_cache_config.model_artifact_fingerprint,
+        speculative_config, disk_cache_config.draft_model_artifact_fingerprint);
     new_state->model_id = runner->Descriptor().model_id;
     new_state->max_context = max_context;
     std::optional<TextRunnerDiskCacheOptions> runner_disk_cache;

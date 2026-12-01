@@ -19,6 +19,7 @@ namespace gufo::models::flint::gpu {
 namespace {
 
 constexpr std::size_t kCopyChunk = std::size_t{256} << 20;
+constexpr unsigned kNpuShexpFirstLayer = 38;
 constexpr std::uint32_t kQ8Block = 32;
 constexpr std::size_t kQ8Bytes = 34;
 constexpr std::uint32_t kQ6KBlock = 256;
@@ -421,6 +422,18 @@ bool DeviceModel::StageNpuWeights() {
         parts[0]->cols > npu->k() || parts[0]->rows > npu->n() ||
         parts[0]->rows != parts[1]->rows || parts[0]->cols != parts[1]->cols) {
       continue;
+    }
+    {
+      // The shared experts of the early layers are not accurate enough on the
+      // NPU (final-token KL up to several nats on some prompts); the last
+      // layers are near-lossless. FLINT_NPU_SHEXP_LAYERS=lo,hi overrides.
+      unsigned lo = kNpuShexpFirstLayer;
+      unsigned hi = ~0U;
+      if (const char* range = std::getenv("FLINT_NPU_SHEXP_LAYERS"))
+        (void)std::sscanf(range, "%u,%u", &lo, &hi);
+      const std::size_t index = static_cast<std::size_t>(&L - layers_.data());
+      if (index < lo || index > hi)
+        continue;
     }
     std::vector<int> ids;
     for (const DeviceTensor* w : parts) {

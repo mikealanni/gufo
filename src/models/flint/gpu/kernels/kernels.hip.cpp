@@ -116,6 +116,24 @@ __device__ void StoreQ8x8(unsigned char* row, std::uint32_t base,
   }
 }
 
+__global__ void CaptureTapRowsKernel(const float* __restrict__ src,
+                                     float* __restrict__ dst,
+                                     std::uint32_t rows, std::uint32_t hidden,
+                                     std::uint32_t dst_row, std::uint32_t tap,
+                                     std::uint32_t taps) {
+  const std::size_t index =
+      static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const std::size_t elements = static_cast<std::size_t>(rows) * hidden;
+  if (index >= elements)
+    return;
+  const std::size_t row = index / hidden;
+  const std::uint32_t column = static_cast<std::uint32_t>(index % hidden);
+  const std::size_t out =
+      (static_cast<std::size_t>(dst_row) + row) * taps * hidden +
+      static_cast<std::size_t>(tap) * hidden + column;
+  dst[out] = src[index];
+}
+
 __global__ void ResidualNormQuantKernel(float* x, const float* delta,
                                         const float* gamma, float* xn,
                                         unsigned char* q8, std::uint32_t dim,
@@ -662,6 +680,8 @@ constexpr std::uint32_t kSparseBlock = 64;
 constexpr std::uint32_t kSparseSink = 2;
 constexpr std::uint32_t kSparseLocal = 32;
 constexpr std::uint32_t kSparseList = 512;
+// Block scores live in the K and V LDS tiles (18,944 bytes).
+constexpr std::uint32_t kSparseMaxBlocks = 4608;
 
 // Sixteen halves from 16-byte aligned global memory.
 __device__ __forceinline__ v16h LoadFragGlobal(const __half* p) {
@@ -1587,7 +1607,7 @@ bool AttentionWmmaSparse(const __half* q, const __half* k_cache,
                          std::uint32_t kv_heads, std::uint32_t head_dim,
                          hipStream_t stream) {
   if (head_dim != kWmmaHeadDim || heads != kv_heads * kWmmaGroup ||
-      nblk > 4096 || top_blocks + kSparseSink + kSparseLocal + 4 > kSparseList)
+      nblk > kSparseMaxBlocks || top_blocks + kSparseSink + kSparseLocal + 4 > kSparseList)
     return false;
   AttentionWmmaKernel<true>
       <<<dim3(kv_heads, (n_tokens + kWmmaTokens - 1) / kWmmaTokens),
@@ -1622,6 +1642,19 @@ void AttentionSplit(const float* q, const __half* k_cache,
   AttentionMergeKernel<<<dim3(heads, n_tokens), kAttnBlock, 0, stream>>>(
       partial, sinks, out, static_cast<unsigned char*>(out_q8), heads, head_dim,
       splits);
+}
+
+void CaptureTapRows(const float* src, float* dst, std::uint32_t rows,
+                    std::uint32_t hidden, std::uint32_t dst_row,
+                    std::uint32_t tap, std::uint32_t taps, hipStream_t stream) {
+  if (rows == 0)
+    return;
+  const std::size_t elements = static_cast<std::size_t>(rows) * hidden;
+  const std::uint32_t threads = 256;
+  const std::uint32_t blocks =
+      static_cast<std::uint32_t>((elements + threads - 1) / threads);
+  CaptureTapRowsKernel<<<blocks, threads, 0, stream>>>(src, dst, rows, hidden,
+                                                       dst_row, tap, taps);
 }
 
 void ResidualNormQuant(float* x, const float* delta, const float* gamma,

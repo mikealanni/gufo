@@ -75,7 +75,7 @@ bool AttentionWmma(const __half* q, const __half* k_cache,
 /// The same over a block-sparse key set (global layers): each 16-token group
 /// reads two sink blocks, the 32 blocks before its first token and its own
 /// span, plus the `top_blocks` older 64-key blocks with the best Quest bound
-/// (pooled max/min rows from PoolKeyBlocks, nblk <= 4096 blocks per head).
+/// (pooled max/min rows from PoolKeyBlocks, nblk <= 4608 blocks per head).
 /// Exact when no more than `top_blocks` older blocks exist.
 bool AttentionWmmaSparse(const __half* q, const __half* k_cache,
                          const __half* v_cache, const __half* kmm,
@@ -111,6 +111,12 @@ void AttentionSplit(const float* q, const __half* k_cache,
 void ResidualNormQuant(float* x, const float* delta, const float* gamma,
                        float* xn, void* q8, std::uint32_t n_tokens,
                        std::uint32_t dim, float eps, hipStream_t stream);
+
+/// Copies one tap's post-residual rows into a [row][tap][hidden] capture.
+/// `dst_row` is the first destination row; rows before it were not captured.
+void CaptureTapRows(const float* src, float* dst, std::uint32_t rows,
+                    std::uint32_t hidden, std::uint32_t dst_row,
+                    std::uint32_t tap, std::uint32_t taps, hipStream_t stream);
 
 /// ResidualNormQuant whose residual update is the MoE combine
 /// sum_s weights[t][s] * expert_scale[t * k + s] * expert_out[t * k + s]

@@ -879,6 +879,50 @@ bool IsQwen38FlashNext(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "qwen4exp";
 }
 
+// Quality probe (GUFO_KL_TEXT, GUFO_KL_OUT, GUFO_KL_WINDOWS): for each depth
+// and window, evaluates the next-token logits after a real-text prefix and
+// appends them to the output file as float32. Compare a dense and a sparse
+// run with a KL script.
+template<typename Encode, typename Eval>
+int RunKlProbe(const std::vector<std::size_t>& depths, Encode&& encode,
+               Eval&& eval) {
+  const char* text_path = std::getenv("GUFO_KL_TEXT");
+  const char* out_path = std::getenv("GUFO_KL_OUT");
+  const char* windows_text = std::getenv("GUFO_KL_WINDOWS");
+  constexpr std::size_t kWindowStride = 6007;
+  const std::size_t windows =
+      windows_text != nullptr ? std::strtoul(windows_text, nullptr, 10) : 1;
+  std::ifstream in(text_path, std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(in)),
+                         std::istreambuf_iterator<char>());
+  const std::vector<std::int32_t> corpus = encode(text);
+  if (out_path == nullptr || corpus.empty()) {
+    std::cerr << "GUFO_KL_OUT and a readable GUFO_KL_TEXT are required\n";
+    return 1;
+  }
+  std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+  for (const std::size_t depth : depths) {
+    for (std::size_t w = 0; w < windows; ++w) {
+      const std::size_t begin = w * kWindowStride;
+      if (begin + depth > corpus.size()) {
+        std::cerr << "KL corpus too short for depth " << depth << '\n';
+        return 1;
+      }
+      std::vector<float> logits;
+      std::string error;
+      if (!eval(std::span<const std::int32_t>(corpus).subspan(begin, depth),
+                &logits, &error)) {
+        std::cerr << "KL probe failed: " << error << '\n';
+        return 1;
+      }
+      out.write(reinterpret_cast<const char*>(logits.data()),
+                static_cast<std::streamsize>(logits.size() * sizeof(float)));
+      std::cerr << "kl depth=" << depth << " window=" << w << " done\n";
+    }
+  }
+  return 0;
+}
+
 bool IsFlint(const core::GgufReader& reader) {
   return reader.GetMetadataString("general.architecture") == "flint";
 }
@@ -981,6 +1025,111 @@ int RunFlintBenchmark(const BenchOptions& options,
     tokens.resize(required_context);
     for (std::size_t i = 0; i < tokens.size(); ++i)
       tokens[i] = static_cast<std::int32_t>(pattern[i % pattern.size()]);
+  }
+
+  if (const char* kl_text = std::getenv("FLINT_KL_TEXT")) {
+    constexpr std::size_t kKlRows = flint::Session::kMaxVerifyRows;
+    const char* kl_out = std::getenv("FLINT_KL_OUT");
+    const char* kl_windows = std::getenv("FLINT_KL_WINDOWS");
+    const std::size_t windows =
+        kl_windows != nullptr ? std::strtoul(kl_windows, nullptr, 10) : 1;
+    constexpr std::size_t kKlStride = 6007;
+    std::ifstream in(kl_text, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const auto corpus =
+        tokenizer->Encode(text, tokenization::TokenizerOptions{});
+    if (kl_out == nullptr || corpus.empty()) {
+      std::cerr << "FLINT_KL_OUT and a readable FLINT_KL_TEXT are required\n";
+      return 1;
+    }
+    std::ofstream out(kl_out, std::ios::binary | std::ios::trunc);
+    for (const std::size_t depth : options.n_depths) {
+      for (std::size_t w = 0; w < windows; ++w) {
+        const std::size_t begin = w * kKlStride;
+        if (begin + depth > corpus.size()) {
+          std::cerr << "KL corpus too short for depth " << depth << '\n';
+          return 1;
+        }
+        std::vector<std::int32_t> ids(corpus.begin() + begin,
+                                      corpus.begin() + begin + depth);
+        if (const char* nll_text = std::getenv("FLINT_KL_NLL")) {
+          // Teacher-forced NLL of the next N real tokens after the prefill.
+          const std::size_t count = std::strtoul(nll_text, nullptr, 10);
+          if (begin + depth + count + 1 > corpus.size()) {
+            std::cerr << "NLL corpus too short\n";
+            return 1;
+          }
+          auto nll_session = model->CreateSession(
+              static_cast<std::uint32_t>(depth + count + 16), &error);
+          std::vector<std::int32_t> prefix(corpus.begin() + begin,
+                                           corpus.begin() + begin + depth);
+          if (!nll_session || !nll_session->Append(prefix, &error)) {
+            std::cerr << "NLL prefill failed: " << error << '\n';
+            return 1;
+          }
+          for (std::size_t i = 0; i < count; ++i) {
+            const auto logits = nll_session->Logits();
+            const std::int32_t next = corpus[begin + depth + i];
+            float maximum = logits[0];
+            for (const float v : logits)
+              maximum = std::max(maximum, v);
+            double sum = 0.0;
+            for (const float v : logits)
+              sum += std::exp(static_cast<double>(v - maximum));
+            const float nll =
+                static_cast<float>(std::log(sum) + maximum -
+                                   logits[static_cast<std::size_t>(next)]);
+            out.write(reinterpret_cast<const char*>(&nll), sizeof(nll));
+            if (!nll_session->Append(std::span(&next, 1), &error)) {
+              std::cerr << "NLL decode failed: " << error << '\n';
+              return 1;
+            }
+          }
+          continue;
+        }
+        auto session = model->CreateSession(
+            static_cast<std::uint32_t>(depth + 16), &error);
+        const bool last_only = std::getenv("FLINT_KL_LASTONLY") != nullptr;
+        if (!session ||
+            (last_only
+                 ? [&] {
+                     const char* split = std::getenv("FLINT_KL_SPLIT");
+                     const std::size_t step =
+                         split != nullptr ? std::strtoul(split, nullptr, 10)
+                                          : depth;
+                     for (std::size_t at = 0; at < depth; at += step) {
+                       if (!session->Append(
+                               std::span(ids).subspan(
+                                   at, std::min(step, depth - at)),
+                               &error))
+                         return true;
+                     }
+                     return false;
+                   }()
+                 : (!session->Append(std::span(ids).first(depth - kKlRows),
+                                     &error) ||
+                    !session->AppendAll(std::span(ids).last(kKlRows),
+                                        &error)))) {
+          std::cerr << "KL run failed: " << error << '\n';
+          return 1;
+        }
+        if (last_only) {
+          const auto logits = session->Logits();
+          out.write(
+              reinterpret_cast<const char*>(logits.data()),
+              static_cast<std::streamsize>(logits.size() * sizeof(float)));
+          continue;
+        }
+        for (std::uint32_t row = 0; row < kKlRows; ++row) {
+          const auto logits = session->Logits(row);
+          out.write(
+              reinterpret_cast<const char*>(logits.data()),
+              static_cast<std::streamsize>(logits.size() * sizeof(float)));
+        }
+      }
+    }
+    return 0;
   }
 
   if (options.validate_prefill_tokens != 0) {
@@ -1192,6 +1341,23 @@ int RunQwen38FlashNextBenchmark(
     for (std::size_t i = 0; i < tokens.size(); ++i) {
       tokens[i] = pattern[i % pattern.size()];
     }
+  }
+
+  if (std::getenv("GUFO_KL_TEXT") != nullptr) {
+    return RunKlProbe(
+        options.n_depths,
+        [&](const std::string& text) { return model->Tokenize(text); },
+        [&](std::span<const std::int32_t> ids, std::vector<float>* logits,
+            std::string* err) {
+          auto session = model->CreateSession(
+              gufo::core::SessionMode::kAutoregressive,
+              static_cast<std::uint32_t>(ids.size() + 1), err);
+          if (!session || !session->Sync(ids, err))
+            return false;
+          const auto row = session->Logits();
+          logits->assign(row.begin(), row.end());
+          return true;
+        });
   }
 
   if (options.validate_prefill_tokens != 0) {
@@ -1489,6 +1655,26 @@ int RunLagunaBenchmark(const BenchOptions& options,
     tokens.resize(required_context);
     for (std::size_t i = 0; i < tokens.size(); ++i)
       tokens[i] = static_cast<std::int32_t>(pattern[i % pattern.size()]);
+  }
+
+  if (std::getenv("GUFO_KL_TEXT") != nullptr) {
+    return RunKlProbe(
+        options.n_depths,
+        [&](const std::string& text) {
+          const auto ids =
+              tokenizer->Encode(text, tokenization::TokenizerOptions{});
+          return std::vector<std::int32_t>(ids.begin(), ids.end());
+        },
+        [&](std::span<const std::int32_t> ids, std::vector<float>* logits,
+            std::string* err) {
+          auto session = model->CreateSession(
+              static_cast<std::uint32_t>(required_context), err);
+          if (!session || !session->Append(ids, err))
+            return false;
+          const auto row = session->Logits();
+          logits->assign(row.begin(), row.end());
+          return true;
+        });
   }
 
   if (options.validate_prefill_tokens != 0) {
@@ -1874,6 +2060,77 @@ int RunRaon1Benchmark(const BenchOptions& options,
     return 1;
   }
   PrintModelLoadTime(model_load_start);
+
+  if (const char* nll_count = std::getenv("GUFO_KL_NLL");
+      nll_count != nullptr && std::getenv("GUFO_KL_TEXT") != nullptr &&
+      std::getenv("GUFO_KL_OUT") != nullptr) {
+    // Teacher-forced NLL of the next N real tokens after a depth-token prefill:
+    // measures how much the prefill (NPU, sparse) damaged the cache.
+    constexpr std::size_t kWindowStride = 6007;
+    const std::size_t count = std::strtoul(nll_count, nullptr, 10);
+    const char* windows_text = std::getenv("GUFO_KL_WINDOWS");
+    const std::size_t windows =
+        windows_text != nullptr ? std::strtoul(windows_text, nullptr, 10) : 1;
+    std::ifstream in(std::getenv("GUFO_KL_TEXT"), std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const auto corpus =
+        tokenizer->Encode(text, tokenization::TokenizerOptions{});
+    std::ofstream out(std::getenv("GUFO_KL_OUT"), std::ios::binary);
+    const std::size_t depth = options.n_depths.front();
+    for (std::size_t w = 0; w < windows; ++w) {
+      const std::size_t begin = w * kWindowStride;
+      if (begin + depth + count + 1 > corpus.size()) {
+        std::cerr << "NLL corpus too short\n";
+        return 1;
+      }
+      auto session = model->CreateSession(&error);
+      std::vector<std::int32_t> prefix(corpus.begin() + begin,
+                                       corpus.begin() + begin + depth);
+      if (!session || !session->Sync(prefix, &error)) {
+        std::cerr << "NLL prefill failed: " << error << '\n';
+        return 1;
+      }
+      for (std::size_t i = 0; i < count; ++i) {
+        const auto logits = session->Logits(&error);
+        const std::int32_t next = corpus[begin + depth + i];
+        float maximum = logits[0];
+        for (const float v : logits)
+          maximum = std::max(maximum, v);
+        double sum = 0.0;
+        for (const float v : logits)
+          sum += std::exp(static_cast<double>(v - maximum));
+        const float nll = static_cast<float>(
+            std::log(sum) + maximum - logits[static_cast<std::size_t>(next)]);
+        out.write(reinterpret_cast<const char*>(&nll), sizeof(nll));
+        if (!session->Sync(std::span(&next, 1), &error)) {
+          std::cerr << "NLL decode failed: " << error << '\n';
+          return 1;
+        }
+      }
+      std::cerr << "nll window=" << w << " done\n";
+    }
+    return 0;
+  }
+
+  if (std::getenv("GUFO_KL_TEXT") != nullptr) {
+    return RunKlProbe(
+        options.n_depths,
+        [&](const std::string& text) {
+          const auto ids =
+              tokenizer->Encode(text, tokenization::TokenizerOptions{});
+          return std::vector<std::int32_t>(ids.begin(), ids.end());
+        },
+        [&](std::span<const std::int32_t> ids, std::vector<float>* logits,
+            std::string* err) {
+          auto session = model->CreateSession(err);
+          if (!session || !session->Sync(ids, err))
+            return false;
+          const auto row = session->Logits(err);
+          logits->assign(row.begin(), row.end());
+          return !row.empty();
+        });
+  }
 
   std::vector<std::int32_t> nll_tokens;
   std::vector<std::int32_t> tokens;
@@ -2570,6 +2827,25 @@ int RunBench(std::span<const char* const> args) {
   }
   const double model_params_b =
       static_cast<double>(parameter_count) / 1'000'000'000.0;
+
+  if (std::getenv("GUFO_KL_TEXT") != nullptr) {
+    return RunKlProbe(
+        opt.n_depths,
+        [&](const std::string& text) {
+          const auto ids = gpu_exec->GetTokenizer().Encode(
+              text, tokenization::TokenizerOptions{});
+          return std::vector<std::int32_t>(ids.begin(), ids.end());
+        },
+        [&](std::span<const std::int32_t> ids, std::vector<float>* logits,
+            std::string*) {
+          gpu_exec->Reset();
+          std::vector<tokenization::TokenId> prompt(ids.begin(), ids.end());
+          (void)gpu_exec->ForwardPromptBatch(prompt);
+          const auto row = gpu_exec->CopyLastLogits();
+          logits->assign(row.begin(), row.end());
+          return true;
+        });
+  }
 
   if (opt.validate_prefill_tokens > 0 &&
       !ValidatePrefill(*gpu_exec, opt.validate_prefill_tokens)) {
