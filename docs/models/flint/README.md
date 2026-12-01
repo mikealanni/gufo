@@ -53,8 +53,8 @@ steps that got here are in [PREFILL.md](PREFILL.md).
 | `FLINT_PROFILE=1` | Per-stage GPU timing for prefill and decode |
 | `FLINT_SPARSE_ATTN=1` | Block-sparse attention on the global layers; approximate, exact below about 19k tokens, works to 4,608 blocks (about 295k tokens); see Quality |
 | `FLINT_SPARSE_TOPK=N` | Older 64-key blocks kept per 16-token group (default 256, at most 400) |
-| `GUFO_NPU_DIR=<repo>/tools/npu` | Use the NPU (shared-expert gate/up on layers 38-48, and QKV for banks of 3,000+ tokens); needs the fabric clock held and a binary named `gufo*` |
-| `FLINT_NPU_SHEXP_LAYERS=lo,hi` | Layers whose shared expert runs on the NPU (default `38,48`; `2,48` is about 4-5% faster but less accurate in early layers) |
+| `GUFO_NPU_DIR=<repo>/tools/npu` | Use the NPU (shared-expert gate/up, and QKV for banks of 3,000+ tokens); needs the fabric clock held and a binary named `gufo*` |
+| `FLINT_NPU_SHEXP_LAYERS=lo,hi` | Layers whose shared expert runs on the NPU (default all; `38,48` is about 5% slower but near-lossless on prompts that are sensitive to the roughly 1% NPU error) |
 | `FLINT_NPU_BANKS=0` | NPU without the two-bank pipeline |
 | `FLINT_NPU_FIXED_M=1` | Old fixed 4,096-token NPU kernel instead of the runtime-M one |
 | `FLINT_NPU_OUT=<mask>` | Attention output projection on the NPU for banks (bit 0, bit 1); correct but slower, off by default |
@@ -68,7 +68,8 @@ steps that got here are in [PREFILL.md](PREFILL.md).
   on the NPU is accurate to about 1% (relative L2) in every layer (8-bit block
   float on both operands). On most prompts the final-token KL against GPU-only is
   about 1e-3, on prompts that are sensitive to small perturbations it can reach
-  several nats, so the shared expert runs on the NPU only in layers 38-48 by default.
+  several nats (the 256-token NLL probe shows no net loss), so `FLINT_NPU_SHEXP_LAYERS=38,48`
+  restricts it to the late layers at about 5% lower prefill speed.
 - Two-bank prefill was non-deterministic until the host tile-map staging buffer was
   split per bank (bank 1 overwrote it while bank 0's async upload was pending). With
   the NPU compute off it is now bit-identical to GPU-only.
