@@ -2,6 +2,7 @@
 add_library(gufo_flint STATIC
   runtime/config.cpp
   chat_template.cpp
+  tool_calls.cpp
   reference.cpp)
 target_include_directories(gufo_flint PUBLIC ${PROJECT_SOURCE_DIR})
 target_link_libraries(gufo_flint PUBLIC gufo_core)

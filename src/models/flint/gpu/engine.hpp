@@ -8,11 +8,18 @@
 
 #include "src/models/flint/runtime/config.hpp"
 
+namespace gufo::hip {
+class QwenDFlashGpuExecutor;
+class QwenDFlashGpuModel;
+}  // namespace gufo::hip
+
 namespace gufo::models::flint::gpu {
 
 struct EngineOptions {
   /// Tokens one prefill pass processes.
   std::uint32_t prefill_tile{4096};
+  /// Optional DFlash2 GGUF used for speculative decoding.
+  std::string dflash_model_path;
 };
 
 class Model;
@@ -37,6 +44,19 @@ public:
 
   /// Drops cache rows past `position`; later appends overwrite them.
   void Rewind(std::uint32_t position) noexcept;
+
+  [[nodiscard]] bool HasDflash() const noexcept;
+  [[nodiscard]] bool DflashReady() const noexcept;
+  /// Ingests the first `rows` rows of the last captured forward.
+  [[nodiscard]] bool InjectDflash(std::uint32_t rows, std::string* error_msg);
+  /// Commits the accepted prefix of a verified block. Both counts include the
+  /// anchor: `verified_rows` is the number of appended rows and `kept_rows` is
+  /// their accepted prefix, always at least one.
+  [[nodiscard]] bool CommitDflash(std::uint32_t verified_rows,
+                                  std::uint32_t kept_rows,
+                                  std::string* error_msg);
+  [[nodiscard]] ::gufo::hip::QwenDFlashGpuExecutor* DflashExecutor()
+      const noexcept;
 
   [[nodiscard]] std::span<const float> Logits() const noexcept;
   /// Row `row` of the last AppendAll (or Append of up to kMaxVerifyRows).
@@ -84,6 +104,9 @@ public:
       std::uint32_t max_context, std::string* error_msg = nullptr);
 
   [[nodiscard]] const Config& config() const noexcept;
+  [[nodiscard]] bool HasDflash() const noexcept;
+  [[nodiscard]] const ::gufo::hip::QwenDFlashGpuModel* DflashModel()
+      const noexcept;
   [[nodiscard]] std::size_t ResidentBytes() const noexcept;
   /// Device bytes of one session with `max_context` positions.
   [[nodiscard]] std::size_t SessionBytes(

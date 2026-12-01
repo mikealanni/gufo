@@ -21,8 +21,15 @@ Serving: `GUFO_KIND=flint ~/run-gufo.sh` (or `gufo serve llm -m flint-UD-Q4_K_XL
 Continuation snapshots (RAM and disk) restore the KV rows and last logits; a
 restart restores an 8,790-token prompt from disk in 1.7 s instead of a 3.0 s
 prefill. The server samples with the model's recommended settings unless the
-request overrides them. Tool calls are not supported yet (rejected with an error);
-`gufo serve` decodes one token per step, without lookup speculation.
+request overrides them. Tool calls use the model's `<tool_call>` /
+`<arg_key>` / `<arg_value>` syntax in the chat template and are parsed back into
+OpenAI `tool_calls`.
+
+`gufo serve` drafts with the DFlash2 model (`--speculative dflash2 --dflash-model
+<Flint-DFlash2.gguf> --draft-tokens 1..4`; at most 4 drafts, the default of 7 is
+rejected), not with lookup speculation. `gufo prompt` and `gufo bench` do not load
+the drafter. Measured over HTTP, greedy, 4 drafts: code 102, prose 85, JSON 108 tok/s
+(plain decode 72.6).
 
 ## Speed (GPU, interleaved runs, one machine)
 
@@ -44,9 +51,10 @@ steps that got here are in [PREFILL.md](PREFILL.md).
 | Variable | Effect |
 | --- | --- |
 | `FLINT_PROFILE=1` | Per-stage GPU timing for prefill and decode |
-| `FLINT_SPARSE_ATTN=1` | Block-sparse attention on the global layers; approximate, exact below about 19k tokens |
+| `FLINT_SPARSE_ATTN=1` | Block-sparse attention on the global layers; approximate, exact below about 19k tokens, works to 4,608 blocks (about 295k tokens); see Quality |
 | `FLINT_SPARSE_TOPK=N` | Older 64-key blocks kept per 16-token group (default 256, at most 400) |
-| `GUFO_NPU_DIR=<repo>/tools/npu` | Use the NPU (shared-expert gate/up, and QKV for banks of 3,000+ tokens); needs the fabric clock held and a binary named `gufo*` |
+| `GUFO_NPU_DIR=<repo>/tools/npu` | Use the NPU (shared-expert gate/up on layers 38-48, and QKV for banks of 3,000+ tokens); needs the fabric clock held and a binary named `gufo*` |
+| `FLINT_NPU_SHEXP_LAYERS=lo,hi` | Layers whose shared expert runs on the NPU (default `38,48`; `2,48` is about 4-5% faster but less accurate in early layers) |
 | `FLINT_NPU_BANKS=0` | NPU without the two-bank pipeline |
 | `FLINT_NPU_FIXED_M=1` | Old fixed 4,096-token NPU kernel instead of the runtime-M one |
 | `FLINT_NPU_OUT=<mask>` | Attention output projection on the NPU for banks (bit 0, bit 1); correct but slower, off by default |
@@ -56,8 +64,14 @@ steps that got here are in [PREFILL.md](PREFILL.md).
 - Routed and shared-expert activations are stored in F16 divided by 64 (the
   combine multiplies it back); unscaled values from sink-like tokens exceed
   65,504 and turn a whole attention tile into NaN. See PREFILL.md.
-- The NPU path is not bit-identical to the GPU path: final-token KL against
-  GPU-only was 1e-8 to 3e-6 in every test, with the same top-1 token.
+- The NPU path is not bit-identical to the GPU path. The shared-expert gate GEMM
+  on the NPU is accurate to about 1% (relative L2) in every layer (8-bit block
+  float on both operands). On most prompts the final-token KL against GPU-only is
+  about 1e-3, on prompts that are sensitive to small perturbations it can reach
+  several nats, so the shared expert runs on the NPU only in layers 38-48 by default.
+- Two-bank prefill was non-deterministic until the host tile-map staging buffer was
+  split per bank (bank 1 overwrote it while bank 0's async upload was pending). With
+  the NPU compute off it is now bit-identical to GPU-only.
 
 ## Quality
 
@@ -68,10 +82,34 @@ before closing the reasoning block (`SyntaxError: unterminated string literal` o
 raw reasoning text). A rerun of the truncated problems with a 4,096-token cap is
 pending. Two model instances fit in GPU memory at once; a third fails at load.
 
+### Sparse attention and the NPU, measured (2026-11-30)
+
+KL(dense GPU || candidate) on real prose, 8 windows x 5 rows per depth, GPU only:
+
+| `FLINT_SPARSE_TOPK` | 32k | 64k | 128k | top-1 at 128k |
+| --- | --- | --- | --- | --- |
+| 256 (default) | 0.112 (median 0.018) | 0.067 (0.010) | 0.279 (0.061) | 33/40 |
+| 128 | 0.162 | 0.120 | 0.397 | 29/40 |
+| 64 | 0.144 | 0.162 | 0.403 | 31/40 |
+
+Sparse is not near-lossless beyond about 32k: a few rows with large KL dominate the
+mean (the median stays at 0.01-0.07). The global layers attend broadly (a perfect
+per-query selection still needs 40-57% of the blocks at 64k to miss under 2% of the
+attention mass), so a fixed top-k budget cannot be lossless. Sparse only on layers
+25-48 gave KL 0.014 at 64k, on layers 0-1 0.038, on 5-21 0.051 (`FLINT_SPARSE_LAYERS`
+in the worktree experiments; not shipped). `GUFO_SPARSE=0` in `~/run-gufo.sh` keeps
+attention exact.
+
+Quality probes in `gufo bench` (Flint, Qwen, Laguna, Raon-1):
+`GUFO_KL_TEXT=<text> GUFO_KL_OUT=<file> GUFO_KL_WINDOWS=N gufo bench -m <gguf> -d <depth> -p 1 -n 0`
+writes the next-token logits after a real-text prefix of `<depth>` tokens for each
+window; Flint also takes `FLINT_KL_TEXT/OUT/WINDOWS` with `FLINT_KL_LASTONLY=1`
+(last token only) or `FLINT_KL_NLL=256` (teacher-forced NLL of the next 256 tokens,
+the better gate). Compare two runs with a KL script on the float32 files.
+
 ## Status
 
 Prefill and decode are verified against a CPU reference and by greedy text on a
-2k prompt. Not done: tool use in the chat template, model tests under
-`tests/`, and the qwen/glm regression run for the two
+2k prompt. Not done: model tests under `tests/`, and the qwen/glm regression run for the two
 shared Flash-Next kernel edits (an IQ4_XS case in the paired routed launcher, an
 `out_scale` argument defaulting to 1.0, and a 1024/2048-row dense F16 config).

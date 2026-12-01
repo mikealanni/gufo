@@ -72,7 +72,9 @@ XRT libraries on `LD_LIBRARY_PATH`). `gufo bench` supports plain decode only; us
 - `GUFO_BENCH_TEXT=<file> GUFO_BENCH_NLL=600 gufo bench -m <model> --speculative off` prints a
   deterministic teacher-forced negative log-likelihood. Use it as the gate for any change that moves
   numerics.
-- Sparse attention is approximate above the activation depth. Needle retrieval is not a sufficient
+- Sparse attention is approximate above the activation depth: at 64k (4 windows, 256 teacher-forced
+  tokens each) the default setting raised NLL by +0.091 against exact attention (about 10% perplexity)
+  while the NPU path alone changed it by -0.0004. Needle retrieval is not a sufficient
   gate: replay a captured agent request several times and compare tool choices against exact
   attention.
 - Greedy output varies run to run after a few hundred characters on the same prompt (near-tie

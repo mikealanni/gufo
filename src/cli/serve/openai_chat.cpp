@@ -33,6 +33,7 @@
 #include "src/core/utf8.hpp"
 #include "src/models/deepseek_v4_flash/chat_template.hpp"
 #include "src/models/deepseek_v4_flash/tool_calls.hpp"
+#include "src/models/flint/tool_calls.hpp"
 #include "src/models/qwen/chat_template.hpp"
 #include "src/models/qwen38_flash_next/jev_finish.hpp"
 #include "src/models/qwen38_flash_next/jev_gate.hpp"
@@ -1938,6 +1939,84 @@ void ParseDsmlCalls(
     break;
   }
 }
+bool IsFlintCall(std::string_view text) {
+  if (!text.starts_with(models::flint::kToolCallOpen))
+    return false;
+  const auto key = text.find(models::flint::kArgKeyOpen);
+  const auto close = text.find(models::flint::kToolCallClose);
+  return key != std::string_view::npos &&
+         (close == std::string_view::npos || key < close);
+}
+
+void ParseFlintCalls(
+    std::string_view text, std::span<const tokenization::ChatTool> tools,
+    std::vector<ParsedToolCall>* calls,
+    std::vector<std::pair<std::size_t, std::size_t>>* spans = nullptr,
+    bool partial = false) {
+  // The artifact writes string values raw and every other value as JSON, so
+  // the declared schema is the only type marker available here.
+  (void)partial;
+  QuoteTracker call_quotes;
+  call_quotes.Reset(text);
+  std::size_t cursor = 0;
+  while ((cursor = text.find(models::flint::kToolCallOpen, cursor)) !=
+         std::string_view::npos) {
+    if (call_quotes.QuotedAt(cursor)) {
+      cursor += models::flint::kToolCallOpen.size();
+      continue;
+    }
+    const auto begin = cursor;
+    const auto scan = models::flint::ScanToolCall(text.substr(begin));
+    if (!scan.call) {
+      cursor =
+          begin + std::max(scan.progress, models::flint::kToolCallOpen.size());
+      continue;
+    }
+    const auto& syntax = *scan.call;
+    ParsedToolCall call;
+    call.name = syntax.name;
+    std::optional<json::Value> schema;
+    for (const auto& tool : tools) {
+      if (tool.name == call.name) {
+        schema = TryParseJson(tool.parameters_json);
+        break;
+      }
+    }
+    const auto* object = schema ? ResolveToolSchema(*schema, *schema) : nullptr;
+    const auto* properties = object ? object->find("properties") : nullptr;
+    bool valid = true;
+    for (const auto& argument : syntax.arguments) {
+      const tokenization::QwenToolCallParameter parameter{
+          .name = argument.name,
+          .value = argument.value,
+          .progress = argument.progress};
+      tokenization::ChatMessage::ToolArgument converted;
+      if (!InterpretQwenParameter(schema, properties, parameter, &converted)) {
+        valid = false;
+        break;
+      }
+      const auto previous =
+          std::ranges::find(call.arguments, converted.name,
+                            [](const auto& arg) { return arg.name; });
+      if (previous == call.arguments.end()) {
+        call.arguments.push_back(std::move(converted));
+      } else if (previous->value != converted.value ||
+                 previous->is_string != converted.is_string) {
+        valid = false;
+        break;
+      }
+    }
+    cursor = begin + scan.end;
+    if (valid && syntax.complete) {
+      call.id = RandomId("call_");
+      calls->push_back(std::move(call));
+      if (spans)
+        spans->emplace_back(begin, cursor);
+    }
+    call_quotes.Reset(text, cursor);
+  }
+}
+
 ParsedGeneration ParseGeneration(
     std::string_view raw,
     TextGenerationBackend::InitialOutputState initial_output_state,
@@ -2045,7 +2124,10 @@ ParsedGeneration ParseGeneration(
     // The outer envelope selects the format, as in llama.cpp's model parsers.
     // Scanning both dialects would turn a literal call inside an argument into
     // an additional API invocation.
-    if (text_from_tools.starts_with(tokenization::QwenToolSyntax::kCallOpen))
+    if (IsFlintCall(text_from_tools))
+      ParseFlintCalls(parsed.text, tools, &parsed.tool_calls, &spans, partial);
+    else if (text_from_tools.starts_with(
+                 tokenization::QwenToolSyntax::kCallOpen))
       ParseQwenCalls(parsed.text, tools, &parsed.tool_calls, nullptr,
                      unfinished_reasoning_quote, partial);
     else
@@ -2156,11 +2238,17 @@ ParsedGeneration ParseStructuredGeneration(
   }
   const auto content = tool_only ? raw : Trim(raw);
   quotes.Reset(content);
-  if (const auto marker = EarliestMarker(content, markers, quotes);
-      !tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
-      (tool_only || marker == 0) && marker != std::string_view::npos &&
-      !content.substr(marker).starts_with(
-          tokenization::QwenToolSyntax::kCallOpen)) {
+  const auto first_marker = EarliestMarker(content, markers, quotes);
+  const auto call_text = first_marker == std::string_view::npos
+                             ? std::string_view{}
+                             : content.substr(first_marker);
+  const bool qwen_call =
+      !call_text.empty() &&
+      call_text.starts_with(tokenization::QwenToolSyntax::kCallOpen) &&
+      !IsFlintCall(call_text);
+  if (!tools.empty() && choice != ChatRequest::ToolChoice::kNone &&
+      (tool_only || first_marker == 0) &&
+      first_marker != std::string_view::npos && !qwen_call) {
     auto native = ParseGeneration(
         content, TextGenerationBackend::InitialOutputState::kContent, tools,
         choice, enforce_required, markers, closers, quotes, partial);

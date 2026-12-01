@@ -95,6 +95,10 @@ for the full account, including three real selection bugs found when
 this was first turned on). Off by default; `LAGUNA_SPARSE_TOPK=N`
 overrides the 256-block budget.
 
+Measured quality at 64k (4 windows, last-token KL against dense, GPU only): mean 0.24, median
+0.17, top-1 match 2 of 4, with single windows at 0.0002 and 0.65; the NPU path alone is at most
+0.002. Needle retrieval does not show this loss.
+
 ## Options (environment)
 
 | Variable | Effect |
