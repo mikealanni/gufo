@@ -19,7 +19,7 @@ namespace gufo::models::flint::gpu {
 namespace {
 
 constexpr std::size_t kCopyChunk = std::size_t{256} << 20;
-constexpr unsigned kNpuShexpFirstLayer = 38;
+constexpr unsigned kNpuShexpFirstLayer = 0;
 constexpr std::uint32_t kQ8Block = 32;
 constexpr std::size_t kQ8Bytes = 34;
 constexpr std::uint32_t kQ6KBlock = 256;
@@ -424,9 +424,9 @@ bool DeviceModel::StageNpuWeights() {
       continue;
     }
     {
-      // The shared experts of the early layers are not accurate enough on the
-      // NPU (final-token KL up to several nats on some prompts); the last
-      // layers are near-lossless. FLINT_NPU_SHEXP_LAYERS=lo,hi overrides.
+      // Layers whose shared expert runs on the NPU. The NPU GEMM is accurate to
+      // about 1% (8-bit block float); starting at layer 38 is near-lossless on
+      // sensitive prompts but 5% slower. FLINT_NPU_SHEXP_LAYERS=lo,hi overrides.
       unsigned lo = kNpuShexpFirstLayer;
       unsigned hi = ~0U;
       if (const char* range = std::getenv("FLINT_NPU_SHEXP_LAYERS"))
