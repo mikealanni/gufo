@@ -95,16 +95,37 @@ public:
   }
 
   /// F16 copy of a BF16 matrix; the router weights are well inside F16 range.
+  /// F32 routers (v1.1 files) are narrowed to BF16 first.
   bool BindHalfFromBf16(DeviceTensor* t, const std::string& name) {
     const auto it = tensors_.find(name);
-    if (it == tensors_.end() || it->second->type != core::GgmlType::kBF16) {
+    if (it == tensors_.end()) {
       return true;
     }
-    const std::size_t count = it->second->size_bytes / sizeof(std::uint16_t);
-    const auto* src = static_cast<const std::uint16_t*>(it->second->data);
+    const core::GgmlType type = it->second->type;
+    if (type != core::GgmlType::kBF16 && type != core::GgmlType::kF32) {
+      return true;
+    }
+    std::vector<std::uint16_t> bf16;
+    if (type == core::GgmlType::kF32) {
+      const std::size_t n = it->second->size_bytes / sizeof(float);
+      const auto* src = static_cast<const std::uint32_t*>(it->second->data);
+      bf16.resize(n);
+      for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t b = src[i];
+        bf16[i] =
+            static_cast<std::uint16_t>((b + 0x7fffU + ((b >> 16) & 1U)) >> 16);
+      }
+      if (!Copy(t, bf16.data(), bf16.size() * sizeof(std::uint16_t)))
+        return false;
+      t->type = core::GgmlType::kBF16;
+    } else {
+      const auto* src = static_cast<const std::uint16_t*>(it->second->data);
+      bf16.assign(src, src + it->second->size_bytes / sizeof(std::uint16_t));
+    }
+    const std::size_t count = bf16.size();
     std::vector<__half> host(count);
     for (std::size_t i = 0; i < count; ++i) {
-      const std::uint32_t bits = static_cast<std::uint32_t>(src[i]) << 16;
+      const std::uint32_t bits = static_cast<std::uint32_t>(bf16[i]) << 16;
       float f;
       std::memcpy(&f, &bits, sizeof(f));
       host[i] = __float2half(f);
@@ -426,7 +447,8 @@ bool DeviceModel::StageNpuWeights() {
     {
       // Layers whose shared expert runs on the NPU. The NPU GEMM is accurate to
       // about 1% (8-bit block float); starting at layer 38 is near-lossless on
-      // sensitive prompts but 5% slower. FLINT_NPU_SHEXP_LAYERS=lo,hi overrides.
+      // sensitive prompts but 5% slower. FLINT_NPU_SHEXP_LAYERS=lo,hi
+      // overrides.
       unsigned lo = kNpuShexpFirstLayer;
       unsigned hi = ~0U;
       if (const char* range = std::getenv("FLINT_NPU_SHEXP_LAYERS"))
