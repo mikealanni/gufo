@@ -152,14 +152,15 @@ struct Binder {
       if (with_inject) {
         m.inject = GetRows(name, hc_dim, c.hc_low_rank + c.hc_count,
                            c.hc_low_rank, c.hc_count,
-                           {GgmlType::kQ8_0, GgmlType::kBF16});
+                           {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kBF16});
       }
       return m;
     }
     m.down = Get(prefix + "_down.weight", hc_dim, c.hc_low_rank, 1, proj);
     if (with_inject) {
       m.inject = Get(prefix + "_inject.weight", hc_dim, c.hc_count, 1,
-                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kBF16});
+                     {GgmlType::kF32, GgmlType::kQ8_0, GgmlType::kQ5_K,
+                      GgmlType::kBF16});
     }
     return m;
   }

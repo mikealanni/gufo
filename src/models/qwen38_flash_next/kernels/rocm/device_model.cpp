@@ -439,7 +439,8 @@ struct Uploader {
 
   DeviceMixer Mixer(const HcMixer& m) {
     return {Copy(m.norm), Copy(m.down), Copy(m.up),
-            expand_inject && m.inject.type == core::GgmlType::kQ8_0
+            (expand_inject && m.inject.type == core::GgmlType::kQ8_0) ||
+                    m.inject.type == core::GgmlType::kQ5_K
                 ? ExpandQ8ToF32(m.inject)
                 : Copy(m.inject)};
   }
@@ -454,7 +455,11 @@ struct Uploader {
     }
     const std::size_t count = static_cast<std::size_t>(t.ElementCount());
     std::vector<float> values(count);
-    gufo::quant::DequantizeQ8_0(t.data, values.data(), count);
+    if (t.type == core::GgmlType::kQ5_K) {
+      gufo::quant::DequantizeQ5_K(t.data, values.data(), count);
+    } else {
+      gufo::quant::DequantizeQ8_0(t.data, values.data(), count);
+    }
     const std::size_t size = count * sizeof(float);
     void* ptr = nullptr;
     if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
