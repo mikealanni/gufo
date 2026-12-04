@@ -10850,26 +10850,27 @@ void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
 // operands give about 6e-4 relative error against the exact recurrence.
 constexpr int kGd = 128;
 constexpr int kGkh = 16;
-constexpr int kGh = 48;
+constexpr int kGhMax = 48;
 constexpr int kGc = 64;
-constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;  // 10240 channels
 
 constexpr std::size_t GdnChunkScratchBytes(std::size_t n_tokens) {
   const std::size_t chunks = n_tokens / kGc;
   return chunks * (std::size_t{kGkh} * 3 * kGc * kGd * 2 +  // K, Q, K^T
                    std::size_t{kGkh} * 2 * kGc * kGc * 2 +  // KK, QK
-                   std::size_t{kGh} * 2 * kGc * kGc * 2 +   // X, M
-                   std::size_t{kGh} * 2 * kGc * 4);         // G, w
+                   std::size_t{kGhMax} * 2 * kGc * kGc * 2 +   // X, M
+                   std::size_t{kGhMax} * 2 * kGc * 4);         // G, w
 }
 
 std::size_t GdnChunkScratchBytesFor(std::size_t n_tokens) {
   return GdnChunkScratchBytes(n_tokens);
 }
 
+template<int kGh>
 __global__ __launch_bounds__(256) void GdnChunkNormKernel(
     const __half* __restrict__ conv, float eps, __half* __restrict__ khat,
     __half* __restrict__ khat_t, __half* __restrict__ qhat,
     __half* __restrict__ kkmat, __half* __restrict__ qkmat) {
+  constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;
   __shared__ __attribute__((aligned(16))) __half tile[kGc][kGd + 8];
   __shared__ __attribute__((aligned(16))) __half qtile[kGc][kGd + 8];
   __shared__ float s_scale[kGc][2];
@@ -10960,11 +10961,13 @@ __global__ __launch_bounds__(256) void GdnChunkNormKernel(
 }
 
 // P1
+template<int kGh>
 __global__ __launch_bounds__(256) void GdnChunkPrepKernel(
     const __half* __restrict__ kkmat, const __half* __restrict__ qkmat,
     const float* __restrict__ ab, __half* __restrict__ xmat,
     __half* __restrict__ mmat, float* __restrict__ gvec,
     float* __restrict__ wvec) {
+  constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;
   __shared__ float s_a[kGc][kGc + 1];
   __shared__ float s_y[kGc][kGc + 1];
   __shared__ float s_lg[kGc];
@@ -11081,13 +11084,14 @@ __global__ __launch_bounds__(256) void GdnChunkPrepKernel(
 }
 
 // P2
-template<int JG>
+template<int JG, int kGh>
 __global__ __launch_bounds__(256) void GdnChunkScanKernel(
     const __half* __restrict__ conv, const __half* __restrict__ khat,
     const __half* __restrict__ khat_t, const __half* __restrict__ qhat,
     const __half* __restrict__ xmat, const __half* __restrict__ mmat,
     const float* __restrict__ gvec, const float* __restrict__ wvec,
     float* __restrict__ state, __half* __restrict__ raw, int n_chunks) {
+  constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;
   static_assert(JG == 32 || JG == 64 || JG == 128);
   constexpr int kJT = JG / 16;   // row tiles
   constexpr int kJTH = kJT / 2;  // row tiles per wave in steps 1-4
@@ -11340,7 +11344,7 @@ void GatedDeltaNet(
   const unsigned waves = kThreads / 32;
   const bool chunked =
       conv_half && row_split && d == kGdnDim && k_heads == kGkh &&
-      v_heads == kGh && n_tokens % kGc == 0 &&
+      (v_heads == 48 || v_heads == 32) && n_tokens % kGc == 0 &&
       state_snapshots.rows[0] == nullptr && checkpoint.state == nullptr &&
       chunk_scratch != nullptr &&
       chunk_scratch_bytes >= GdnChunkScratchBytes(n_tokens);
@@ -11363,28 +11367,36 @@ void GatedDeltaNet(
     auto* qkmat = reinterpret_cast<__half*>(
         take(chunks * kGkh * kGc * kGc * sizeof(__half)));
     auto* xmat = reinterpret_cast<__half*>(
-        take(chunks * kGh * kGc * kGc * sizeof(__half)));
+        take(chunks * v_heads * kGc * kGc * sizeof(__half)));
     auto* mmat = reinterpret_cast<__half*>(
-        take(chunks * kGh * kGc * kGc * sizeof(__half)));
+        take(chunks * v_heads * kGc * kGc * sizeof(__half)));
     auto* gvec =
-        reinterpret_cast<float*>(take(chunks * kGh * kGc * sizeof(float)));
+        reinterpret_cast<float*>(take(chunks * v_heads * kGc * sizeof(float)));
     auto* wvec =
-        reinterpret_cast<float*>(take(chunks * kGh * kGc * sizeof(float)));
+        reinterpret_cast<float*>(take(chunks * v_heads * kGc * sizeof(float)));
     hipLaunchKernelGGL(
         GdnPrepAbKernel,
         dim3(Blocks(static_cast<std::size_t>(n_tokens) * v_heads)),
         dim3(kThreads), 0, stream, alpha_beta, a, dt, kn,
         static_cast<std::size_t>(n_tokens) * v_heads, v_heads);
-    hipLaunchKernelGGL(GdnChunkNormKernel, dim3(kGkh, chunks), dim3(256), 0,
-                       stream, reinterpret_cast<const __half*>(conv_scratch),
-                       eps, khat, khat_t, qhat, kkmat, qkmat);
-    hipLaunchKernelGGL(GdnChunkPrepKernel, dim3(kGh, chunks), dim3(256), 0,
-                       stream, kkmat, qkmat, kn, xmat, mmat, gvec, wvec);
-    hipLaunchKernelGGL((GdnChunkScanKernel<64>), dim3(kGh, kGd / 64), dim3(256),
-                       0, stream, reinterpret_cast<const __half*>(conv_scratch),
-                       khat, khat_t, qhat, xmat, mmat, gvec, wvec, state,
-                       reinterpret_cast<__half*>(raw),
-                       static_cast<int>(chunks));
+    const auto launch_chunked = [&](auto heads) {
+      constexpr int kV = decltype(heads)::value;
+      hipLaunchKernelGGL(GdnChunkNormKernel<kV>, dim3(kGkh, chunks), dim3(256), 0,
+                         stream, reinterpret_cast<const __half*>(conv_scratch),
+                         eps, khat, khat_t, qhat, kkmat, qkmat);
+      hipLaunchKernelGGL(GdnChunkPrepKernel<kV>, dim3(kV, chunks), dim3(256), 0,
+                         stream, kkmat, qkmat, kn, xmat, mmat, gvec, wvec);
+      hipLaunchKernelGGL((GdnChunkScanKernel<64, kV>), dim3(kV, kGd / 64),
+                         dim3(256), 0, stream,
+                         reinterpret_cast<const __half*>(conv_scratch), khat,
+                         khat_t, qhat, xmat, mmat, gvec, wvec, state,
+                         reinterpret_cast<__half*>(raw), static_cast<int>(chunks));
+    };
+    if (v_heads == 48) {
+      launch_chunked(std::integral_constant<int, 48>{});
+    } else {
+      launch_chunked(std::integral_constant<int, 32>{});
+    }
   } else if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr) {
     if (conv_half) {
       hipLaunchKernelGGL(GdnPrepKqKernel<true>, dim3(k_heads, n_tokens),
