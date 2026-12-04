@@ -115,6 +115,25 @@ the unconverted Q4_K_M weights: [docs/models/inkling/QUALITY.md](docs/models/ink
 
 Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
+### Qwen4-35B-A3B
+
+| Prefill, tok/s | GPU only | GPU + NPU (two-bank) |
+| --- | --- | --- |
+| `-p 4096` | 2,980 | **3,140** (+5.4%) |
+| `-p 8192` | 2,786 | **3,306** (+18.7%) |
+| `-p 16384` | not measured | **3,131** |
+| 8192 after 64k | not measured | **2,908** |
+| 8192 after 128k | not measured | **2,715** |
+| 8192 after 256k | not measured | **2,388** |
+
+| Decode, tok/s | plain | MTP |
+| --- | --- | --- |
+| code | 58 | **94.3** |
+| prose | 58 | **78.1** |
+| JSON | 58 | **101.1** |
+
+Details: [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/)
+
 ### Qwen3.8-27B
 
 | Prefill, tok/s | GPU only | GPU + NPU |
