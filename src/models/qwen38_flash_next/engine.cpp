@@ -174,6 +174,10 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!weights) {
     return nullptr;
   }
+  if (!weights->config.HasKernelGeometry()) {
+    AssignError(error_msg, "unsupported Qwen3.8-Flash-Next kernel geometry");
+    return nullptr;
+  }
   m->weights_ = std::make_unique<ModelWeights>(std::move(*weights));
   const Config& c = m->weights_->config;
   // Native context is accepted verbatim. Beyond it, YaRN rescales the RoPE

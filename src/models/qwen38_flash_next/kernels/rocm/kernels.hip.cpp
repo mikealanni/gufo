@@ -134,18 +134,30 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
           static_cast<const void*>(blk + 2))[i % 32];
       return __half2float(d) * static_cast<float>(q);
     }
+    case WeightType::kIQ4_NL: {
+      constexpr std::int8_t kValues[16] = {-127, -104, -83, -65, -49, -35,
+                                           -22,  -10,  1,   13,  25,  38,
+                                           53,   69,   89,  113};
+      const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 32) * 18;
+      const std::uint32_t j = i % 32;
+      const std::uint8_t byte = blk[2 + (j % 16)];
+      const std::uint8_t nib = j < 16 ? (byte & 15U) : (byte >> 4U);
+      return __half2float(*reinterpret_cast<const __half*>(blk)) *
+             static_cast<float>(kValues[nib]);
+    }
     case WeightType::kQ6_K: {
       // block_q6_K: 128 low nibbles, 64 high 2-bit pairs, 16 int8 scales and
       // a half scale. `half` picks the nibble byte, `segment` the nibble and
       // the scale pair, `lane` the byte inside both planes.
       const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 256) * 210;
-      const std::uint32_t half = i >> 7U;
+      const std::uint32_t half = (i >> 7U) & 1U;
       const std::uint32_t within = i & 127U;
       const std::uint32_t segment = within >> 5U;
       const std::uint32_t lane = within & 31U;
       const std::uint8_t* ql = blk + (half * 64U);
       const std::uint8_t nibble =
-          segment < 2U ? ql[lane + (segment * 32U)]
+          segment < 2U ? static_cast<std::uint8_t>(ql[lane + (segment * 32U)] &
+                                                   15U)
                        : static_cast<std::uint8_t>(
                              ql[lane + ((segment - 2U) * 32U)] >> 4U);
       const std::uint8_t high = static_cast<std::uint8_t>(
@@ -172,8 +184,37 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
       return static_cast<std::size_t>(k / 32) * 34;
     case WeightType::kQ6_K:
       return static_cast<std::size_t>(k / 256) * 210;
+    case WeightType::kIQ4_NL:
+      return static_cast<std::size_t>(k / 32) * 18;
   }
   return 0;
+}
+
+/// One wave per Q8_0 block: decodes 32 consecutive Q6_K elements and writes
+/// them as block_q8_0 (half scale, 32 int8).
+__global__ void Q6KToQ8Kernel(const void* src, void* dst,
+                              std::size_t n_blocks) {
+  const std::size_t blk = static_cast<std::size_t>(blockIdx.x) *
+                              (blockDim.x / 32) +
+                          threadIdx.x / 32;
+  if (blk >= n_blocks) {
+    return;
+  }
+  const std::uint32_t lane = threadIdx.x % 32;
+  const std::size_t e = blk * 32 + lane;
+  const float v = RowElement(src, WeightType::kQ6_K, static_cast<std::uint32_t>(e));
+  float amax = fabsf(v);
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    amax = fmaxf(amax, XorLane(amax, offset));
+  }
+  const float d = amax / 127.0f;
+  const float inv = d > 0.0f ? 1.0f / d : 0.0f;
+  auto* out = static_cast<std::uint8_t*>(dst) + blk * 34;
+  if (lane == 0) {
+    *reinterpret_cast<__half*>(out) = __float2half(d);
+  }
+  reinterpret_cast<std::int8_t*>(out + 2)[lane] =
+      static_cast<std::int8_t>(roundf(v * inv));
 }
 
 /// Sum over one wave; every lane receives the total. The wave-per-row
@@ -7334,6 +7375,15 @@ void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
                  std::uint32_t streams, hipStream_t stream) {
   hipLaunchKernelGGL(EmbedKernel, dim3(n_tokens), dim3(kThreads), 0, stream,
                      table, type, tokens, res, hidden, streams);
+}
+
+void ConvertQ6KToQ8(const void* src, void* dst, std::size_t n_elements,
+                    hipStream_t stream) {
+  constexpr std::uint32_t kWavesPerBlock = 8;
+  const std::size_t n_blocks = n_elements / 32;
+  const std::size_t grid = (n_blocks + kWavesPerBlock - 1) / kWavesPerBlock;
+  hipLaunchKernelGGL(Q6KToQ8Kernel, dim3(static_cast<unsigned>(grid)),
+                     dim3(kWavesPerBlock * 32), 0, stream, src, dst, n_blocks);
 }
 
 void RmsNormRows(const float* x, const float* gamma, float* out,

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <numeric>
 
 #include "src/models/qwen38_flash_next/cpu_ops.hpp"
@@ -206,7 +208,20 @@ bool ReferenceModel::Ple(const LayerWeights& l, std::int32_t token,
   const std::uint32_t hist = c_.PleConvHistory();
   const std::uint32_t kern = c_.ple_conv_kernel;
   const std::uint32_t dil = c_.ple_ngram_size;
-  const auto* conv_w = static_cast<const float*>(l.ple_conv1d.data);
+  std::vector<float> conv_f32;
+  const float* conv_w = static_cast<const float*>(l.ple_conv1d.data);
+  if (l.ple_conv1d.type == core::GgmlType::kF16) {
+    conv_f32.resize(l.ple_conv1d.ElementCount());
+    const auto* h = static_cast<const std::uint16_t*>(l.ple_conv1d.data);
+    for (std::size_t i = 0; i < conv_f32.size(); ++i) {
+      const int exp = (h[i] >> 10) & 0x1F;
+      const float man = static_cast<float>(h[i] & 0x3FF);
+      const float mag = exp == 0 ? std::ldexp(man, -24)
+                                 : std::ldexp(man + 1024.0F, exp - 25);
+      conv_f32[i] = (h[i] & 0x8000) != 0 ? -mag : mag;
+    }
+    conv_w = conv_f32.data();
+  }
   std::vector<float> conv_out(hc_dim, 0.0F);
   for (std::uint32_t k = 0; k < kern; ++k) {
     const std::uint32_t back = (kern - 1 - k) * dil;

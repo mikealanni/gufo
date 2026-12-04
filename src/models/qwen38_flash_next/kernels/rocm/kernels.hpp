@@ -58,6 +58,10 @@ enum class WeightType : std::uint32_t {
       41,  ///< Inkling repack: [qs: k][fp16 scales: k/32] rows padded to 16 B
 };
 
+/// Re-encodes Q6_K elements (a multiple of 256) as block_q8_0 on the device.
+void ConvertQ6KToQ8(const void* src, void* dst, std::size_t n_elements,
+                    hipStream_t stream);
+
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
 void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
                  float* res, std::uint32_t n_tokens, std::uint32_t hidden,
