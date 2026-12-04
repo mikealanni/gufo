@@ -4458,7 +4458,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         routed_64_tiles_ * 4 <= routed_n_tiles_ * 3;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    const bool down_128 = down_type == WeightType::kIQ4_NL &&
+    const bool down_128 = (down_type == WeightType::kIQ4_NL ||
+                           down_type == WeightType::kQ8_0 ||
+                           down_type == WeightType::kQ5_K) &&
                           routed_tile_rows_ == 48 && routed_pair_rows_ == 128 &&
                           routed_pair_tiles_ != 0;
     const std::int32_t* down_tiles =

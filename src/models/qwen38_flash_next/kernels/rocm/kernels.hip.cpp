@@ -8258,7 +8258,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
         return true;
       }
     case WeightType::kQ8_0:
-      if constexpr (BN > 64) {
+      if constexpr (BN > 192) {
         return false;
       } else {
         hipLaunchKernelGGL(
@@ -8268,7 +8268,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
         return true;
       }
     case WeightType::kQ5_K:
-      if constexpr (BN > 48) {
+      if constexpr (BN > 192) {
         return false;
       } else {
         hipLaunchKernelGGL(
