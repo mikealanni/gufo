@@ -4646,8 +4646,9 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kRowBlocks = kPackHeads
                                            ? (kQueryRows * kGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kGqa == 48,
-                "four queries pack twelve heads into three tiles");
+  static_assert(!kPackHeads || kQueryRows * kGqa == 48 ||
+                    kQueryRows * kGqa == 32,
+                "four queries pack twelve or eight heads into whole tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
@@ -4655,7 +4656,8 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
   constexpr std::uint32_t kVtStride = kKeys + 8;
-  static_assert(kSTiles == (kPackHeads ? 3 : 2), "two waves per S tile");
+  static_assert(kSTiles == (kPackHeads ? kRowBlocks : 2),
+                "two waves per S tile");
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
@@ -11744,7 +11746,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only) {
-  const bool small_heads = heads == kWmmaSmallQueryHeads && mask == nullptr;
+  const bool small_heads = heads == kWmmaSmallQueryHeads;
   if ((heads != kWmmaQueryHeads && !small_heads) || kv_heads != kWmmaKvHeads ||
       d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0) {
     return false;
@@ -11787,28 +11789,38 @@ bool WmmaCausalAttention(const float* q, const float* gate,
     const dim3 grid(
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
         kWmmaKvHeads);
-    // At deep sparse windows, staging the current V before fetching the
-    // next one shortens their overlapping register lifetimes.
-    if (start_pos >= 65536) {
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true>),
-          grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group
-#if GUFO_ATTN_PROBE
-          ,
-          dbg
-#endif
-      );
+    const auto launch_sparse = [&](auto query_heads) {
+      constexpr std::uint32_t kLaunchHeads = decltype(query_heads)::value;
+      // At deep sparse windows, staging the current V before fetching the
+      // next one shortens their overlapping register lifetimes.
+      if (start_pos >= 65536) {
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true,
+                                       kLaunchHeads>),
+            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+            mask_words, out, start_pos, n_tokens, first_group
+  #if GUFO_ATTN_PROBE
+            ,
+            dbg
+  #endif
+        );
+      } else {
+        hipLaunchKernelGGL(
+            (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
+                                       kLaunchHeads>),
+            grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+            mask_words, out, start_pos, n_tokens, first_group
+  #if GUFO_ATTN_PROBE
+            ,
+            dbg
+  #endif
+        );
+      }
+    };
+    if (small_heads) {
+      launch_sparse(std::integral_constant<std::uint32_t, kWmmaSmallQueryHeads>{});
     } else {
-      hipLaunchKernelGGL(
-          (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true>), grid,
-          dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
-          mask_words, out, start_pos, n_tokens, first_group
-#if GUFO_ATTN_PROBE
-          ,
-          dbg
-#endif
-      );
+      launch_sparse(std::integral_constant<std::uint32_t, kWmmaQueryHeads>{});
     }
 #if GUFO_ATTN_PROBE
     if (dbg_live) {
