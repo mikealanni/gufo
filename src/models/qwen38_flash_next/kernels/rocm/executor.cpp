@@ -3877,11 +3877,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         return false;
       }
     } else if (projections_ready && Whole().table != nullptr &&
-               c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-               l.attn_qkv.rows == 13312) {
+               c.num_kv_heads == 2 && c.head_dim == 256 &&
+               l.attn_qkv.rows == (2 * c.num_heads + 4) * 256) {
       const std::uint32_t group_tokens = Whole().group_tokens;
       PrepareQueryHeadsStreams(
-          Whole().table, 13, group_tokens, l.attn_q_norm.f32(), s_.q,
+          Whole().table, Whole().slices, group_tokens, l.attn_q_norm.f32(), s_.q,
           s_.attn_gate, n_tokens, c.num_heads, c.num_kv_heads, c.head_dim,
           c.rotary_dim, pos, c.rope_theta, c.rms_eps, stream_, s.rope,
           c.num_heads, 0U, d_yarn_inv_, yarn_mscale_);
@@ -4996,14 +4996,16 @@ bool Executor::ForwardBodyRange(
           return false;
         }
         const std::uint8_t* const* attn_streams =
-            prepared->slices != 13
+            !(c.num_kv_heads == 2 && c.head_dim == 256 &&
+              l.attn_qkv.rows == (2 * c.num_heads + 4) * 256)
                 ? nullptr
                 : MakeNpuWholeStreamTable(
                       npu, prepared->c_ids, prepared->groups, prepared->slices,
                       0, prepared->slices, prepared->slices, stream_);
         if (attn_streams != nullptr) {
-          Whole() = {attn_streams, prepared->groups, group_tokens};
-          constexpr std::uint32_t kKvSlice = 12;
+          Whole() = {attn_streams, prepared->groups, group_tokens,
+                     prepared->slices};
+          const std::uint32_t kKvSlice = prepared->slices - 1;
           for (std::uint32_t g = 0; g < prepared->groups; ++g) {
             NpuDecodeOutput(
                 npu->Staged(stream_,
