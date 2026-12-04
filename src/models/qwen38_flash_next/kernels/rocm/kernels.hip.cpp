@@ -1120,7 +1120,7 @@ __global__ void HcCombineVec4Kernel(ResT* res, const float* block_out,
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
-template<typename ResT, bool kNormalize>
+template<typename ResT, bool kNormalize, std::uint32_t kMaxChunks>
 __global__ void HcCombineMoeF16Kernel(
     ResT* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1128,7 +1128,6 @@ __global__ void HcCombineMoeF16Kernel(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* inject_w = nullptr, float* inject_out = nullptr) {
   constexpr std::uint32_t kStreams = 4;
-  constexpr std::uint32_t kMaxChunks = 3;  // 2560 / 4 / kThreads, rounded up
   __shared__ float shared[kStreams][kThreads / 32];
   const std::uint32_t t = blockIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
@@ -7630,21 +7629,46 @@ bool HcCombineMoeF16(void* res, const __half* expert_out, const float* weights,
     return false;
   }
   if (res_half) {
-    const auto combine = gamma ? HcCombineMoeF16Kernel<__half, true>
-                               : HcCombineMoeF16Kernel<__half, false>;
+    const auto launch = [&](auto combine) {
+      hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
+                         static_cast<__half*>(res), expert_out, weights,
+                         shared_out, gate, gate_stride, used, inject,
+                         inject_parts, gamma, xn, xn_q8, hidden, eps, inject_w,
+                         inject_out);
+    };
+    const bool two = hidden <= 2 * 4 * kThreads;
+    if (gamma != nullptr) {
+      if (two)
+        launch(HcCombineMoeF16Kernel<__half, true, 2>);
+      else
+        launch(HcCombineMoeF16Kernel<__half, true, 3>);
+    } else {
+      if (two)
+        launch(HcCombineMoeF16Kernel<__half, false, 2>);
+      else
+        launch(HcCombineMoeF16Kernel<__half, false, 3>);
+    }
+    return true;
+  }
+  const auto launch = [&](auto combine) {
     hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
-                       static_cast<__half*>(res), expert_out, weights,
+                       static_cast<float*>(res), expert_out, weights,
                        shared_out, gate, gate_stride, used, inject,
                        inject_parts, gamma, xn, xn_q8, hidden, eps, inject_w,
                        inject_out);
-    return true;
+  };
+  const bool two = hidden <= 2 * 4 * kThreads;
+  if (gamma != nullptr) {
+    if (two)
+      launch(HcCombineMoeF16Kernel<float, true, 2>);
+    else
+      launch(HcCombineMoeF16Kernel<float, true, 3>);
+  } else {
+    if (two)
+      launch(HcCombineMoeF16Kernel<float, false, 2>);
+    else
+      launch(HcCombineMoeF16Kernel<float, false, 3>);
   }
-  const auto combine = gamma ? HcCombineMoeF16Kernel<float, true>
-                             : HcCombineMoeF16Kernel<float, false>;
-  hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
-                     static_cast<float*>(res), expert_out, weights, shared_out,
-                     gate, gate_stride, used, inject, inject_parts, gamma, xn,
-                     xn_q8, hidden, eps, inject_w, inject_out);
   return true;
 }
 
