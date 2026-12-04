@@ -3612,8 +3612,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // Whole projection from the NPU streams: the convolution reads the qkv
     // slices directly and the epilogue reads z (slices 10..15) from the
     // streams. Only the last kernel-1 raw rows are decoded, for the history.
-    constexpr std::uint32_t kWholeSlices = 16;
-    constexpr std::uint32_t kZSlice0 = 10;
+    const std::uint32_t kWholeSlices = Whole().slices;
+    const std::uint32_t kZSlice0 =
+        channels / (model_->npu() != nullptr ? model_->npu()->n() : 1024U);
     SsmConv4Streams(Whole().table, kWholeSlices, Whole().group_tokens,
                     l.ssm_conv1d.f32(), s.conv_state, s_.conv_scratch, n_tokens,
                     channels, stream_, true);
@@ -4921,9 +4922,11 @@ bool Executor::ForwardBodyRange(
         auto& s = session.linear_[il];
         const std::uint32_t channels = c.SsmConvChannels();
         bool whole_streams = !speculative && checkpoint == nullptr &&
-                             prepared->slices == 16 && group_tokens != 0 &&
+                             group_tokens != 0 &&
                              prepared->groups * group_tokens == n &&
-                             channels == 10240 && stride == 16384;
+                             channels % npu->n() == 0 &&
+                             stride == channels + c.SsmValueDim() &&
+                             c.SsmValueDim() % npu->n() == 0;
 
         const std::uint8_t* const* streams = nullptr;
         if (whole_streams) {
@@ -4951,7 +4954,7 @@ bool Executor::ForwardBodyRange(
         }
 
         if (whole_streams) {
-          Whole() = {streams, prepared->groups, group_tokens};
+          Whole() = {streams, prepared->groups, group_tokens, prepared->slices};
         } else {
           for (std::uint32_t g = 0; g < prepared->groups; ++g) {
             float* dst =
