@@ -1153,6 +1153,18 @@ __global__ void HcCombineMoeF16Kernel(
   const float g = SigmoidF(gate[static_cast<std::size_t>(t) * gate_stride]);
   const __half* rows = expert_out + static_cast<std::size_t>(t) * used * hidden;
   float4 v[kStreams][kMaxChunks];
+  float4 rr[kStreams][kMaxChunks];
+#pragma unroll
+  for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+    const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+#pragma unroll
+    for (std::uint32_t s = 0; s < kStreams; ++s) {
+      rr[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+      if (i < hidden) {
+        rr[s][c] = LoadResRow(dst + (static_cast<std::size_t>(s) * hidden) + i);
+      }
+    }
+  }
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
@@ -1180,7 +1192,7 @@ __global__ void HcCombineMoeF16Kernel(
       v[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
       if (i < hidden) {
         const std::size_t e = (static_cast<std::size_t>(s) * hidden) + i;
-        const float4 r = LoadResRow(dst + e);
+        const float4 r = rr[s][c];
         v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                          r.w + b.w * w[s]};
         StoreResRow(dst + e, v[s][c]);
