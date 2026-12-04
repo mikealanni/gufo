@@ -9256,7 +9256,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
           static_assert(BM == 256 && BN == 128 && BK == 2 && WM == 8 &&
                         WN == 1);
           static_assert(!kHcMix);
-          constexpr std::uint32_t channels = 10240;
+          const std::uint32_t channels = m == 16384 || m == 10240 ? 10240U : 8192U;
           if (tok < batch) {
 #pragma unroll
             for (int v = 0; v < 4; ++v) {
@@ -10561,8 +10561,10 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
   if (gpu_rows == 0) {
     gpu_rows = m;
   }
-  if (n_tokens == 0 || (m != 16384 && m != channels) || k != 2560 ||
-      channels != 10240 || kernel != kSsmConvTaps || gpu_rows > m ||
+  const bool shape_ok =
+      (k == 2560 && channels == 10240 && (m == 16384 || m == channels)) ||
+      (k == 2048 && channels == 8192 && (m == 12288 || m == channels));
+  if (n_tokens == 0 || !shape_ok || kernel != kSsmConvTaps || gpu_rows > m ||
       gpu_rows == 0 || gpu_rows % 256 != 0) {
     return false;
   }
