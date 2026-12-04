@@ -9372,9 +9372,16 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                        grid, dim3(kThreads), 0, stream, up, low_rank, mixed,
                        n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
   } else {
-    hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
-                       dim3(kThreads), 0, stream, up, low_rank, mixed, n_tokens,
-                       4 * hidden, rank, xn, mixed_half, mixed_q8);
+    // A whole column of row tiles per token tile when it divides evenly.
+    if (grid.y % 32 == 0) {
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 32, true>),
+                         grid, dim3(kThreads), 0, stream, up, low_rank, mixed,
+                         n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
+    } else {
+      hipLaunchKernelGGL((DenseF16GEMMKernel<256, 128, 1, 4, 2, 8, true>), grid,
+                         dim3(kThreads), 0, stream, up, low_rank, mixed,
+                         n_tokens, 4 * hidden, rank, xn, mixed_half, mixed_q8);
+    }
   }
   if (inject_w != nullptr) {
     const dim3 inject_grid(HcInjectPartsVec4(hidden), n_tokens);
