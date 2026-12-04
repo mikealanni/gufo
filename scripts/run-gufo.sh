@@ -5,11 +5,12 @@
 #   flash-next  Qwen3.8 Flash-Next UD-IQ4_XS, DFlash2 draft (or MTP sidecar), two-bank NPU prefill
 #   27b         Qwen3.8-27B, DFlash2 and/or MTP
 #   35b         Qwen3.6-35B-A3B, embedded MTP head and/or DFlash2
+#   qwen4-35b   Qwen4-35B-A3B UD-Q4_K_XL, MTP sidecar (GUFO_MTP), two-bank NPU prefill, card sampling
 #   glm         GLM-5.3-Flash AJ-IQ2_XXS, DFlash2 draft, two-bank NPU prefill
 #   ling32      Ling 3.2 Air Q4_K_M, hybrid KDA/MLA engine, MTP (GUFO_SPEC=off disables), NPU prefill
 #
 # Required: GUFO_MODEL = the GGUF (for flash-next the first shard, ...-00001-of-00003.gguf)
-# Optional: GUFO_MTP (flash-next: shared Q8_0 sidecar; 27b: MTP GGUF; 35b: "embedded" by default),
+# Optional: GUFO_MTP (flash-next: shared Q8_0 sidecar; qwen4-35b: its Q8_0 MTP GGUF; 27b: MTP GGUF; 35b: "embedded" by default),
 #           GUFO_DFLASH (DFlash2 draft GGUF. flash-next uses it alone when set, unless GUFO_FN_SPEC=mtp;
 #                        27b/35b: with an MTP head the server picks per request),
 #           GUFO_PREFILL_CHUNK (default 8192; the pass size while another request is decoding or waiting),
@@ -27,9 +28,10 @@ case "$KIND" in
   flash-next) SERVED_NAME="Qwen3.8 Flash Next"; DEFAULT_CONTEXT=131072 ;;
   27b) SERVED_NAME="Qwen3.8 27B"; DEFAULT_CONTEXT=262144 ;;
   35b) SERVED_NAME="Qwen3.6 35B-A3B"; DEFAULT_CONTEXT=262144 ;;
+  qwen4-35b) SERVED_NAME="Qwen4 35B-A3B"; DEFAULT_CONTEXT=262144 ;;
   glm) SERVED_NAME="GLM-5.3 Flash"; DEFAULT_CONTEXT=131072 ;;
   ling32) SERVED_NAME="Ling 3.2 Air"; DEFAULT_CONTEXT=262144 ;;
-  *) echo "GUFO_KIND must be flash-next, 27b, 35b, glm or ling32 (got: $KIND)" >&2; exit 1 ;;
+  *) echo "GUFO_KIND must be flash-next, 27b, 35b, qwen4-35b, glm or ling32 (got: $KIND)" >&2; exit 1 ;;
 esac
 GUFO_BIN=${GUFO_BIN:-}
 if [ -z "$GUFO_BIN" ]; then
@@ -46,7 +48,12 @@ PORT=${PORT:-8900}
 JOBS=${JOBS:-2}
 # One executor serves every GLM session, so more than one job only queues.
 [ "$KIND" = glm ] && JOBS=${JOBS_GLM:-1}
+# Concurrent decode is not characterized on Qwen4-35B-A3B yet.
+[ "$KIND" = qwen4-35b ] && JOBS=${JOBS_QWEN4:-1}
 CONTEXT=${GUFO_CONTEXT:-$DEFAULT_CONTEXT}
+# The two-bank NPU prefill wants whole 16384-token passes.
+DEFAULT_CHUNK=8192
+[ "$KIND" = qwen4-35b ] && DEFAULT_CHUNK=16384
 MTP=${GUFO_MTP:-}
 DFLASH=${GUFO_DFLASH:-}
 
@@ -60,7 +67,7 @@ NPU_ENV=()
 # Block-sparse attention keeps 27b / 35b prefill and decode nearly flat with depth
 # (approximate; GUFO_SPARSE=0 restores exact dense attention).
 SPARSE_ENV=()
-if [ "$KIND" != flash-next ] && [ "$KIND" != glm ] && [ "${GUFO_SPARSE:-1}" != 0 ]; then
+if [ "$KIND" != flash-next ] && [ "$KIND" != qwen4-35b ] && [ "$KIND" != glm ] && [ "${GUFO_SPARSE:-1}" != 0 ]; then
   SPARSE_ENV=(GUFO_QWEN_SPARSE_ATTN=1)
 fi
 if [ "${GUFO_NPU:-1}" != 0 ] && [ -e /dev/accel/accel0 ] && [ -d "$GUFO_DIR/tools/npu" ]; then
@@ -72,7 +79,7 @@ if [ "${GUFO_NPU:-1}" != 0 ] && [ -e /dev/accel/accel0 ] && [ -d "$GUFO_DIR/tool
     # Flash-Next: two-bank prefill with the whole projections on the NPU (about
     # +17%, not bit-identical to the single-bank path; see docs/NPU.md). The 27B
     # and 35B-A3B share each projection between the GPU and the NPU instead.
-    if [ "$KIND" = flash-next ] && [ "${GUFO_TWO_BANK:-1}" != 0 ]; then
+    if { [ "$KIND" = flash-next ] || [ "$KIND" = qwen4-35b ]; } && [ "${GUFO_TWO_BANK:-1}" != 0 ]; then
       NPU_ENV+=(GUFO_TWO_BANK=1 GUFO_NPU_WHOLE=1)
     fi
     export LD_LIBRARY_PATH="$XRT_DIR/lib:$LD_LIBRARY_PATH"
@@ -101,6 +108,12 @@ elif [ "$KIND" = ling32 ]; then
   # Ling's own MTP layer drafts 2 tokens per round for plain greedy requests
   # (LING_MTP_DRAFTS changes the count; sampled requests decode normally).
   [ "${GUFO_SPEC:-}" != off ] && SPEC=(--speculative mtp --mtp-model embedded)
+elif [ "$KIND" = qwen4-35b ]; then
+  if [ -n "$MTP" ] && [ -f "$MTP" ]; then
+    SPEC=(--speculative mtp --mtp-model "$MTP")
+  else
+    echo "WARNING: no MTP sidecar (set GUFO_MTP to the mtp-Qwen4-35B-A3B Q8_0 GGUF): running without speculative decoding." >&2
+  fi
 elif [ "$KIND" = flash-next ]; then
   if [ "${GUFO_FN_SPEC:-dflash2}" = dflash2 ] && [ -n "$DFLASH" ] && [ -f "$DFLASH" ]; then
     SPEC=(--speculative dflash2 --dflash-model "$DFLASH")
@@ -124,6 +137,14 @@ else
   fi
 fi
 
+# Qwen4-35B-A3B model card, thinking mode: temperature 1.0, top-p 0.95, top-k 20, min-p 0, presence 0;
+# a presence penalty of 0-2 reduces endless repetition (0.5 here, GUFO_PRESENCE=0 is the card preset).
+SAMPLING=()
+if [ "$KIND" = qwen4-35b ]; then
+  SAMPLING=(--temperature "${GUFO_TEMP:-1.0}" --top-p "${GUFO_TOP_P:-0.95}" --top-k "${GUFO_TOP_K:-20}"
+            --min-p "${GUFO_MIN_P:-0.0}" --presence-penalty "${GUFO_PRESENCE:-0.5}")
+fi
+
 env "${NPU_ENV[@]}" "${SPARSE_ENV[@]}" "$GUFO_BIN" serve llm \
   -m "$GUFO_MODEL" \
   --served-model-name "$SERVED_NAME" \
@@ -131,12 +152,13 @@ env "${NPU_ENV[@]}" "${SPARSE_ENV[@]}" "$GUFO_BIN" serve llm \
   -c "$CONTEXT" \
   -n 16384 \
   -j "$JOBS" \
-  --prefill-chunk "${GUFO_PREFILL_CHUNK:-8192}" \
+  --prefill-chunk "${GUFO_PREFILL_CHUNK:-$DEFAULT_CHUNK}" \
   "${SPEC[@]}" \
   --cache-disk "$CACHE_DIR" \
   --cache-disk-bytes "$CACHE_BYTES" \
   --cache-disk-staging-bytes "${GUFO_CACHE_STAGING_BYTES:-4294967296}" \
   --cache-ram-bytes "${GUFO_CACHE_RAM_BYTES:-3758096384}" \
   --reasoning-effort "${GUFO_EFFORT:-low}" \
+  "${SAMPLING[@]}" \
   --log-progress \
   "$@" 2>&1 | tee -a "$LOG"
