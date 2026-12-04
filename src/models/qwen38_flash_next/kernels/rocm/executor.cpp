@@ -5674,7 +5674,7 @@ bool Executor::ForwardPair(Session& session,
         for (std::uint32_t il = first_last; il < c.num_layers; ++il) {
           const DeviceLayer& l = layers[il];
           if (l.linear) {
-            if (l.npu_ssm_all.size() != 16 || l.ssm_in.cols != npu->k() ||
+            if (l.npu_ssm_all.empty() || l.ssm_in.cols != npu->k() ||
                 static_cast<std::size_t>(l.ssm_in.cols) > max_half_cols ||
                 l.ssm_alpha_beta.empty() ||
                 l.ssm_alpha_beta.cols != l.ssm_in.cols) {
@@ -5682,7 +5682,7 @@ bool Executor::ForwardPair(Session& session,
               break;
             }
           } else {
-            if (l.npu_qkv_all.size() != 13 || l.attn_qkv.cols != npu->k() ||
+            if (l.npu_qkv_all.empty() || l.attn_qkv.cols != npu->k() ||
                 static_cast<std::size_t>(l.attn_qkv.cols) > max_half_cols) {
               whole = false;
               break;
@@ -5710,9 +5710,9 @@ bool Executor::ForwardPair(Session& session,
         const DeviceTensor& w = linear ? l.ssm_in : l.attn_qkv;
         if (w.empty() || w.cols != npu->k() ||
             static_cast<std::size_t>(w.cols) > model_->max_half_cols() ||
-            (linear ? (l.npu_ssm_all.size() != 16 || l.ssm_alpha_beta.empty() ||
+            (linear ? (l.npu_ssm_all.empty() || l.ssm_alpha_beta.empty() ||
                        l.ssm_alpha_beta.cols != l.ssm_in.cols)
-                    : l.npu_qkv_all.size() != 13)) {
+                    : l.npu_qkv_all.empty())) {
           return false;
         }
         const std::uint32_t group_tokens = npu->tokens();
@@ -5721,7 +5721,8 @@ bool Executor::ForwardPair(Session& session,
         const std::uint32_t groups = rows / group_tokens;
         if (groups == 0 || groups > npu_whole_groups_)
           return false;
-        const std::uint32_t slices = linear ? 16U : 13U;
+        const std::uint32_t slices = static_cast<std::uint32_t>(
+            linear ? l.npu_ssm_all.size() : l.npu_qkv_all.size());
         const int* weight_ids =
             linear ? l.npu_ssm_all.data() : l.npu_qkv_all.data();
         const int* a_ids = npu_whole_a_[bank].data();
