@@ -141,6 +141,10 @@ struct Config {
            shared_expert_ff == trunk.shared_expert_ff;
   }
 
+  /// True when the specialised HIP kernels support this shape; the CPU
+  /// reference accepts any shape the parser accepts.
+  [[nodiscard]] bool HasKernelGeometry() const noexcept;
+
   /// Reads and validates the `qwen4exp.*` metadata. `require_trunk` rejects
   /// draft-only sidecars; the MTP sidecar is read with it false.
   [[nodiscard]] static std::optional<Config> FromGguf(

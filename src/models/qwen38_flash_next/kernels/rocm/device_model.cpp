@@ -3,6 +3,8 @@
 #include <hip/hip_runtime.h>
 
 #include <algorithm>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -175,6 +177,101 @@ struct Uploader {
     if (t.type == core::GgmlType::kQ8_0 && t.experts == 1) {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     }
+    return d;
+  }
+
+  /// Small F16 tables the kernels read as F32 (PLE conv taps) widen here.
+  DeviceTensor CopyAsF32(const TensorRef& t) {
+    if (t.empty() || !ok || t.type != core::GgmlType::kF16) {
+      return Copy(t);
+    }
+    DeviceTensor d;
+    const std::size_t n = t.ElementCount();
+    std::vector<float> host(n);
+    const auto* h = static_cast<const std::uint16_t*>(t.data);
+    for (std::size_t i = 0; i < n; ++i) {
+      const std::uint32_t half = h[i];
+      const std::uint32_t sign = (half & 0x8000U) << 16U;
+      const std::uint32_t exp = (half >> 10U) & 0x1FU;
+      const std::uint32_t man = half & 0x3FFU;
+      float v;
+      if (exp == 0) {
+        v = std::ldexp(static_cast<float>(man), -24);
+      } else if (exp == 31) {
+        v = man == 0 ? INFINITY : NAN;
+      } else {
+        v = std::ldexp(static_cast<float>(man | 0x400U),
+                       static_cast<int>(exp) - 25);
+      }
+      std::uint32_t bits;
+      std::memcpy(&bits, &v, sizeof(bits));
+      bits |= sign;
+      std::memcpy(&host[i], &bits, sizeof(bits));
+    }
+    const std::size_t size = n * sizeof(float);
+    void* ptr = nullptr;
+    if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess ||
+        hipMemcpy(ptr, host.data(), size, hipMemcpyHostToDevice) !=
+            hipSuccess) {
+      Fail("F16 widening failed for " + std::string(t.name));
+      return d;
+    }
+    allocations.push_back(ptr);
+    bytes += size + kTailMargin;
+    (void)GuardedMemsetAsync(GUFO_SITE, static_cast<std::uint8_t*>(ptr) + size,
+                             0, kTailMargin, nullptr);
+    d.data = ptr;
+    d.type = core::GgmlType::kF32;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = 1;
+    return d;
+  }
+
+  /// Q6_K routed experts have no HIP kernel: stage the bytes, then re-encode
+  /// them to Q8_0 on the device.
+  DeviceTensor CopyExperts(const TensorRef& t) {
+    if (t.empty() || !ok || t.type != core::GgmlType::kQ6_K) {
+      return Copy(t);
+    }
+    DeviceTensor d;
+    const std::size_t src_size = t.SizeBytes();
+    const std::size_t elements = t.cols * t.rows * t.experts;
+    const std::size_t dst_size = elements / 32 * 34;
+    void* src = nullptr;
+    void* dst = nullptr;
+    if (hipMalloc(&src, src_size + kTailMargin) != hipSuccess ||
+        hipMalloc(&dst, dst_size + kTailMargin) != hipSuccess) {
+      if (src != nullptr) {
+        (void)hipFree(src);
+      }
+      Fail("hipMalloc failed for " + std::string(t.name));
+      return d;
+    }
+    allocations.push_back(dst);
+    RecordAllocation(t.name, dst, dst_size + kTailMargin);
+    bytes += dst_size + kTailMargin;
+    if (!stager.Copy(shard_base + t.shard, t.file_offset, src_size, src,
+                     error) ||
+        !stager.Finish(error)) {
+      (void)hipFree(src);
+      Fail("upload failed for " + std::string(t.name));
+      return d;
+    }
+    ConvertQ6KToQ8(src, dst, elements, nullptr);
+    if (hipDeviceSynchronize() != hipSuccess) {
+      (void)hipFree(src);
+      Fail("Q6_K re-encode failed for " + std::string(t.name));
+      return d;
+    }
+    (void)hipFree(src);
+    (void)GuardedMemsetAsync(GUFO_SITE, static_cast<std::uint8_t*>(dst) + dst_size,
+                             0, kTailMargin, nullptr);
+    d.data = dst;
+    d.type = core::GgmlType::kQ8_0;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
     return d;
   }
 
@@ -432,11 +529,11 @@ struct Uploader {
     d.ple_norm_key = Copy(l.ple_norm_key);
     d.ple_norm_query = Copy(l.ple_norm_query);
     d.ple_norm_conv = Copy(l.ple_norm_conv);
-    d.ple_conv1d = Copy(l.ple_conv1d);
+    d.ple_conv1d = CopyAsF32(l.ple_conv1d);
     d.router = Stack({&l.router, &l.shexp_gate_inp});
-    d.ffn_gate_exps = Copy(l.ffn_gate_exps);
-    d.ffn_up_exps = Copy(l.ffn_up_exps);
-    d.ffn_down_exps = Copy(l.ffn_down_exps);
+    d.ffn_gate_exps = CopyExperts(l.ffn_gate_exps);
+    d.ffn_up_exps = CopyExperts(l.ffn_up_exps);
+    d.ffn_down_exps = CopyExperts(l.ffn_down_exps);
     d.shexp_gate = Copy(l.shexp_gate);
     d.shexp_up = Copy(l.shexp_up);
     d.shexp_down = Copy(l.shexp_down);
@@ -486,10 +583,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       *error_msg = "unsupported HIP tensor format Q6_K: " + std::string(t.name);
     return false;
   };
-  const auto layer_supported = [&](const LayerWeights& l) {
-    return supported(l.ffn_gate_exps) && supported(l.ffn_up_exps) &&
-           supported(l.ffn_down_exps);
-  };
+  const auto layer_supported = [&](const LayerWeights&) { return true; };
   if (!supported(w.token_embd) ||
       !std::all_of(w.layers.begin(), w.layers.end(), layer_supported) ||
       (mtp != nullptr && !layer_supported(mtp->block))) {
@@ -504,11 +598,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (const char* dir = std::getenv("GUFO_NPU_DIR");
       dir != nullptr && dir[0] != '\0') {
     NpuGemm::Config cfg;
+    cfg.k = w.config.hidden_size;
     // The runtime-M program serves any group size with one XCLBIN; it needs
     // an instruction file per size, so it is used only when all are present.
     const std::string mk = std::string(dir) + "/runtime_mk/";
+    const std::string hidden_text = std::to_string(w.config.hidden_size);
     const auto mk_insts = [&](std::uint32_t rows) {
-      return mk + "insts_" + std::to_string(rows) + "x2560x1024_128x64x128.txt";
+      return mk + "insts_" + std::to_string(rows) + "x" + hidden_text +
+             "x1024_128x64x128.txt";
     };
     bool runtime_m =
         std::getenv("GUFO_NPU_FIXED_M") == nullptr &&
@@ -520,8 +617,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       cfg.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
       cfg.insts = mk_insts(4096);
     } else {
-      cfg.xclbin = std::string(dir) + "/final_4096x2560x1024_128x64x128.xclbin";
-      cfg.insts = std::string(dir) + "/insts_4096x2560x1024_128x64x128.txt";
+      cfg.xclbin = std::string(dir) + "/final_4096x" + hidden_text +
+                   "x1024_128x64x128.xclbin";
+      cfg.insts = std::string(dir) + "/insts_4096x" + hidden_text +
+                  "x1024_128x64x128.txt";
     }
     std::string npu_error;
     early_npu = NpuGemm::Create(cfg, &npu_error);
@@ -699,6 +798,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::string npu_error;
     auto npu = std::move(early_npu);
     {
+      constexpr std::uint32_t kMaxWholeSlices = 16;
       constexpr std::uint32_t kRows = 16384;
       // GUFO_NPU_SLICES sets how many 1024-row slices the NPU computes (the
       // last rows of ssm_in); the GPU does the rest.
@@ -840,9 +940,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         for (auto& l : m->layers_) {
           if (l.linear && l.ssm_in.data != nullptr &&
               l.ssm_in.type == core::GgmlType::kQ8_0 &&
-              l.ssm_in.rows == 16 * npu->n() && l.ssm_in.cols == npu->k()) {
+              l.ssm_in.rows % npu->n() == 0 &&
+              l.ssm_in.rows / npu->n() <= kMaxWholeSlices &&
+              l.ssm_in.cols == npu->k()) {
+            const std::uint32_t slices = l.ssm_in.rows / npu->n();
             std::vector<int> ids;
-            for (std::uint32_t i = 0; i < 16; ++i) {
+            for (std::uint32_t i = 0; i < slices; ++i) {
               const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
               if (id < 0)
                 break;
@@ -857,7 +960,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
               ids.clear();
             for (int id : ids)
               npu->FinalizeWeights(id);
-            if (ids.size() == 16) {
+            if (ids.size() == slices) {
               l.npu_ssm_all = std::move(ids);
               ++whole_layers;
             }
@@ -866,9 +969,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         for (auto& l : m->layers_) {
           if (!l.linear && l.attn_qkv.data != nullptr &&
               l.attn_qkv.type == core::GgmlType::kQ8_0 &&
-              l.attn_qkv.rows == 13 * npu->n() && l.attn_qkv.cols == npu->k()) {
+              l.attn_qkv.rows % npu->n() == 0 &&
+              l.attn_qkv.rows / npu->n() <= kMaxWholeSlices &&
+              l.attn_qkv.cols == npu->k()) {
+            const std::uint32_t slices = l.attn_qkv.rows / npu->n();
             std::vector<int> ids;
-            for (std::uint32_t i = 0; i < 13; ++i) {
+            for (std::uint32_t i = 0; i < slices; ++i) {
               const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
               if (id < 0)
                 break;
@@ -883,7 +989,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
               ids.clear();
             for (int id : ids)
               npu->FinalizeWeights(id);
-            if (ids.size() == 13) {
+            if (ids.size() == slices) {
               l.npu_qkv_all = std::move(ids);
               ++whole_layers;
             }
