@@ -7,8 +7,8 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 ## What's new
 
 - **Qwen4-35B-A3B** (hybrid gated-DeltaNet and sparse attention, 256 experts, MTP head)
-  on the Flash-Next engine with two-bank NPU prefill: 3,140 tok/s at 4K, 3,306 at 8K
-  and 2,388 for an 8K chunk after 256K of context; GPU only 3,042 at 2K. Served MTP
+  on the Flash-Next engine with two-bank NPU prefill: 3,416 tok/s at 4K, 4,011 at 8K,
+  3,799 at 16K and 2,388 for an 8K chunk after 256K of context; GPU only 3,186 at 2K. Served MTP
   decode is 101 tok/s on JSON, 94 on code and 78 on prose (58 plain), and prompts
   keep a checkpoint every 8192 tokens so an edit near the end reuses the prefix. See
   [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/README.md).
@@ -126,9 +126,9 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 | Prefill, tok/s | GPU only | GPU + NPU (two-bank) |
 | --- | --- | --- |
-| `-p 4096` | 2,980 | **3,140** (+5.4%) |
-| `-p 8192` | 2,786 | **3,306** (+18.7%) |
-| `-p 16384` | not measured | **3,131** |
+| `-p 4096` | 3,173 | **3,416** (+7.7%) |
+| `-p 8192` | 2,958 | **4,011** (+35.6%) |
+| `-p 16384` | not measured | **3,799** |
 | 8192 after 64k | not measured | **2,908** |
 | 8192 after 128k | not measured | **2,715** |
 | 8192 after 256k | not measured | **2,388** |
