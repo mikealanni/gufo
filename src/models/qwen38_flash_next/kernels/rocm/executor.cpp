@@ -2604,8 +2604,24 @@ void Executor::ProbeRouter(const char* tag, std::uint32_t n_tokens) const {
   std::fflush(stderr);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::DeviceRoute(const DeviceLayer& l,
+                           std::uint32_t n_tokens) const {
+  static const bool disabled = std::getenv("GUFO_HOST_ROUTE") != nullptr;
+  const Config& c = config();
+  return !disabled && ExpertMatrixRows(n_tokens) && WidePrefill(n_tokens) &&
+         n_tokens >= kRoutedWideTokens && !TraceRace() &&
+         c.num_experts <= 1024 &&
+         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+          l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
+         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
+         (l.ffn_down_exps.type == GgmlType::kQ5_K ||
+          l.ffn_down_exps.type == GgmlType::kQ8_0 ||
+          l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
+         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
+}
+
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool device_map) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -2619,6 +2635,61 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   routed_gate_tiles_[0] = routed_gate_tiles_[1] = 0;
   routed_down_tiles_[0] = routed_down_tiles_[1] = 0;
   if (!ExpertMatrixRows(n_tokens)) {
+    return true;
+  }
+  if (device_map) {
+    const std::uint32_t experts = c.num_experts;
+    const std::uint64_t slots =
+        static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
+    constexpr std::uint32_t kGateRows[2] = {256, 128};
+    constexpr std::uint32_t kDownRows[2] = {192, 128};
+    RoutedTileLayout layout{};
+    layout.gate_min = kRoutedGateWideMin;
+    layout.down_min = kRoutedDownWideMin;
+    layout.rows[0] = kGateRows[0];
+    layout.rows[1] = kGateRows[1];
+    layout.rows[2] = kDownRows[0];
+    layout.rows[3] = kDownRows[1];
+    const auto big = [&](std::uint32_t rows, std::uint32_t min) {
+      return static_cast<std::uint32_t>(
+          slots / rows + std::min<std::uint64_t>(experts, slots / min) + 1);
+    };
+    const auto small = [&](std::uint32_t rows, std::uint32_t min) {
+      return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          static_cast<std::uint64_t>(experts) * ((min - 1 + rows - 1) / rows),
+          slots / rows + experts));
+    };
+    layout.bound[0] = big(layout.rows[0], layout.gate_min);
+    layout.bound[1] = small(layout.rows[1], layout.gate_min);
+    layout.bound[2] = big(layout.rows[2], layout.down_min);
+    layout.bound[3] = small(layout.rows[3], layout.down_min);
+    std::uint32_t at = 0;
+    for (std::uint32_t i = 0; i < kRoutedTileSegments; ++i) {
+      layout.offset[i] = at;
+      at += layout.bound[i];
+    }
+    if (at > 6 * RoutedTileCapacity(static_cast<std::size_t>(options_.max_batch) *
+                                        c.num_experts_used,
+                                    c)) {
+      AssignError(error_msg, "routed tile map exceeds its buffer");
+      return false;
+    }
+    routed_tile_rows_ = kRoutedTileRowsWide;
+    routed_pair_rows_ = 128;
+    routed_pair_tiles_ = 1;
+    routed_pair_offset_ = 0;
+    routed_n_tiles_ = 0;
+    routed_64_tiles_ = 0;
+    routed_gate_offset_[0] = layout.offset[0];
+    routed_gate_offset_[1] = layout.offset[1];
+    routed_gate_tiles_[0] = layout.bound[0];
+    routed_gate_tiles_[1] = layout.bound[1];
+    routed_down_offset_[0] = layout.offset[2];
+    routed_down_offset_[1] = layout.offset[3];
+    routed_down_tiles_[0] = layout.bound[2];
+    routed_down_tiles_[1] = layout.bound[3];
+    RoutedBuildTiles(s_.expert_counts, s_.routed_tiles, experts, layout,
+                     stream_);
     return true;
   }
   if (TraceRace()) {
@@ -4216,18 +4287,22 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                      n_tokens, g_two_bank_depth.load());
       }
     }
-    ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
-                 stream_);
-    if (!Check(
+    ExpertCountsReusing(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
+                        counts_clean_[route_bank_], stream_);
+    counts_clean_[route_bank_] = false;
+    if (!DeviceRoute(l, n_tokens) &&
+        (!Check(
             GuardedMemcpyAsync(GUFO_SITE, RouteCountsHost(), s_.expert_counts,
                                c.num_experts * sizeof(std::uint32_t),
                                hipMemcpyDeviceToHost, stream_),
             "expert counts download", error_msg) ||
-        !Check(hipEventRecord(RouteCountsReady(), stream_),
-               "expert counts event", error_msg)) {
+         !Check(hipEventRecord(RouteCountsReady(), stream_),
+                "expert counts event", error_msg))) {
       return false;
     }
-    RecordTraceEvent(RaceEvents().counts_written[route_bank_], stream_);
+    if (!DeviceRoute(l, n_tokens)) {
+      RecordTraceEvent(RaceEvents().counts_written[route_bank_], stream_);
+    }
   }
   // The shared expert (gated by the last router row) does not depend on
   // routing. Queue its GEMMs after the count download, then prepare the
@@ -4339,7 +4414,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
-  if (!RouteHints(n_tokens, error_msg)) {
+  if (!RouteHints(n_tokens, error_msg, DeviceRoute(l, n_tokens))) {
     return false;
   }
   // Tiled batches take the WMMA route: assignments compacted by expert
@@ -4357,9 +4432,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                              l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
                             c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
   if (wmma_experts) {
-    RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
-                  s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
-                  stream_);
+    const bool clear_counts = DeviceRoute(l, n_tokens);
+    RoutedCompactClearing(s_.ids, s_.expert_counts, s_.routed_bounds,
+                          s_.routed_cursors, s_.rows_token, s_.rows_slot,
+                          n_tokens, used, c.num_experts, clear_counts, stream_);
+    counts_clean_[route_bank_] = clear_counts;
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
     if (!(half_src_ == x && half_rows_ == n_tokens &&

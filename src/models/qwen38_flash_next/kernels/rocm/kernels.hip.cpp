@@ -6881,12 +6881,12 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(
 
 /// Compacts the routed assignments by expert with 16-row padded buckets.
 /// One block: exclusive scan of the padded counts into pad_bounds[0..E].
-__global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
+__global__ void RoutedPadBoundsKernel(std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ pad_bounds,
                                       std::int32_t* __restrict__ cursors,
                                       std::int32_t* __restrict__ rows_token,
                                       std::int32_t* __restrict__ rows_slot,
-                                      std::uint32_t n_experts) {
+                                      std::uint32_t n_experts, bool clear_counts) {
   __shared__ std::int32_t padded[1024];
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     padded[e] = static_cast<std::int32_t>((counts[e] + 15u) / 16u * 16u);
@@ -6911,6 +6911,63 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
       rows_token[at] = -1;
       rows_slot[at] = -1;
     }
+  }
+  if (clear_counts) {
+    __syncthreads();
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x)
+      counts[e] = 0;
+  }
+}
+
+constexpr std::uint32_t kRoutedTileEmpty = 0x7FFFu << 16;
+
+/// The four wide-chunk tile maps (gate/up big and small buckets, down big and
+/// small buckets) built from the device counts: each expert contributes
+/// ceil(count / rows) tiles in expert order, and the rest of every segment up
+/// to its launch bound is padded with a tile past any bucket.
+__global__ void RoutedBuildTilesKernel(const std::uint32_t* __restrict__ counts,
+                                       std::int32_t* __restrict__ tiles,
+                                       std::uint32_t n_experts,
+                                       RoutedTileLayout layout) {
+  __shared__ std::uint32_t start[kRoutedTileSegments][1024];
+  __shared__ std::uint32_t total[kRoutedTileSegments];
+  const auto member = [&](std::uint32_t seg, std::uint32_t c) {
+    return seg == 0   ? c >= layout.gate_min
+           : seg == 1 ? c < layout.gate_min
+           : seg == 2 ? c >= layout.down_min
+                      : c < layout.down_min;
+  };
+  for (std::uint32_t seg = 0; seg < kRoutedTileSegments; ++seg) {
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      const std::uint32_t c = counts[e];
+      start[seg][e] =
+          member(seg, c) ? (c + layout.rows[seg] - 1) / layout.rows[seg] : 0u;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < kRoutedTileSegments) {
+    std::uint32_t running = 0;
+    for (std::uint32_t e = 0; e < n_experts; ++e) {
+      const std::uint32_t n = start[threadIdx.x][e];
+      start[threadIdx.x][e] = running;
+      running += n;
+    }
+    total[threadIdx.x] = running;
+  }
+  __syncthreads();
+  for (std::uint32_t seg = 0; seg < kRoutedTileSegments; ++seg) {
+    std::int32_t* out = tiles + layout.offset[seg];
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      const std::uint32_t c = counts[e];
+      if (!member(seg, c))
+        continue;
+      const std::uint32_t n = (c + layout.rows[seg] - 1) / layout.rows[seg];
+      for (std::uint32_t j = 0; j < n; ++j)
+        out[start[seg][e] + j] = static_cast<std::int32_t>(e | (j << 16));
+    }
+    for (std::uint32_t i = total[seg] + threadIdx.x; i < layout.bound[seg];
+         i += blockDim.x)
+      out[i] = static_cast<std::int32_t>(kRoutedTileEmpty);
   }
 }
 
@@ -8202,18 +8259,36 @@ std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts) {
   return slots + (n_experts * (kRoutedTileTokens - 1));
 }
 
+void RoutedCompactClearing(const std::int32_t* ids, std::uint32_t* counts,
+                   std::int32_t* pad_bounds, std::int32_t* cursors,
+                   std::int32_t* rows_token, std::int32_t* rows_slot,
+                   std::uint32_t n_tokens, std::uint32_t k,
+                   std::uint32_t n_experts, bool clear_counts,
+                   hipStream_t stream) {
+  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
+  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
+                     counts, pad_bounds, cursors, rows_token, rows_slot,
+                     n_experts, clear_counts);
+  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
+                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
+                     static_cast<std::uint32_t>(slots), k, n_experts);
+}
+
 void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
                    std::uint32_t n_experts, hipStream_t stream) {
-  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
-  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
-                     counts, pad_bounds, cursors, rows_token, rows_slot,
-                     n_experts);
-  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
-                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
-                     static_cast<std::uint32_t>(slots), k, n_experts);
+  RoutedCompactClearing(ids, const_cast<std::uint32_t*>(counts), pad_bounds,
+                        cursors, rows_token, rows_slot, n_tokens, k, n_experts,
+                        false, stream);
+}
+
+void RoutedBuildTiles(const std::uint32_t* counts, std::int32_t* tiles,
+                      std::uint32_t n_experts, const RoutedTileLayout& layout,
+                      hipStream_t stream) {
+  hipLaunchKernelGGL(RoutedBuildTilesKernel, dim3(1), dim3(1024), 0, stream,
+                     counts, tiles, n_experts, layout);
 }
 
 template<int BN>
@@ -11949,14 +12024,23 @@ void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
   }
 }
 
-void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
-                  std::uint32_t n_tokens, std::uint32_t n_experts,
-                  std::uint32_t k, hipStream_t stream) {
-  (void)GuardedMemsetAsync(GUFO_SITE, counts, 0,
-                           n_experts * sizeof(std::uint32_t), stream);
+void ExpertCountsReusing(const std::int32_t* ids, std::uint32_t* counts,
+                         std::uint32_t n_tokens, std::uint32_t n_experts,
+                         std::uint32_t k, bool counts_clean,
+                         hipStream_t stream) {
+  if (!counts_clean) {
+    (void)GuardedMemsetAsync(GUFO_SITE, counts, 0,
+                             n_experts * sizeof(std::uint32_t), stream);
+  }
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
   hipLaunchKernelGGL(ExpertCountsKernel, dim3(Blocks(slots)), dim3(kThreads), 0,
                      stream, ids, counts, slots);
+}
+
+void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
+                  std::uint32_t n_tokens, std::uint32_t n_experts,
+                  std::uint32_t k, hipStream_t stream) {
+  ExpertCountsReusing(ids, counts, n_tokens, n_experts, k, false, stream);
 }
 
 __global__ void NanScanKernel(const unsigned int* words, std::size_t count,
