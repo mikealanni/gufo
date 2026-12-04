@@ -985,6 +985,7 @@ private:
     const std::uint8_t* const* table{nullptr};  ///< [group * 16 + slice]
     std::uint32_t groups{0};
     std::uint32_t group_tokens{0};
+    std::uint32_t slices{0};  ///< C streams per group
   };
   /// Set while a whole-projection linear layer runs: its qkv/z values are read
   /// straight from the NPU streams (fused convolution, z in the epilogue).
