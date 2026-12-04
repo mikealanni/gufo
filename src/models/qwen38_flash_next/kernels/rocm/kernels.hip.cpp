@@ -4596,6 +4596,7 @@ __device__ __forceinline__ bool HalfInfWord(unsigned w) {
 
 constexpr std::uint32_t kWmmaHeadDim = 256;
 constexpr std::uint32_t kWmmaQueryHeads = 24;
+constexpr std::uint32_t kWmmaSmallQueryHeads = 16;
 constexpr std::uint32_t kWmmaKvHeads = 2;
 constexpr std::uint32_t kWmmaGqa = kWmmaQueryHeads / kWmmaKvHeads;
 constexpr std::uint32_t kWmmaAttnWidth = kWmmaQueryHeads * kWmmaHeadDim;
@@ -4623,7 +4624,7 @@ constexpr std::uint32_t kWmmaMemberShift = 28;
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         bool kLateV = false>
+         bool kLateV = false, std::uint32_t kQHeads = kWmmaQueryHeads>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -4639,10 +4640,13 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // geometry constant throughout the key sweep.
   constexpr std::uint32_t ratio = kWmmaRatio;
   constexpr std::uint32_t kHeadDim = kWmmaHeadDim;
+  constexpr std::uint32_t kGqa = kQHeads / kWmmaKvHeads;
+  constexpr std::uint32_t kAttnWidth = kQHeads * kWmmaHeadDim;
+  static_assert(kGqa % kWmmaHeads == 0, "head pairs divide the GQA group");
   constexpr std::uint32_t kRowBlocks = kPackHeads
-                                           ? (kQueryRows * kWmmaGqa + 15) / 16
+                                           ? (kQueryRows * kGqa + 15) / 16
                                            : (kQueryRows / 16) * kWmmaHeads;
-  static_assert(!kPackHeads || kQueryRows * kWmmaGqa == 48,
+  static_assert(!kPackHeads || kQueryRows * kGqa == 48,
                 "four queries pack twelve heads into three tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
@@ -4673,25 +4677,25 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
       first_query_group + (kPackHeads ? linear / kWmmaKvHeads : blockIdx.x);
   const std::uint32_t query_start = query_group * kQueryRows;
   const std::uint32_t kv_head =
-      kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kWmmaGqa / kWmmaHeads);
+      kPackHeads ? linear % kWmmaKvHeads : blockIdx.y / (kGqa / kWmmaHeads);
   const std::uint32_t first_query_head =
-      kPackHeads ? kv_head * kWmmaGqa
-                 : (kv_head * kWmmaGqa) +
-                       ((blockIdx.y % (kWmmaGqa / kWmmaHeads)) * kWmmaHeads);
+      kPackHeads ? kv_head * kGqa
+                 : (kv_head * kGqa) +
+                       ((blockIdx.y % (kGqa / kWmmaHeads)) * kWmmaHeads);
   constexpr float attention_scale = 1.0F / 16.0F;
 
   // Row (row block rb, row r) -> (local query, query head, live).
   const auto row_query = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? query_start + (rb * 16 + r) / kWmmaGqa
+    return kPackHeads ? query_start + (rb * 16 + r) / kGqa
                       : query_start + ((rb / kWmmaHeads) * 16) + r;
   };
   const auto row_head = [&](std::uint32_t rb, std::uint32_t r) {
-    return kPackHeads ? first_query_head + (rb * 16 + r) % kWmmaGqa
+    return kPackHeads ? first_query_head + (rb * 16 + r) % kGqa
                       : first_query_head + (rb % kWmmaHeads);
   };
   const auto row_live = [&](std::uint32_t rb, std::uint32_t r) {
     return row_query(rb, r) < n_tokens &&
-           (!kPackHeads || rb * 16 + r < kQueryRows * kWmmaGqa);
+           (!kPackHeads || rb * 16 + r < kQueryRows * kGqa);
   };
 
   constexpr std::uint32_t kKvLdsHalves =
@@ -4716,7 +4720,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const bool live = row_live(s_rb, sub);
     const float* q_row =
         q +
-        (static_cast<std::size_t>(live ? local_query : 0) * kWmmaAttnWidth) +
+        (static_cast<std::size_t>(live ? local_query : 0) * kAttnWidth) +
         (static_cast<std::size_t>(live ? row_head(s_rb, sub) : 0) * kHeadDim);
 #pragma unroll
     for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -5295,7 +5299,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
         }
         const float denominator = row_sum[(rb * 16) + row];
         const std::size_t offset =
-            (static_cast<std::size_t>(row_query(rb, row)) * kWmmaAttnWidth) +
+            (static_cast<std::size_t>(row_query(rb, row)) * kAttnWidth) +
             (static_cast<std::size_t>(row_head(rb, row)) * kHeadDim) +
             (dim_tile * 16) + sub;
         float value =
@@ -11733,7 +11737,8 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only) {
-  if (heads != kWmmaQueryHeads || kv_heads != kWmmaKvHeads ||
+  const bool small_heads = heads == kWmmaSmallQueryHeads && mask == nullptr;
+  if ((heads != kWmmaQueryHeads && !small_heads) || kv_heads != kWmmaKvHeads ||
       d != kWmmaHeadDim || ratio != kWmmaRatio || n_tokens == 0) {
     return false;
   }
@@ -11818,6 +11823,18 @@ bool WmmaCausalAttention(const float* q, const float* gate,
   }
   const std::uint32_t first_group =
       last_only ? (n_tokens - 1) / kWmmaQueryRows : 0;
+  if (small_heads) {
+    constexpr std::uint32_t kSmallGqa = kWmmaSmallQueryHeads / kWmmaKvHeads;
+    const dim3 small_grid(
+        (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
+        kWmmaKvHeads * (kSmallGqa / kWmmaHeads));
+    hipLaunchKernelGGL(
+        (WmmaCausalAttentionKernel<kWmmaQueryRows, kWmmaKeys, false, false,
+                                   kWmmaSmallQueryHeads>),
+        small_grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
+        mask_words, out, start_pos, n_tokens, first_group);
+    return true;
+  }
   const dim3 grid(
       (n_tokens + kWmmaQueryRows - 1) / kWmmaQueryRows - first_group,
       kWmmaKvHeads * (kWmmaGqa / kWmmaHeads));
