@@ -1120,7 +1120,8 @@ __global__ void HcCombineVec4Kernel(ResT* res, const float* block_out,
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
-template<typename ResT, bool kNormalize, std::uint32_t kMaxChunks>
+template<typename ResT, bool kNormalize, std::uint32_t kMaxChunks,
+         bool kPrefetch = false>
 __global__ void HcCombineMoeF16Kernel(
     ResT* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1165,19 +1166,47 @@ __global__ void HcCombineMoeF16Kernel(
     }
   }
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
+  constexpr std::uint32_t kPrefetchUsed = 8;
+  float4 ev[kPrefetch ? kMaxChunks : 1][kPrefetch ? kPrefetchUsed : 1];
+  if constexpr (kPrefetch) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+#pragma unroll
+      for (std::uint32_t k = 0; k < kPrefetchUsed; ++k) {
+        ev[c][k] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+        if (i < hidden) {
+          ev[c][k] = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+        }
+      }
+    }
+  }
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
     const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
     if (i < hidden) {
+      if constexpr (kPrefetch) {
+#pragma unroll
+        for (std::uint32_t k = 0; k < kPrefetchUsed; ++k) {
+          const float wk = weights[t * used + k];
+          const float4 e = ev[c][k];
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
+      } else {
 #pragma unroll 8
-      for (std::uint32_t k = 0; k < used; ++k) {
-        const float wk = weights[t * used + k];
-        const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
-        b.x += wk * e.x;
-        b.y += wk * e.y;
-        b.z += wk * e.z;
-        b.w += wk * e.w;
+        for (std::uint32_t k = 0; k < used; ++k) {
+          const float wk = weights[t * used + k];
+          const float4 e =
+              Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
       }
       const float4 sh = *reinterpret_cast<const float4*>(
           shared_out + static_cast<std::size_t>(t) * hidden + i);
@@ -1226,6 +1255,25 @@ __global__ void HcCombineMoeF16Kernel(
   }
   if constexpr (!kNormalize)
     return;
+  float4 wpre[kStreams][kStreams][kPrefetch ? kMaxChunks : 1];
+  if constexpr (kPrefetch) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+#pragma unroll
+      for (std::uint32_t o = 0; o < kStreams; ++o) {
+#pragma unroll
+        for (std::uint32_t s = 0; s < kStreams; ++s) {
+          wpre[o][s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+          if (inject_w != nullptr && i < hidden) {
+            wpre[o][s][c] = *reinterpret_cast<const float4*>(
+                inject_w + (static_cast<std::size_t>(o) * hc_dim) +
+                (static_cast<std::size_t>(s) * hidden) + i);
+          }
+        }
+      }
+    }
+  }
   const std::uint32_t lane = threadIdx.x & 31u;
   const std::uint32_t wave = threadIdx.x >> 5u;
 #pragma unroll
@@ -1327,11 +1375,15 @@ __global__ void HcCombineMoeF16Kernel(
       float dot = 0.0F;
 #pragma unroll
       for (std::uint32_t s = 0; s < kStreams; ++s) {
-        const float4 wq =
-            live ? *reinterpret_cast<const float4*>(
-                       inject_w + (static_cast<std::size_t>(o) * hc_dim) +
-                       (static_cast<std::size_t>(s) * hidden) + i)
-                 : float4{0.0F, 0.0F, 0.0F, 0.0F};
+        float4 wq;
+        if constexpr (kPrefetch) {
+          wq = wpre[o][s][c];
+        } else {
+          wq = live ? *reinterpret_cast<const float4*>(
+                          inject_w + (static_cast<std::size_t>(o) * hc_dim) +
+                          (static_cast<std::size_t>(s) * hidden) + i)
+                    : float4{0.0F, 0.0F, 0.0F, 0.0F};
+        }
         dot += wq.x * hn[s][c].x;
         dot += wq.y * hn[s][c].y;
         dot += wq.z * hn[s][c].z;
@@ -7646,7 +7698,9 @@ bool HcCombineMoeF16(void* res, const __half* expert_out, const float* weights,
     };
     const bool two = hidden <= 2 * 4 * kThreads;
     if (gamma != nullptr) {
-      if (two)
+      if (two && used == 8)
+        launch(HcCombineMoeF16Kernel<__half, true, 2, true>);
+      else if (two)
         launch(HcCombineMoeF16Kernel<__half, true, 2>);
       else
         launch(HcCombineMoeF16Kernel<__half, true, 3>);
