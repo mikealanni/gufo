@@ -325,11 +325,18 @@ int main(int argc, char** argv) {
     // overlaps this one.
     const std::size_t next =
         std::min<std::size_t>(batch, tokens.size() - off - n);
-    if (!executor->Forward(
-            *session, std::span<const std::int32_t>(tokens.data() + off, n),
-            rows, out.data(), q::rocm::Executor::ForwardMode::kPrefill, &error,
-            nullptr,
-            std::span<const std::int32_t>(tokens.data() + off + n, next))) {
+    std::uint32_t pair_a = 0;
+    std::uint32_t pair_b = 0;
+    const std::span<const std::int32_t> chunk(tokens.data() + off, n);
+    const bool paired =
+        executor->CanForwardPair(*session, n, rows, &pair_a, &pair_b);
+    if (paired
+            ? !executor->ForwardPair(*session, chunk, rows, out.data(), &error)
+            : !executor->Forward(
+                  *session, chunk, rows, out.data(),
+                  q::rocm::Executor::ForwardMode::kPrefill, &error, nullptr,
+                  std::span<const std::int32_t>(tokens.data() + off + n,
+                                                next))) {
       std::fprintf(stderr, "prefill failed: %s\n", error.c_str());
       return 1;
     }
