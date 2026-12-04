@@ -146,6 +146,8 @@ WeightType SmallType(GgmlType type) {
       return WeightType::kQ8_0;
     case GgmlType::kQ6_K:
       return WeightType::kQ6_K;
+    case GgmlType::kIQ4_NL:
+      return WeightType::kIQ4_NL;
     case GgmlType::kF32:
       return WeightType::kF32;
     default:
