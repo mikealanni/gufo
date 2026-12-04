@@ -598,11 +598,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   if (const char* dir = std::getenv("GUFO_NPU_DIR");
       dir != nullptr && dir[0] != '\0') {
     NpuGemm::Config cfg;
+    cfg.k = w.config.hidden_size;
     // The runtime-M program serves any group size with one XCLBIN; it needs
     // an instruction file per size, so it is used only when all are present.
     const std::string mk = std::string(dir) + "/runtime_mk/";
+    const std::string hidden_text = std::to_string(w.config.hidden_size);
     const auto mk_insts = [&](std::uint32_t rows) {
-      return mk + "insts_" + std::to_string(rows) + "x2560x1024_128x64x128.txt";
+      return mk + "insts_" + std::to_string(rows) + "x" + hidden_text +
+             "x1024_128x64x128.txt";
     };
     bool runtime_m =
         std::getenv("GUFO_NPU_FIXED_M") == nullptr &&
@@ -614,8 +617,10 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
       cfg.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
       cfg.insts = mk_insts(4096);
     } else {
-      cfg.xclbin = std::string(dir) + "/final_4096x2560x1024_128x64x128.xclbin";
-      cfg.insts = std::string(dir) + "/insts_4096x2560x1024_128x64x128.txt";
+      cfg.xclbin = std::string(dir) + "/final_4096x" + hidden_text +
+                   "x1024_128x64x128.xclbin";
+      cfg.insts = std::string(dir) + "/insts_4096x" + hidden_text +
+                  "x1024_128x64x128.txt";
     }
     std::string npu_error;
     early_npu = NpuGemm::Create(cfg, &npu_error);
@@ -793,6 +798,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::string npu_error;
     auto npu = std::move(early_npu);
     {
+      constexpr std::uint32_t kMaxWholeSlices = 16;
       constexpr std::uint32_t kRows = 16384;
       // GUFO_NPU_SLICES sets how many 1024-row slices the NPU computes (the
       // last rows of ssm_in); the GPU does the rest.
@@ -934,9 +940,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         for (auto& l : m->layers_) {
           if (l.linear && l.ssm_in.data != nullptr &&
               l.ssm_in.type == core::GgmlType::kQ8_0 &&
-              l.ssm_in.rows == 16 * npu->n() && l.ssm_in.cols == npu->k()) {
+              l.ssm_in.rows % npu->n() == 0 &&
+              l.ssm_in.rows / npu->n() <= kMaxWholeSlices &&
+              l.ssm_in.cols == npu->k()) {
+            const std::uint32_t slices = l.ssm_in.rows / npu->n();
             std::vector<int> ids;
-            for (std::uint32_t i = 0; i < 16; ++i) {
+            for (std::uint32_t i = 0; i < slices; ++i) {
               const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
               if (id < 0)
                 break;
@@ -951,7 +960,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
               ids.clear();
             for (int id : ids)
               npu->FinalizeWeights(id);
-            if (ids.size() == 16) {
+            if (ids.size() == slices) {
               l.npu_ssm_all = std::move(ids);
               ++whole_layers;
             }
@@ -960,9 +969,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         for (auto& l : m->layers_) {
           if (!l.linear && l.attn_qkv.data != nullptr &&
               l.attn_qkv.type == core::GgmlType::kQ8_0 &&
-              l.attn_qkv.rows == 13 * npu->n() && l.attn_qkv.cols == npu->k()) {
+              l.attn_qkv.rows % npu->n() == 0 &&
+              l.attn_qkv.rows / npu->n() <= kMaxWholeSlices &&
+              l.attn_qkv.cols == npu->k()) {
+            const std::uint32_t slices = l.attn_qkv.rows / npu->n();
             std::vector<int> ids;
-            for (std::uint32_t i = 0; i < 13; ++i) {
+            for (std::uint32_t i = 0; i < slices; ++i) {
               const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
               if (id < 0)
                 break;
@@ -977,7 +989,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
               ids.clear();
             for (int id : ids)
               npu->FinalizeWeights(id);
-            if (ids.size() == 13) {
+            if (ids.size() == slices) {
               l.npu_qkv_all = std::move(ids);
               ++whole_layers;
             }
