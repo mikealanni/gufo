@@ -2604,8 +2604,24 @@ void Executor::ProbeRouter(const char* tag, std::uint32_t n_tokens) const {
   std::fflush(stderr);
 }
 
-bool Executor::RouteHints(std::uint32_t n_tokens,
-                          std::string* error_msg) const {
+bool Executor::DeviceRoute(const DeviceLayer& l,
+                           std::uint32_t n_tokens) const {
+  static const bool disabled = std::getenv("GUFO_HOST_ROUTE") != nullptr;
+  const Config& c = config();
+  return !disabled && ExpertMatrixRows(n_tokens) && WidePrefill(n_tokens) &&
+         n_tokens >= kRoutedWideTokens && !TraceRace() &&
+         c.num_experts <= 1024 &&
+         (l.ffn_gate_exps.type == GgmlType::kQ4_K ||
+          l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
+         l.ffn_up_exps.type == l.ffn_gate_exps.type &&
+         (l.ffn_down_exps.type == GgmlType::kQ5_K ||
+          l.ffn_down_exps.type == GgmlType::kQ8_0 ||
+          l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
+         c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
+}
+
+bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                          bool device_map) const {
   // Every column tile past an expert's bucket still costs a dispatch and a
   // full shared-memory reservation, so the grid is cut to the real largest
   // bucket. Counts are downloaded before the shared expert; wait only for
@@ -2619,6 +2635,61 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   routed_gate_tiles_[0] = routed_gate_tiles_[1] = 0;
   routed_down_tiles_[0] = routed_down_tiles_[1] = 0;
   if (!ExpertMatrixRows(n_tokens)) {
+    return true;
+  }
+  if (device_map) {
+    const std::uint32_t experts = c.num_experts;
+    const std::uint64_t slots =
+        static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
+    constexpr std::uint32_t kGateRows[2] = {128, 128};
+    constexpr std::uint32_t kDownRows[2] = {128, 128};
+    RoutedTileLayout layout{};
+    layout.gate_min = kRoutedGateWideMin;
+    layout.down_min = kRoutedDownWideMin;
+    layout.rows[0] = kGateRows[0];
+    layout.rows[1] = kGateRows[1];
+    layout.rows[2] = kDownRows[0];
+    layout.rows[3] = kDownRows[1];
+    const auto big = [&](std::uint32_t rows, std::uint32_t min) {
+      return static_cast<std::uint32_t>(
+          slots / rows + std::min<std::uint64_t>(experts, slots / min) + 1);
+    };
+    const auto small = [&](std::uint32_t rows, std::uint32_t min) {
+      return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+          static_cast<std::uint64_t>(experts) * ((min - 1 + rows - 1) / rows),
+          slots / rows + experts));
+    };
+    layout.bound[0] = big(layout.rows[0], layout.gate_min);
+    layout.bound[1] = small(layout.rows[1], layout.gate_min);
+    layout.bound[2] = big(layout.rows[2], layout.down_min);
+    layout.bound[3] = small(layout.rows[3], layout.down_min);
+    std::uint32_t at = 0;
+    for (std::uint32_t i = 0; i < kRoutedTileSegments; ++i) {
+      layout.offset[i] = at;
+      at += layout.bound[i];
+    }
+    if (at > 6 * RoutedTileCapacity(static_cast<std::size_t>(options_.max_batch) *
+                                        c.num_experts_used,
+                                    c)) {
+      AssignError(error_msg, "routed tile map exceeds its buffer");
+      return false;
+    }
+    routed_tile_rows_ = kRoutedTileRowsWide;
+    routed_pair_rows_ = 128;
+    routed_pair_tiles_ = 1;
+    routed_pair_offset_ = 0;
+    routed_n_tiles_ = 0;
+    routed_64_tiles_ = 0;
+    routed_gate_offset_[0] = layout.offset[0];
+    routed_gate_offset_[1] = layout.offset[1];
+    routed_gate_tiles_[0] = layout.bound[0];
+    routed_gate_tiles_[1] = layout.bound[1];
+    routed_down_offset_[0] = layout.offset[2];
+    routed_down_offset_[1] = layout.offset[3];
+    routed_down_tiles_[0] = layout.bound[2];
+    routed_down_tiles_[1] = layout.bound[3];
+    RoutedBuildTiles(s_.expert_counts, s_.routed_tiles, experts, layout,
+                     stream_);
     return true;
   }
   if (TraceRace()) {
@@ -3612,8 +3683,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     // Whole projection from the NPU streams: the convolution reads the qkv
     // slices directly and the epilogue reads z (slices 10..15) from the
     // streams. Only the last kernel-1 raw rows are decoded, for the history.
-    constexpr std::uint32_t kWholeSlices = 16;
-    constexpr std::uint32_t kZSlice0 = 10;
+    const std::uint32_t kWholeSlices = Whole().slices;
+    const std::uint32_t kZSlice0 =
+        channels / (model_->npu() != nullptr ? model_->npu()->n() : 1024U);
     SsmConv4Streams(Whole().table, kWholeSlices, Whole().group_tokens,
                     l.ssm_conv1d.f32(), s.conv_state, s_.conv_scratch, n_tokens,
                     channels, stream_, true);
@@ -3876,11 +3948,11 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
         return false;
       }
     } else if (projections_ready && Whole().table != nullptr &&
-               c.num_heads == 24 && c.num_kv_heads == 2 && c.head_dim == 256 &&
-               l.attn_qkv.rows == 13312) {
+               c.num_kv_heads == 2 && c.head_dim == 256 &&
+               l.attn_qkv.rows == (2 * c.num_heads + 4) * 256) {
       const std::uint32_t group_tokens = Whole().group_tokens;
       PrepareQueryHeadsStreams(
-          Whole().table, 13, group_tokens, l.attn_q_norm.f32(), s_.q,
+          Whole().table, Whole().slices, group_tokens, l.attn_q_norm.f32(), s_.q,
           s_.attn_gate, n_tokens, c.num_heads, c.num_kv_heads, c.head_dim,
           c.rotary_dim, pos, c.rope_theta, c.rms_eps, stream_, s.rope,
           c.num_heads, 0U, d_yarn_inv_, yarn_mscale_);
@@ -4215,18 +4287,22 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
                      n_tokens, g_two_bank_depth.load());
       }
     }
-    ExpertCounts(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
-                 stream_);
-    if (!Check(
+    ExpertCountsReusing(s_.ids, s_.expert_counts, n_tokens, c.num_experts, used,
+                        counts_clean_[route_bank_], stream_);
+    counts_clean_[route_bank_] = false;
+    if (!DeviceRoute(l, n_tokens) &&
+        (!Check(
             GuardedMemcpyAsync(GUFO_SITE, RouteCountsHost(), s_.expert_counts,
                                c.num_experts * sizeof(std::uint32_t),
                                hipMemcpyDeviceToHost, stream_),
             "expert counts download", error_msg) ||
-        !Check(hipEventRecord(RouteCountsReady(), stream_),
-               "expert counts event", error_msg)) {
+         !Check(hipEventRecord(RouteCountsReady(), stream_),
+                "expert counts event", error_msg))) {
       return false;
     }
-    RecordTraceEvent(RaceEvents().counts_written[route_bank_], stream_);
+    if (!DeviceRoute(l, n_tokens)) {
+      RecordTraceEvent(RaceEvents().counts_written[route_bank_], stream_);
+    }
   }
   // The shared expert (gated by the last router row) does not depend on
   // routing. Queue its GEMMs after the count download, then prepare the
@@ -4338,7 +4414,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   const std::uint32_t slots = n_tokens * used;
-  if (!RouteHints(n_tokens, error_msg)) {
+  if (!RouteHints(n_tokens, error_msg, DeviceRoute(l, n_tokens))) {
     return false;
   }
   // Tiled batches take the WMMA route: assignments compacted by expert
@@ -4356,9 +4432,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                              l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
                             c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
   if (wmma_experts) {
-    RoutedCompact(s_.ids, s_.expert_counts, s_.routed_bounds, s_.routed_cursors,
-                  s_.rows_token, s_.rows_slot, n_tokens, used, c.num_experts,
-                  stream_);
+    const bool clear_counts = DeviceRoute(l, n_tokens);
+    RoutedCompactClearing(s_.ids, s_.expert_counts, s_.routed_bounds,
+                          s_.routed_cursors, s_.rows_token, s_.rows_slot,
+                          n_tokens, used, c.num_experts, clear_counts, stream_);
+    counts_clean_[route_bank_] = clear_counts;
     // The GEMMs read F16 token rows: the router's F16 GEMM (or the mix)
     // usually left them in s_.x_half already.
     if (!(half_src_ == x && half_rows_ == n_tokens &&
@@ -4408,7 +4486,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                 (gate_type != WeightType::kIQ3_S || wide_gate_up)
             ? ((routed_gate_tiles_[0] + routed_gate_tiles_[1] != 0)
                    ? (gate_pair(routed_gate_offset_[0], routed_gate_tiles_[0],
-                                256) &&
+                                128) &&
                       gate_pair(routed_gate_offset_[1], routed_gate_tiles_[1],
                                 128))
                    : RoutedGatedF16Gemm(
@@ -4457,7 +4535,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         routed_64_tiles_ * 4 <= routed_n_tiles_ * 3;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    const bool down_128 = down_type == WeightType::kIQ4_NL &&
+    const bool down_128 = (down_type == WeightType::kIQ4_NL ||
+                           down_type == WeightType::kQ8_0 ||
+                           down_type == WeightType::kQ5_K) &&
                           routed_tile_rows_ == 48 && routed_pair_rows_ == 128 &&
                           routed_pair_tiles_ != 0;
     const std::int32_t* down_tiles =
@@ -4481,7 +4561,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                            c.expert_ff, stream_);
     };
     if (!(down_split ? down_gemm(s_.routed_tiles + routed_down_offset_[0],
-                                 routed_down_tiles_[0], 192) &&
+                                 routed_down_tiles_[0], 128) &&
                            down_gemm(s_.routed_tiles + routed_down_offset_[1],
                                      routed_down_tiles_[1], 128)
                      : down_gemm(down_tiles, down_n_tiles, down_rows))) {
@@ -4921,9 +5001,11 @@ bool Executor::ForwardBodyRange(
         auto& s = session.linear_[il];
         const std::uint32_t channels = c.SsmConvChannels();
         bool whole_streams = !speculative && checkpoint == nullptr &&
-                             prepared->slices == 16 && group_tokens != 0 &&
+                             group_tokens != 0 &&
                              prepared->groups * group_tokens == n &&
-                             channels == 10240 && stride == 16384;
+                             channels % npu->n() == 0 &&
+                             stride == channels + c.SsmValueDim() &&
+                             c.SsmValueDim() % npu->n() == 0;
 
         const std::uint8_t* const* streams = nullptr;
         if (whole_streams) {
@@ -4951,7 +5033,7 @@ bool Executor::ForwardBodyRange(
         }
 
         if (whole_streams) {
-          Whole() = {streams, prepared->groups, group_tokens};
+          Whole() = {streams, prepared->groups, group_tokens, prepared->slices};
         } else {
           for (std::uint32_t g = 0; g < prepared->groups; ++g) {
             float* dst =
@@ -4991,14 +5073,16 @@ bool Executor::ForwardBodyRange(
           return false;
         }
         const std::uint8_t* const* attn_streams =
-            prepared->slices != 13
+            !(c.num_kv_heads == 2 && c.head_dim == 256 &&
+              l.attn_qkv.rows == (2 * c.num_heads + 4) * 256)
                 ? nullptr
                 : MakeNpuWholeStreamTable(
                       npu, prepared->c_ids, prepared->groups, prepared->slices,
                       0, prepared->slices, prepared->slices, stream_);
         if (attn_streams != nullptr) {
-          Whole() = {attn_streams, prepared->groups, group_tokens};
-          constexpr std::uint32_t kKvSlice = 12;
+          Whole() = {attn_streams, prepared->groups, group_tokens,
+                     prepared->slices};
+          const std::uint32_t kKvSlice = prepared->slices - 1;
           for (std::uint32_t g = 0; g < prepared->groups; ++g) {
             NpuDecodeOutput(
                 npu->Staged(stream_,
