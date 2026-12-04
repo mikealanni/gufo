@@ -2641,8 +2641,8 @@ bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
     const std::uint32_t experts = c.num_experts;
     const std::uint64_t slots =
         static_cast<std::uint64_t>(n_tokens) * c.num_experts_used;
-    constexpr std::uint32_t kGateRows[2] = {256, 128};
-    constexpr std::uint32_t kDownRows[2] = {192, 128};
+    constexpr std::uint32_t kGateRows[2] = {128, 128};
+    constexpr std::uint32_t kDownRows[2] = {128, 128};
     RoutedTileLayout layout{};
     layout.gate_min = kRoutedGateWideMin;
     layout.down_min = kRoutedDownWideMin;
@@ -4486,7 +4486,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                 (gate_type != WeightType::kIQ3_S || wide_gate_up)
             ? ((routed_gate_tiles_[0] + routed_gate_tiles_[1] != 0)
                    ? (gate_pair(routed_gate_offset_[0], routed_gate_tiles_[0],
-                                256) &&
+                                128) &&
                       gate_pair(routed_gate_offset_[1], routed_gate_tiles_[1],
                                 128))
                    : RoutedGatedF16Gemm(
@@ -4561,7 +4561,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                            c.expert_ff, stream_);
     };
     if (!(down_split ? down_gemm(s_.routed_tiles + routed_down_offset_[0],
-                                 routed_down_tiles_[0], 192) &&
+                                 routed_down_tiles_[0], 128) &&
                            down_gemm(s_.routed_tiles + routed_down_offset_[1],
                                      routed_down_tiles_[1], 128)
                      : down_gemm(down_tiles, down_n_tiles, down_rows))) {
