@@ -5,12 +5,12 @@
 #   flash-next  Qwen3.8 Flash-Next UD-IQ4_XS, DFlash2 draft (or MTP sidecar), two-bank NPU prefill
 #   27b         Qwen3.8-27B, DFlash2 and/or MTP
 #   35b         Qwen3.6-35B-A3B, embedded MTP head and/or DFlash2
-#   qwen4-35b   Qwen4-35B-A3B UD-Q4_K_XL, MTP sidecar (GUFO_MTP), two-bank NPU prefill, card sampling
+#   qwen4-35b   Qwen4-35B-A3B UD-Q4_K_XL, MTP sidecar or built-in head (GUFO_MTP), two-bank NPU prefill, card sampling
 #   glm         GLM-5.3-Flash AJ-IQ2_XXS, DFlash2 draft, two-bank NPU prefill
 #   ling32      Ling 3.2 Air Q4_K_M, hybrid KDA/MLA engine, MTP (GUFO_SPEC=off disables), NPU prefill
 #
 # Required: GUFO_MODEL = the GGUF (for flash-next the first shard, ...-00001-of-00003.gguf)
-# Optional: GUFO_MTP (flash-next: shared Q8_0 sidecar; qwen4-35b: its Q8_0 MTP GGUF; 27b: MTP GGUF; 35b: "embedded" by default),
+# Optional: GUFO_MTP (flash-next: shared Q8_0 sidecar; qwen4-35b: its Q8_0 MTP GGUF, or "builtin" for the head inside the checkpoint; 27b: MTP GGUF; 35b: "embedded" by default),
 #           GUFO_DFLASH (DFlash2 draft GGUF. flash-next uses it alone when set, unless GUFO_FN_SPEC=mtp;
 #                        27b/35b: with an MTP head the server picks per request),
 #           GUFO_PREFILL_CHUNK (default 8192; the pass size while another request is decoding or waiting),
@@ -109,6 +109,7 @@ elif [ "$KIND" = ling32 ]; then
   # (LING_MTP_DRAFTS changes the count; sampled requests decode normally).
   [ "${GUFO_SPEC:-}" != off ] && SPEC=(--speculative mtp --mtp-model embedded)
 elif [ "$KIND" = qwen4-35b ]; then
+  [ "$MTP" = builtin ] && MTP=$GUFO_MODEL
   if [ -n "$MTP" ] && [ -f "$MTP" ]; then
     SPEC=(--speculative mtp --mtp-model "$MTP")
   else

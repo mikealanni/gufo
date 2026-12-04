@@ -10,7 +10,9 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
   on the Flash-Next engine with two-bank NPU prefill: 3,416 tok/s at 4K, 4,011 at 8K,
   3,799 at 16K and 2,388 for an 8K chunk after 256K of context; GPU only 3,186 at 2K. Served MTP
   decode is 101 tok/s on JSON, 94 on code and 78 on prose (58 plain), and prompts
-  keep a checkpoint every 8192 tokens so an edit near the end reuses the prefix. See
+  keep a checkpoint every 8192 tokens so an edit near the end reuses the prefix. MTP
+  drafts with either the Q8_0 sidecar or the head built into the checkpoint
+  (`--mtp-model` the sidecar, or the model itself). See
   [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/README.md).
 - **jev: agent guard and opencode plugin.** A proxy in front of gufo that stops
   the server before heavy GPU/NPU/RAM jobs, restarts the same model afterwards,
@@ -49,7 +51,7 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 | Model | Weights tested | NPU prefill | Speculative decode |
 | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_XL | linear-attention and attention projections | MTP (embedded head), DFlash2, auto |
-| Qwen4-35B-A3B | UD-Q4_K_XL | whole projections and shared expert, two-bank lock-step | MTP (Q8_0 sidecar) |
+| Qwen4-35B-A3B | UD-Q4_K_XL | whole projections and shared expert, two-bank lock-step | MTP (Q8_0 sidecar or built-in head) |
 | Qwen3.8-27B | UD-Q4_K_XL | FFN, attention and linear-attention projections | DFlash2, MTP, auto |
 | Qwen3.8 Flash-Next | UD-IQ4_XS | whole projections, two-bank lock-step | DFlash2 (default), MTP |
 | Inkling 2 Mini | UD-Q4_K_XL | q/gate/k/v and attention output, two-bank | DFlash2 (default), DSpark |

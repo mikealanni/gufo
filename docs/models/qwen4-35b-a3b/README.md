@@ -44,5 +44,9 @@ Two-bank NPU prefill needs an NPU build (`-DGUFO_ENABLE_NPU=ON`) and
 ## Limits
 
 - Sampled and greedy requests both draft with MTP. No DFlash2 drafter is published.
+- MTP accepts either head: the Q8_0 sidecar, or the Q5_K head built into the
+  checkpoint (`--mtp-model` the model GGUF itself; `GUFO_MTP=builtin` in
+  `run-gufo.sh`). Greedy requests run 2-4% faster on the built-in head; sampled
+  requests run 5-7% slower on prose and JSON, so the sidecar stays the default.
 - Concurrent batched decode, `GUFO_TWO_BANK=0` and the single-bank NPU slice
   mode are not characterized on this shape.
