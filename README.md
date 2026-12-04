@@ -47,7 +47,7 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 | Qwen3.8 Flash-Next | UD-IQ4_XS | whole projections, two-bank lock-step | DFlash2 (default), MTP |
 | Inkling 2 Mini | UD-Q4_K_XL | q/gate/k/v and attention output, two-bank | DFlash2 (default), DSpark |
 | Inkling 2 Mini 3D Coder | Q4_K_M (converted at load) | q/gate/k/v and attention output, two-bank | Inkling 2 Mini DFlash2 (default), DSpark |
-| Flint | UD-Q4_K_XL | shared expert and QKV, two-bank pipeline | prompt lookup (no draft model) |
+| Flint (v1 preview and v1.1) | UD-Q4_K_XL | shared expert and QKV, two-bank pipeline | DFlash2 (at most 4 drafts) |
 | GLM-5.3 Flash | AJ-IQ2_XXS / RCO-152E Q3_K_M | KDA q/k/v and shared expert, two-bank lock-step | DFlash2 with prompt-lookup drafts |
 | Laguna S 2.1 | UD-Q4_K_M | shared expert, two-bank pipeline | DFlash v1 (block-diffusion) |
 | Ling 3.2 Air | Q4_K_M | KDA q/k/v/f/g and shared expert gate/up/down, two-bank pipeline | MTP (embedded layer) |
@@ -154,7 +154,25 @@ Details: [docs/models/qwen3.8-27b](docs/models/qwen3.8-27b/)
 
 Details: [docs/models/qwen3.8-flash-next](docs/models/qwen3.8-flash-next/)
 
-### Flint
+### Flint v1.1
+
+`GUFO_MODEL=flint1.1 ~/run-gufo.sh` serves the unsloth `flint-GGUF` UD-Q4_K_XL file
+(256 experts in Q4_K gate/up and Q5_K down, F32 router) as "Flint 1.1", with the
+DFlash2 drafter (at most 4 drafts) and block-sparse attention on global layers
+25-48. Same architecture as the v1 preview, so the engine and drafter are shared.
+
+| Plain decode, tok/s | 512 | 2k | 16k | 150k exact | 150k (default) |
+| --- | --- | --- | --- | --- | --- |
+| `gufo bench -n 64..128` | 73.9 | 69.9 | 60.9 | 27.5 | **36.8** |
+
+Decode from 25 to 48 reads only the 2 sink, 33 local and 256 best-scoring 64-key
+blocks per KV head and is exact below about 19k tokens; layers 0-24 stay exact
+(`FLINT_DECODE_SPARSE_LO=0` makes every global layer sparse: 51.4 tok/s at 150k, not
+quality-checked beyond coherent answers over a 77k-token document).
+A background CPU load slows decode on this shared-memory APU (a CPU miner took
+plain decode from 73.9 to 57.7 tok/s); measure with the machine idle.
+
+### Flint v1 preview
 
 | Prefill, tok/s | GPU only | GPU + NPU |
 | --- | --- | --- |
