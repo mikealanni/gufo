@@ -122,7 +122,7 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
         // counts (up to one prefill chunk and its tail) and library kernel
         // checked bitwise by dense_gemm_bench take it.
         p->own_bf16 =
-            type == HIP_R_16BF && k == 2560 &&
+            type == HIP_R_16BF && (k == 2560 || k == 2048) &&
             (m == 512 || m == 256 || m == 128 || m == 64) && n <= 16640 &&
             hipblaslt_ext::getKernelNameFromAlgo(handle_, p->algorithm)
                     .find("_MT32x32x64_MI16x16x1_") != std::string::npos;
