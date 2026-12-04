@@ -76,6 +76,7 @@ stdenv.mkDerivation {
     rocmPackages.rocprim
     rocmPackages.rocwmma
     rocmPackages.rocblas
+    rocmPackages.rocsolver
   ];
 
   cmakeFlags = [
