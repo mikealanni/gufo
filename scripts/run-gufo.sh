@@ -141,6 +141,8 @@ fi
 # a presence penalty of 0-2 reduces endless repetition (0.5 here, GUFO_PRESENCE=0 is the card preset).
 SAMPLING=()
 if [ "$KIND" = qwen4-35b ]; then
+  # The MTP draft head reads the first 65536 vocabulary rows (131072 default): +4-6% served decode, same acceptance.
+  export GUFO_MTP_VOCAB=${GUFO_MTP_VOCAB:-65536}
   SAMPLING=(--temperature "${GUFO_TEMP:-1.0}" --top-p "${GUFO_TOP_P:-0.95}" --top-k "${GUFO_TOP_K:-20}"
             --min-p "${GUFO_MIN_P:-0.0}" --presence-penalty "${GUFO_PRESENCE:-0.5}")
 fi
