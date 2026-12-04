@@ -68,9 +68,9 @@ HEAVY_RES = [
 ]
 assert len(HEAVY_RES) == len(HEAVY), "HEAVY and HEAVY_RES must stay parallel"
 # Models ~/run-gufo.sh can start (GUFO_MODEL).
-MODEL_KINDS = ("flash-next", "27b", "35b", "glm", "glm-coder", "flint", "laguna", "inkling", "raon1")
+MODEL_KINDS = ("flash-next", "27b", "35b", "qwen4-35b", "glm", "glm-coder", "flint", "flint1.1", "laguna", "inkling", "raon1", "ling32", "ripple")
 # Launch variables that belong to one model; they must not leak into another model when switching.
-MODEL_SPECIFIC_ENV = ("GUFO_MODEL_PATH", "GUFO_DFLASH", "GUFO_MTP", "GUFO_DIR", "GUFO_BIN", "CTX")
+MODEL_SPECIFIC_ENV = ("GUFO_MODEL_PATH", "GUFO_DFLASH", "GUFO_MTP", "GUFO_DIR", "GUFO_BIN", "CTX", "GUFO_RIPPLE_DIR", "GUFO_RIPPLE_BIN")
 MODEL_EXT = (".gguf", ".safetensors", ".bin")
 GPU_CONTENT = re.compile(r"import\s+torch|from\s+torch|\bhipMalloc|\bhipLaunch|libamdhip|\bcuda\b|rocm|/dev/kfd|\.cuda\(", re.I)
 RAM_CONTENT = re.compile(r"llama[._-]?cpp|\bvllm\b|safetensors|from_pretrained|\bgguf\b", re.I)
