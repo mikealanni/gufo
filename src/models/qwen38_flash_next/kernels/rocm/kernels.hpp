@@ -58,6 +58,10 @@ enum class WeightType : std::uint32_t {
       41,  ///< Inkling repack: [qs: k][fp16 scales: k/32] rows padded to 16 B
 };
 
+/// Re-encodes Q6_K elements (a multiple of 256) as block_q8_0 on the device.
+void ConvertQ6KToQ8(const void* src, void* dst, std::size_t n_elements,
+                    hipStream_t stream);
+
 /// res[t][s][hidden] = table[tokens[t]] for every stream s (Q8_0 rows).
 void EmbedTokens(const void* table, WeightType type, const std::int32_t* tokens,
                  float* res, std::uint32_t n_tokens, std::uint32_t hidden,
@@ -350,7 +354,8 @@ hipError_t GuardedMemsetAsync(const char* site, void* dst, int value,
                               std::size_t bytes, hipStream_t stream);
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream);
+                   std::uint32_t n_tokens, std::uint32_t rank, std::uint32_t k,
+                   hipStream_t stream);
 
 /// Stacked Q8_0 QKV projection [13312,2560], head normalization and RoPE.
 /// Writes Q/gates in F32 and K/V caches in F16, preserving separate rounding.

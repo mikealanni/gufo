@@ -146,6 +146,8 @@ WeightType SmallType(GgmlType type) {
       return WeightType::kQ8_0;
     case GgmlType::kQ6_K:
       return WeightType::kQ6_K;
+    case GgmlType::kIQ4_NL:
+      return WeightType::kIQ4_NL;
     case GgmlType::kF32:
       return WeightType::kF32;
     default:
@@ -2856,8 +2858,9 @@ bool Executor::InjectFusable(const DeviceMixer& m,
                       c.hidden_size <= model_->max_half_cols();
   const bool half_mixer =
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
-  return n_tokens >= 96 && extras && c.hc_count == 4 && c.hidden_size == 2560 &&
-         c.hc_low_rank == 320 && (m.up.type == GgmlType::kQ8_0 || half_mixer) &&
+  return n_tokens >= 96 && extras && c.hc_count == 4 &&
+         c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
+         (m.up.type == GgmlType::kQ8_0 || half_mixer) &&
          m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank &&
          !m.inject.empty() && m.inject.type == GgmlType::kF32;
 }
@@ -3013,7 +3016,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
   const bool fused_projection =
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
       (m.up.type == GgmlType::kQ8_0 || half_mixer) && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection && half_mixer) {
@@ -3032,7 +3035,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
                        reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_)) {
+                       c.hc_low_rank, c.HcDim(), stream_)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -4348,6 +4351,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                              l.ffn_gate_exps.type == GgmlType::kIQ4_XS) &&
                             l.ffn_up_exps.type == l.ffn_gate_exps.type &&
                             (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
+                             l.ffn_down_exps.type == GgmlType::kQ5_K ||
                              l.ffn_down_exps.type == GgmlType::kQ8_0 ||
                              l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
                             c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
@@ -4442,6 +4446,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const WeightType down_type =
         l.ffn_down_exps.type == GgmlType::kQ8_0     ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kIQ4_NL ? WeightType::kIQ4_NL
+        : l.ffn_down_exps.type == GgmlType::kQ5_K   ? WeightType::kQ5_K
                                                     : WeightType::kQ5_1;
     // Larger down tiles amortize weight decoding. Reuse the 64-token map
     // when it has no more padded rows than the 48-token map.
@@ -5669,7 +5674,7 @@ bool Executor::ForwardPair(Session& session,
         for (std::uint32_t il = first_last; il < c.num_layers; ++il) {
           const DeviceLayer& l = layers[il];
           if (l.linear) {
-            if (l.npu_ssm_all.size() != 16 || l.ssm_in.cols != npu->k() ||
+            if (l.npu_ssm_all.empty() || l.ssm_in.cols != npu->k() ||
                 static_cast<std::size_t>(l.ssm_in.cols) > max_half_cols ||
                 l.ssm_alpha_beta.empty() ||
                 l.ssm_alpha_beta.cols != l.ssm_in.cols) {
@@ -5677,7 +5682,7 @@ bool Executor::ForwardPair(Session& session,
               break;
             }
           } else {
-            if (l.npu_qkv_all.size() != 13 || l.attn_qkv.cols != npu->k() ||
+            if (l.npu_qkv_all.empty() || l.attn_qkv.cols != npu->k() ||
                 static_cast<std::size_t>(l.attn_qkv.cols) > max_half_cols) {
               whole = false;
               break;
@@ -5705,9 +5710,9 @@ bool Executor::ForwardPair(Session& session,
         const DeviceTensor& w = linear ? l.ssm_in : l.attn_qkv;
         if (w.empty() || w.cols != npu->k() ||
             static_cast<std::size_t>(w.cols) > model_->max_half_cols() ||
-            (linear ? (l.npu_ssm_all.size() != 16 || l.ssm_alpha_beta.empty() ||
+            (linear ? (l.npu_ssm_all.empty() || l.ssm_alpha_beta.empty() ||
                        l.ssm_alpha_beta.cols != l.ssm_in.cols)
-                    : l.npu_qkv_all.size() != 13)) {
+                    : l.npu_qkv_all.empty())) {
           return false;
         }
         const std::uint32_t group_tokens = npu->tokens();
@@ -5716,7 +5721,8 @@ bool Executor::ForwardPair(Session& session,
         const std::uint32_t groups = rows / group_tokens;
         if (groups == 0 || groups > npu_whole_groups_)
           return false;
-        const std::uint32_t slices = linear ? 16U : 13U;
+        const std::uint32_t slices = static_cast<std::uint32_t>(
+            linear ? l.npu_ssm_all.size() : l.npu_qkv_all.size());
         const int* weight_ids =
             linear ? l.npu_ssm_all.data() : l.npu_qkv_all.data();
         const int* a_ids = npu_whole_a_[bank].data();

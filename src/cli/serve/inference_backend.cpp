@@ -222,6 +222,7 @@ constexpr std::array<std::uint8_t, 8> kQwenPersistentSnapshotMagic = {
     'G', 'Q', 'W', 'R', 'U', 'N', '0', '1'};
 constexpr std::uint32_t kQwenPersistentPayloadVersion = 3;
 constexpr std::size_t kQwenMaxResumeTokens = 9;
+constexpr std::size_t kFlashNextGridTokens = 8192;
 // A step that keeps more rows than an ordinary verification (a wide copy)
 // leaves the draft caught up and cannot rewind (FinishSpeculativeDecode).
 static_assert(kQwenMaxResumeTokens ==
@@ -2756,7 +2757,8 @@ public:
                 .batched_multi_token_decode_max_width = use_mtp_ ? 8u : 0u,
                 .prefix_reuse = true,
                 .in_pass_checkpoint = true,
-                .prefill_grid_tokens = model_->PrefillCapacity(),
+                .prefill_grid_tokens = std::min<std::size_t>(
+                    model_->PrefillCapacity(), kFlashNextGridTokens),
             },
         .persistence = persistence_,
     };
