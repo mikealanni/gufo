@@ -1159,6 +1159,7 @@ __global__ void HcCombineMoeF16Kernel(
     const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
     if (i < hidden) {
+#pragma unroll 8
       for (std::uint32_t k = 0; k < used; ++k) {
         const float wk = weights[t * used + k];
         const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
