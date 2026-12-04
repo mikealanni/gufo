@@ -6,6 +6,12 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 
 ## What's new
 
+- **Qwen4-35B-A3B** (hybrid gated-DeltaNet and sparse attention, 256 experts, MTP head)
+  on the Flash-Next engine with two-bank NPU prefill: 3,140 tok/s at 4K, 3,306 at 8K
+  and 2,388 for an 8K chunk after 256K of context; GPU only 3,042 at 2K. Served MTP
+  decode is 101 tok/s on JSON, 94 on code and 78 on prose (58 plain), and prompts
+  keep a checkpoint every 8192 tokens so an edit near the end reuses the prefix. See
+  [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/README.md).
 - **jev: agent guard and opencode plugin.** A proxy in front of gufo that stops
   the server before heavy GPU/NPU/RAM jobs, restarts the same model afterwards,
   switches models with `/jev switch`, picks reasoning effort per request (or pins
@@ -43,6 +49,7 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 | Model | Weights tested | NPU prefill | Speculative decode |
 | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_XL | linear-attention and attention projections | MTP (embedded head), DFlash2, auto |
+| Qwen4-35B-A3B | UD-Q4_K_XL | whole projections and shared expert, two-bank lock-step | MTP (Q8_0 sidecar) |
 | Qwen3.8-27B | UD-Q4_K_XL | FFN, attention and linear-attention projections | DFlash2, MTP, auto |
 | Qwen3.8 Flash-Next | UD-IQ4_XS | whole projections, two-bank lock-step | DFlash2 (default), MTP |
 | Inkling 2 Mini | UD-Q4_K_XL | q/gate/k/v and attention output, two-bank | DFlash2 (default), DSpark |
@@ -301,6 +308,7 @@ without the NPU.
 | --- | --- |
 | 27B, NPU prefill | KL against GPU-only 6e-5 to 3e-4, top-1 agreement 99.0% to 99.6%, perplexity change under 0.01% |
 | 35B-A3B, NPU prefill | perplexity change under 0.03% against llama.cpp; routing near-ties give 0.002 to 0.003 KL for any numeric change, NPU included |
+| Qwen4-35B-A3B, two-bank NPU prefill | KL against GPU-only 0.0066 mean (0.068 max) over a 12.6K-token real-text prompt, top-1 0.969; GPU against the CPU reference cosine 0.997 mean |
 | Flash-Next, NPU slice and two-bank modes | KL against GPU-only 0.003 to 0.02 over real-text windows; needle-in-a-haystack 21 of 21 |
 | Flash-Next decode copies, `balanced` (default) | perplexity +1.3% against llama.cpp, decode +19% (plain) and +21% (MTP) |
 | Flash-Next decode copies, `off` | exact Q8_0 weights; plain 30.5 tok/s, MTP 44.9 tok/s |
@@ -327,6 +335,8 @@ reads the NPU result directly. One runtime-K program serves every reduction leng
 - **Qwen3.6-35B-A3B:** the same for the dense projections. The routed experts
   stay on the GPU, which runs them as grouped F16 matrix-core GEMMs. The router
   runs in fp32 accuracy through one split-bf16 GEMM.
+- **Qwen4-35B-A3B:** the Flash-Next two-bank path at 2048 hidden: whole `ssm_in` (12
+  slices) and attention q/k/v (9 slices) projections and the shared expert.
 - **Qwen3.8 Flash-Next:** whole `ssm_in`/`attn_qkv` projections and the shared
   expert, in two banks of 8192 tokens that run layer by layer in lock-step;
   passes of 1,024 to 4,095 tokens run in groups of their own size through the
@@ -464,7 +474,7 @@ Every option is described in [docs/NPU.md](docs/NPU.md). Without
 
 `tools/jev/` holds a guard proxy and an opencode plugin that keep a local gufo
 server usable next to heavy work: it stops gufo before heavy commands, restarts
-the same model afterwards, switches models with `/jev switch`, and controls
+the same model afterwards, switches models with `/jev switch` (including `qwen4-35b`), and controls
 reasoning effort. See [docs/JEV.md](docs/JEV.md); install steps, flags and every
 environment variable are in [docs/JEV-SETUP.md](docs/JEV-SETUP.md).
 
