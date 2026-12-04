@@ -4663,7 +4663,11 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
                 "four queries pack twelve or eight heads into whole tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
-  constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
+  // Sparse S tiles split their K sweep over every wave; the dense window
+  // keeps its two-way order.
+  constexpr std::uint32_t kKSplit =
+      (kPackHeads && 8 % kSTiles == 0) ? 8 / kSTiles : 2;
+  constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / kKSplit;
   constexpr std::uint32_t kRows = kRowBlocks * 16;
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
@@ -4673,7 +4677,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
-  static_assert(kKStepsPerWave * 2 == kWmmaKSteps, "k split");
+  static_assert(kKStepsPerWave * kKSplit == kWmmaKSteps, "k split");
   static_assert(kWmmaKStride % 8 == 0 && kVtStride % 8 == 0,
                 "fragment rows must start on a 16-byte boundary");
   static_assert(kSoftmaxLanes * (kKeys / kSoftmaxLanes) == kKeys, "softmax");
@@ -4718,7 +4722,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   __shared__ __half kv_lds[kKvLdsHalves];
   // Pad score rows for the four-lane softmax reads and probability rows
   // for the WMMA fragments. Both transposes otherwise repeat LDS banks.
-  __shared__ float s_lds[2][kSTiles][16][17];
+  __shared__ float s_lds[kKSplit][kSTiles][16][17];
   __shared__ __half p_lds[kRows][kKeys + 8];
   __shared__ float row_sum[kRows];
   __shared__ float row_scale[kRows];
@@ -4729,7 +4733,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t s_kb = s_tile / kRowBlocks;
 
   v16h q_frag[kKStepsPerWave];
-  if (wave < 2 * kSTiles) {
+  if (wave < kKSplit * kSTiles) {
     const std::uint32_t local_query = row_query(s_rb, sub);
     const bool live = row_live(s_rb, sub);
     const float* q_row =
@@ -5102,7 +5106,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     }
 
     // --- S = Q K^T ---
-    if (wave < 2 * kSTiles) {
+    if (wave < kKSplit * kSTiles) {
       v8f s_acc = {};
 #pragma unroll
       for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -5178,9 +5182,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             }
           }
           const std::uint32_t tile = ((col / 16) * kRowBlocks) + rb;
-          vals[m] = valid ? (s_lds[0][tile][row][col % 16] +
-                             s_lds[1][tile][row][col % 16])
-                          : -INFINITY;
+          float score = s_lds[0][tile][row][col % 16];
+#pragma unroll
+          for (std::uint32_t part = 1; part < kKSplit; ++part) {
+            score += s_lds[part][tile][row][col % 16];
+          }
+          vals[m] = valid ? score : -INFINITY;
 #if GUFO_ATTN_PROBE
           if (dbg && !std::isfinite(vals[m])) {
             atomicAdd(dbg + 5, 1);
