@@ -547,7 +547,12 @@ private:
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
   /// Reads the routing of the current batch back and derives the tile
   /// hints for its expert GEMMs (tiled batches only).
-  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg) const;
+  bool RouteHints(std::uint32_t n_tokens, std::string* error_msg,
+                  bool device_map = false) const;
+  /// Wide prefill chunks whose gate/up and down projections take the split
+  /// 256/192/128-token tile maps build those maps on the device from the
+  /// counts, with no host readback.
+  bool DeviceRoute(const DeviceLayer& l, std::uint32_t n_tokens) const;
   bool NanProbe(const char* tag, const void* data, std::size_t count,
                 bool is_half, std::uint32_t n_tokens, std::uint32_t il,
                 std::string* error_msg) const;
@@ -802,6 +807,9 @@ private:
   /// `SetScratchHost`, which drains the stream first so no in-flight copy of
   /// the outgoing bank's pinned buffers can read the new contents.
   mutable std::uint32_t route_bank_{0};
+  /// Whether each bank's expert counts are zero already, so the next count
+  /// pass skips its fill.
+  mutable bool counts_clean_[2]{false, false};
   std::uint32_t* RouteCountsHost() const {
     return route_bank_ == 1 ? bank_b_counts_host_ : counts_host_;
   }
@@ -985,6 +993,7 @@ private:
     const std::uint8_t* const* table{nullptr};  ///< [group * 16 + slice]
     std::uint32_t groups{0};
     std::uint32_t group_tokens{0};
+    std::uint32_t slices{0};  ///< C streams per group
   };
   /// Set while a whole-projection linear layer runs: its qkv/z values are read
   /// straight from the NPU streams (fused convolution, z in the epilogue).

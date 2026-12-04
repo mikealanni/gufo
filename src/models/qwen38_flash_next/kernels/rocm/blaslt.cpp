@@ -122,8 +122,8 @@ std::unique_ptr<BlasLt::Plan> BlasLt::MakePlan(hipDataType type, int m, int n,
         // counts (up to one prefill chunk and its tail) and library kernel
         // checked bitwise by dense_gemm_bench take it.
         p->own_bf16 =
-            type == HIP_R_16BF && k == 2560 &&
-            (m == 512 || m == 256 || m == 128 || m == 64) && n <= 16640 &&
+            type == HIP_R_16BF && (k == 2560 || k == 2048) &&
+            m % 64 == 0 && n <= 16640 &&
             hipblaslt_ext::getKernelNameFromAlgo(handle_, p->algorithm)
                     .find("_MT32x32x64_MI16x16x1_") != std::string::npos;
         return p;
@@ -178,7 +178,7 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // Every F16 projection of the hidden row (router, GDN alpha/beta at any
   // expert count): library plans are chosen per token count, so a row's
   // logits would depend on its pass width.
-  if (type == HIP_R_16F && k == 2560) {
+  if (type == HIP_R_16F && (k == 2560 || k == 2048)) {
     return UnquantizedF16Gemm(weights, static_cast<const __half*>(input), out,
                               n, m, k, stream_);
   }

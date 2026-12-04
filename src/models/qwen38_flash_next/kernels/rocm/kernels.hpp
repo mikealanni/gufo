@@ -512,6 +512,31 @@ bool DenseF16SsmGemm(const void* w, const __half* x, const float* conv_w,
 /// experts) entries, -1 for padding) with every bucket padded to 16 rows
 /// (`pad_bounds`, experts + 1 entries) from the per-expert `counts`.
 std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts);
+
+constexpr std::uint32_t kRoutedTileSegments = 4;
+
+/// Device-built wide-chunk tile maps: segments 0/1 are the gate/up tiles of
+/// the buckets at or above / below `gate_min` tokens, 2/3 the down tiles
+/// split at `down_min`. Each segment holds `bound[i]` entries at `offset[i]`.
+struct RoutedTileLayout {
+  std::uint32_t rows[kRoutedTileSegments];
+  std::uint32_t offset[kRoutedTileSegments];
+  std::uint32_t bound[kRoutedTileSegments];
+  std::uint32_t gate_min;
+  std::uint32_t down_min;
+};
+
+/// RoutedCompact that also zeroes `counts` once it has read them.
+void RoutedCompactClearing(const std::int32_t* ids, std::uint32_t* counts,
+                           std::int32_t* pad_bounds, std::int32_t* cursors,
+                           std::int32_t* rows_token, std::int32_t* rows_slot,
+                           std::uint32_t n_tokens, std::uint32_t k,
+                           std::uint32_t n_experts, bool clear_counts,
+                           hipStream_t stream);
+
+void RoutedBuildTiles(const std::uint32_t* counts, std::int32_t* tiles,
+                      std::uint32_t n_experts, const RoutedTileLayout& layout,
+                      hipStream_t stream);
 void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
@@ -856,6 +881,12 @@ bool WmmaCausalAttention(const float* q, const float* gate,
                          std::uint32_t kv_heads, std::uint32_t d,
                          std::uint32_t ratio, hipStream_t stream,
                          bool last_only = false);
+
+/// ExpertCounts that skips zeroing `counts` when they are already zero.
+void ExpertCountsReusing(const std::int32_t* ids, std::uint32_t* counts,
+                         std::uint32_t n_tokens, std::uint32_t n_experts,
+                         std::uint32_t k, bool counts_clean,
+                         hipStream_t stream);
 
 /// counts[e] = number of (token, slot) pairs routed to expert e.
 void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,

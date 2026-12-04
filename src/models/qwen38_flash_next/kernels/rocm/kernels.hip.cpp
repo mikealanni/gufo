@@ -1120,7 +1120,8 @@ __global__ void HcCombineVec4Kernel(ResT* res, const float* block_out,
 /// their weights and the gated shared expert (MoeEpilogueVec4Kernel), so the
 /// block output never round-trips memory. Threads own hidden lanes (up to
 /// three float4 each) across the four streams.
-template<typename ResT, bool kNormalize>
+template<typename ResT, bool kNormalize, std::uint32_t kMaxChunks,
+         bool kPrefetch = false>
 __global__ void HcCombineMoeF16Kernel(
     ResT* res, const __half* expert_out, const float* weights,
     const float* shared_out, const float* gate, std::uint32_t gate_stride,
@@ -1128,7 +1129,6 @@ __global__ void HcCombineMoeF16Kernel(
     const float* gamma, __half* xn, void* xn_q8, std::uint32_t hidden,
     float eps, const float* inject_w = nullptr, float* inject_out = nullptr) {
   constexpr std::uint32_t kStreams = 4;
-  constexpr std::uint32_t kMaxChunks = 3;  // 2560 / 4 / kThreads, rounded up
   __shared__ float shared[kStreams][kThreads / 32];
   const std::uint32_t t = blockIdx.x;
   const std::size_t hc_dim = static_cast<std::size_t>(kStreams) * hidden;
@@ -1153,19 +1153,60 @@ __global__ void HcCombineMoeF16Kernel(
   const float g = SigmoidF(gate[static_cast<std::size_t>(t) * gate_stride]);
   const __half* rows = expert_out + static_cast<std::size_t>(t) * used * hidden;
   float4 v[kStreams][kMaxChunks];
+  float4 rr[kStreams][kMaxChunks];
+#pragma unroll
+  for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+    const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+#pragma unroll
+    for (std::uint32_t s = 0; s < kStreams; ++s) {
+      rr[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+      if (i < hidden) {
+        rr[s][c] = LoadResRow(dst + (static_cast<std::size_t>(s) * hidden) + i);
+      }
+    }
+  }
   float ss[kStreams] = {0.0F, 0.0F, 0.0F, 0.0F};
+  constexpr std::uint32_t kPrefetchUsed = 8;
+  float4 ev[kPrefetch ? kMaxChunks : 1][kPrefetch ? kPrefetchUsed : 1];
+  if constexpr (kPrefetch) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+#pragma unroll
+      for (std::uint32_t k = 0; k < kPrefetchUsed; ++k) {
+        ev[c][k] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+        if (i < hidden) {
+          ev[c][k] = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+        }
+      }
+    }
+  }
 #pragma unroll
   for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
     const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
     float4 b{0.0F, 0.0F, 0.0F, 0.0F};
     if (i < hidden) {
-      for (std::uint32_t k = 0; k < used; ++k) {
-        const float wk = weights[t * used + k];
-        const float4 e = Load4(rows + static_cast<std::size_t>(k) * hidden + i);
-        b.x += wk * e.x;
-        b.y += wk * e.y;
-        b.z += wk * e.z;
-        b.w += wk * e.w;
+      if constexpr (kPrefetch) {
+#pragma unroll
+        for (std::uint32_t k = 0; k < kPrefetchUsed; ++k) {
+          const float wk = weights[t * used + k];
+          const float4 e = ev[c][k];
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
+      } else {
+#pragma unroll 8
+        for (std::uint32_t k = 0; k < used; ++k) {
+          const float wk = weights[t * used + k];
+          const float4 e =
+              Load4(rows + static_cast<std::size_t>(k) * hidden + i);
+          b.x += wk * e.x;
+          b.y += wk * e.y;
+          b.z += wk * e.z;
+          b.w += wk * e.w;
+        }
       }
       const float4 sh = *reinterpret_cast<const float4*>(
           shared_out + static_cast<std::size_t>(t) * hidden + i);
@@ -1179,7 +1220,7 @@ __global__ void HcCombineMoeF16Kernel(
       v[s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
       if (i < hidden) {
         const std::size_t e = (static_cast<std::size_t>(s) * hidden) + i;
-        const float4 r = LoadResRow(dst + e);
+        const float4 r = rr[s][c];
         v[s][c] = float4{r.x + b.x * w[s], r.y + b.y * w[s], r.z + b.z * w[s],
                          r.w + b.w * w[s]};
         StoreResRow(dst + e, v[s][c]);
@@ -1214,6 +1255,25 @@ __global__ void HcCombineMoeF16Kernel(
   }
   if constexpr (!kNormalize)
     return;
+  float4 wpre[kStreams][kStreams][kPrefetch ? kMaxChunks : 1];
+  if constexpr (kPrefetch) {
+#pragma unroll
+    for (std::uint32_t c = 0; c < kMaxChunks; ++c) {
+      const std::uint32_t i = (c * kThreads + threadIdx.x) * 4;
+#pragma unroll
+      for (std::uint32_t o = 0; o < kStreams; ++o) {
+#pragma unroll
+        for (std::uint32_t s = 0; s < kStreams; ++s) {
+          wpre[o][s][c] = float4{0.0F, 0.0F, 0.0F, 0.0F};
+          if (inject_w != nullptr && i < hidden) {
+            wpre[o][s][c] = *reinterpret_cast<const float4*>(
+                inject_w + (static_cast<std::size_t>(o) * hc_dim) +
+                (static_cast<std::size_t>(s) * hidden) + i);
+          }
+        }
+      }
+    }
+  }
   const std::uint32_t lane = threadIdx.x & 31u;
   const std::uint32_t wave = threadIdx.x >> 5u;
 #pragma unroll
@@ -1315,11 +1375,15 @@ __global__ void HcCombineMoeF16Kernel(
       float dot = 0.0F;
 #pragma unroll
       for (std::uint32_t s = 0; s < kStreams; ++s) {
-        const float4 wq =
-            live ? *reinterpret_cast<const float4*>(
-                       inject_w + (static_cast<std::size_t>(o) * hc_dim) +
-                       (static_cast<std::size_t>(s) * hidden) + i)
-                 : float4{0.0F, 0.0F, 0.0F, 0.0F};
+        float4 wq;
+        if constexpr (kPrefetch) {
+          wq = wpre[o][s][c];
+        } else {
+          wq = live ? *reinterpret_cast<const float4*>(
+                          inject_w + (static_cast<std::size_t>(o) * hc_dim) +
+                          (static_cast<std::size_t>(s) * hidden) + i)
+                    : float4{0.0F, 0.0F, 0.0F, 0.0F};
+        }
         dot += wq.x * hn[s][c].x;
         dot += wq.y * hn[s][c].y;
         dot += wq.z * hn[s][c].z;
@@ -4624,7 +4688,8 @@ constexpr std::uint32_t kWmmaMemberShift = 28;
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         bool kLateV = false, std::uint32_t kQHeads = kWmmaQueryHeads>
+         bool kLateV = false, std::uint32_t kQHeads = kWmmaQueryHeads,
+         bool kWideSplit = false>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -4651,7 +4716,11 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
                 "four queries pack twelve or eight heads into whole tiles");
   constexpr std::uint32_t kKeyBlocks = kKeys / 16;
   constexpr std::uint32_t kSTiles = kRowBlocks * kKeyBlocks;
-  constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / 2;
+  // Sparse S tiles split their K sweep over every wave; the dense window
+  // keeps its two-way order.
+  constexpr std::uint32_t kKSplit =
+      (kPackHeads && kWideSplit && 8 % kSTiles == 0) ? 8 / kSTiles : 2;
+  constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / kKSplit;
   constexpr std::uint32_t kRows = kRowBlocks * 16;
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
   constexpr std::uint32_t kSoftmaxLanes = 4;
@@ -4661,7 +4730,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   static_assert(kOTilesPerWave == 2 * kRowBlocks, "O tiles per wave");
   static_assert(kKeys % 16 == 0 && (kPackHeads || kQueryRows % 16 == 0),
                 "16-row WMMA tiles");
-  static_assert(kKStepsPerWave * 2 == kWmmaKSteps, "k split");
+  static_assert(kKStepsPerWave * kKSplit == kWmmaKSteps, "k split");
   static_assert(kWmmaKStride % 8 == 0 && kVtStride % 8 == 0,
                 "fragment rows must start on a 16-byte boundary");
   static_assert(kSoftmaxLanes * (kKeys / kSoftmaxLanes) == kKeys, "softmax");
@@ -4706,7 +4775,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   __shared__ __half kv_lds[kKvLdsHalves];
   // Pad score rows for the four-lane softmax reads and probability rows
   // for the WMMA fragments. Both transposes otherwise repeat LDS banks.
-  __shared__ float s_lds[2][kSTiles][16][17];
+  __shared__ float s_lds[kKSplit][kSTiles][16][17];
   __shared__ __half p_lds[kRows][kKeys + 8];
   __shared__ float row_sum[kRows];
   __shared__ float row_scale[kRows];
@@ -4717,7 +4786,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   const std::uint32_t s_kb = s_tile / kRowBlocks;
 
   v16h q_frag[kKStepsPerWave];
-  if (wave < 2 * kSTiles) {
+  if (wave < kKSplit * kSTiles) {
     const std::uint32_t local_query = row_query(s_rb, sub);
     const bool live = row_live(s_rb, sub);
     const float* q_row =
@@ -5090,7 +5159,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     }
 
     // --- S = Q K^T ---
-    if (wave < 2 * kSTiles) {
+    if (wave < kKSplit * kSTiles) {
       v8f s_acc = {};
 #pragma unroll
       for (std::uint32_t ks = 0; ks < kKStepsPerWave; ++ks) {
@@ -5166,9 +5235,12 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
             }
           }
           const std::uint32_t tile = ((col / 16) * kRowBlocks) + rb;
-          vals[m] = valid ? (s_lds[0][tile][row][col % 16] +
-                             s_lds[1][tile][row][col % 16])
-                          : -INFINITY;
+          float score = s_lds[0][tile][row][col % 16];
+#pragma unroll
+          for (std::uint32_t part = 1; part < kKSplit; ++part) {
+            score += s_lds[part][tile][row][col % 16];
+          }
+          vals[m] = valid ? score : -INFINITY;
 #if GUFO_ATTN_PROBE
           if (dbg && !std::isfinite(vals[m])) {
             atomicAdd(dbg + 5, 1);
@@ -6868,12 +6940,12 @@ __launch_bounds__(256) __global__ void RoutedF16GEMMKernel(
 
 /// Compacts the routed assignments by expert with 16-row padded buckets.
 /// One block: exclusive scan of the padded counts into pad_bounds[0..E].
-__global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
+__global__ void RoutedPadBoundsKernel(std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ pad_bounds,
                                       std::int32_t* __restrict__ cursors,
                                       std::int32_t* __restrict__ rows_token,
                                       std::int32_t* __restrict__ rows_slot,
-                                      std::uint32_t n_experts) {
+                                      std::uint32_t n_experts, bool clear_counts) {
   __shared__ std::int32_t padded[1024];
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     padded[e] = static_cast<std::int32_t>((counts[e] + 15u) / 16u * 16u);
@@ -6898,6 +6970,63 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
       rows_token[at] = -1;
       rows_slot[at] = -1;
     }
+  }
+  if (clear_counts) {
+    __syncthreads();
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x)
+      counts[e] = 0;
+  }
+}
+
+constexpr std::uint32_t kRoutedTileEmpty = 0x7FFFu << 16;
+
+/// The four wide-chunk tile maps (gate/up big and small buckets, down big and
+/// small buckets) built from the device counts: each expert contributes
+/// ceil(count / rows) tiles in expert order, and the rest of every segment up
+/// to its launch bound is padded with a tile past any bucket.
+__global__ void RoutedBuildTilesKernel(const std::uint32_t* __restrict__ counts,
+                                       std::int32_t* __restrict__ tiles,
+                                       std::uint32_t n_experts,
+                                       RoutedTileLayout layout) {
+  __shared__ std::uint32_t start[kRoutedTileSegments][1024];
+  __shared__ std::uint32_t total[kRoutedTileSegments];
+  const auto member = [&](std::uint32_t seg, std::uint32_t c) {
+    return seg == 0   ? c >= layout.gate_min
+           : seg == 1 ? c < layout.gate_min
+           : seg == 2 ? c >= layout.down_min
+                      : c < layout.down_min;
+  };
+  for (std::uint32_t seg = 0; seg < kRoutedTileSegments; ++seg) {
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      const std::uint32_t c = counts[e];
+      start[seg][e] =
+          member(seg, c) ? (c + layout.rows[seg] - 1) / layout.rows[seg] : 0u;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x < kRoutedTileSegments) {
+    std::uint32_t running = 0;
+    for (std::uint32_t e = 0; e < n_experts; ++e) {
+      const std::uint32_t n = start[threadIdx.x][e];
+      start[threadIdx.x][e] = running;
+      running += n;
+    }
+    total[threadIdx.x] = running;
+  }
+  __syncthreads();
+  for (std::uint32_t seg = 0; seg < kRoutedTileSegments; ++seg) {
+    std::int32_t* out = tiles + layout.offset[seg];
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
+      const std::uint32_t c = counts[e];
+      if (!member(seg, c))
+        continue;
+      const std::uint32_t n = (c + layout.rows[seg] - 1) / layout.rows[seg];
+      for (std::uint32_t j = 0; j < n; ++j)
+        out[start[seg][e] + j] = static_cast<std::int32_t>(e | (j << 16));
+    }
+    for (std::uint32_t i = total[seg] + threadIdx.x; i < layout.bound[seg];
+         i += blockDim.x)
+      out[i] = static_cast<std::int32_t>(kRoutedTileEmpty);
   }
 }
 
@@ -7560,21 +7689,48 @@ bool HcCombineMoeF16(void* res, const __half* expert_out, const float* weights,
     return false;
   }
   if (res_half) {
-    const auto combine = gamma ? HcCombineMoeF16Kernel<__half, true>
-                               : HcCombineMoeF16Kernel<__half, false>;
+    const auto launch = [&](auto combine) {
+      hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
+                         static_cast<__half*>(res), expert_out, weights,
+                         shared_out, gate, gate_stride, used, inject,
+                         inject_parts, gamma, xn, xn_q8, hidden, eps, inject_w,
+                         inject_out);
+    };
+    const bool two = hidden <= 2 * 4 * kThreads;
+    if (gamma != nullptr) {
+      if (two && used == 8)
+        launch(HcCombineMoeF16Kernel<__half, true, 2, true>);
+      else if (two)
+        launch(HcCombineMoeF16Kernel<__half, true, 2>);
+      else
+        launch(HcCombineMoeF16Kernel<__half, true, 3>);
+    } else {
+      if (two)
+        launch(HcCombineMoeF16Kernel<__half, false, 2>);
+      else
+        launch(HcCombineMoeF16Kernel<__half, false, 3>);
+    }
+    return true;
+  }
+  const auto launch = [&](auto combine) {
     hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
-                       static_cast<__half*>(res), expert_out, weights,
+                       static_cast<float*>(res), expert_out, weights,
                        shared_out, gate, gate_stride, used, inject,
                        inject_parts, gamma, xn, xn_q8, hidden, eps, inject_w,
                        inject_out);
-    return true;
+  };
+  const bool two = hidden <= 2 * 4 * kThreads;
+  if (gamma != nullptr) {
+    if (two)
+      launch(HcCombineMoeF16Kernel<float, true, 2>);
+    else
+      launch(HcCombineMoeF16Kernel<float, true, 3>);
+  } else {
+    if (two)
+      launch(HcCombineMoeF16Kernel<float, false, 2>);
+    else
+      launch(HcCombineMoeF16Kernel<float, false, 3>);
   }
-  const auto combine = gamma ? HcCombineMoeF16Kernel<float, true>
-                             : HcCombineMoeF16Kernel<float, false>;
-  hipLaunchKernelGGL(combine, dim3(n_tokens), dim3(kThreads), 0, stream,
-                     static_cast<float*>(res), expert_out, weights, shared_out,
-                     gate, gate_stride, used, inject, inject_parts, gamma, xn,
-                     xn_q8, hidden, eps, inject_w, inject_out);
   return true;
 }
 
@@ -8173,8 +8329,15 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
     constexpr int kBN = 128;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
                     static_cast<unsigned int>((m + kBM - 1) / kBM));
-    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
-                       dim3(kThreads), 0, stream, w, x_tiled, out, batch, m, k);
+    if (grid.y % 4 == 0) {
+      hipLaunchKernelGGL(
+          (W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2, false, 4>), grid,
+          dim3(kThreads), 0, stream, w, x_tiled, out, batch, m, k);
+    } else {
+      hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
+                         dim3(kThreads), 0, stream, w, x_tiled, out, batch, m,
+                         k);
+    }
   } else {
     constexpr int kBN = 64;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
@@ -8189,18 +8352,36 @@ std::size_t RoutedCompactRows(std::size_t slots, std::size_t n_experts) {
   return slots + (n_experts * (kRoutedTileTokens - 1));
 }
 
+void RoutedCompactClearing(const std::int32_t* ids, std::uint32_t* counts,
+                   std::int32_t* pad_bounds, std::int32_t* cursors,
+                   std::int32_t* rows_token, std::int32_t* rows_slot,
+                   std::uint32_t n_tokens, std::uint32_t k,
+                   std::uint32_t n_experts, bool clear_counts,
+                   hipStream_t stream) {
+  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
+  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
+                     counts, pad_bounds, cursors, rows_token, rows_slot,
+                     n_experts, clear_counts);
+  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
+                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
+                     static_cast<std::uint32_t>(slots), k, n_experts);
+}
+
 void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
                    std::uint32_t n_experts, hipStream_t stream) {
-  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
-  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
-                     counts, pad_bounds, cursors, rows_token, rows_slot,
-                     n_experts);
-  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
-                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
-                     static_cast<std::uint32_t>(slots), k, n_experts);
+  RoutedCompactClearing(ids, const_cast<std::uint32_t*>(counts), pad_bounds,
+                        cursors, rows_token, rows_slot, n_tokens, k, n_experts,
+                        false, stream);
+}
+
+void RoutedBuildTiles(const std::uint32_t* counts, std::int32_t* tiles,
+                      std::uint32_t n_experts, const RoutedTileLayout& layout,
+                      hipStream_t stream) {
+  hipLaunchKernelGGL(RoutedBuildTilesKernel, dim3(1), dim3(1024), 0, stream,
+                     counts, tiles, n_experts, layout);
 }
 
 template<int BN>
@@ -8245,7 +8426,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
         return true;
       }
     case WeightType::kQ8_0:
-      if constexpr (BN > 64) {
+      if constexpr (BN > 192) {
         return false;
       } else {
         hipLaunchKernelGGL(
@@ -8255,7 +8436,7 @@ bool LaunchRoutedF16(const void* w, WeightType type, const __half* x,
         return true;
       }
     case WeightType::kQ5_K:
-      if constexpr (BN > 48) {
+      if constexpr (BN > 192) {
         return false;
       } else {
         hipLaunchKernelGGL(
@@ -10755,26 +10936,27 @@ void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
 // operands give about 6e-4 relative error against the exact recurrence.
 constexpr int kGd = 128;
 constexpr int kGkh = 16;
-constexpr int kGh = 48;
+constexpr int kGhMax = 48;
 constexpr int kGc = 64;
-constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;  // 10240 channels
 
 constexpr std::size_t GdnChunkScratchBytes(std::size_t n_tokens) {
   const std::size_t chunks = n_tokens / kGc;
   return chunks * (std::size_t{kGkh} * 3 * kGc * kGd * 2 +  // K, Q, K^T
                    std::size_t{kGkh} * 2 * kGc * kGc * 2 +  // KK, QK
-                   std::size_t{kGh} * 2 * kGc * kGc * 2 +   // X, M
-                   std::size_t{kGh} * 2 * kGc * 4);         // G, w
+                   std::size_t{kGhMax} * 2 * kGc * kGc * 2 +   // X, M
+                   std::size_t{kGhMax} * 2 * kGc * 4);         // G, w
 }
 
 std::size_t GdnChunkScratchBytesFor(std::size_t n_tokens) {
   return GdnChunkScratchBytes(n_tokens);
 }
 
+template<int kGh>
 __global__ __launch_bounds__(256) void GdnChunkNormKernel(
     const __half* __restrict__ conv, float eps, __half* __restrict__ khat,
     __half* __restrict__ khat_t, __half* __restrict__ qhat,
     __half* __restrict__ kkmat, __half* __restrict__ qkmat) {
+  constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;
   __shared__ __attribute__((aligned(16))) __half tile[kGc][kGd + 8];
   __shared__ __attribute__((aligned(16))) __half qtile[kGc][kGd + 8];
   __shared__ float s_scale[kGc][2];
@@ -10865,11 +11047,13 @@ __global__ __launch_bounds__(256) void GdnChunkNormKernel(
 }
 
 // P1
+template<int kGh>
 __global__ __launch_bounds__(256) void GdnChunkPrepKernel(
     const __half* __restrict__ kkmat, const __half* __restrict__ qkmat,
     const float* __restrict__ ab, __half* __restrict__ xmat,
     __half* __restrict__ mmat, float* __restrict__ gvec,
     float* __restrict__ wvec) {
+  constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;
   __shared__ float s_a[kGc][kGc + 1];
   __shared__ float s_y[kGc][kGc + 1];
   __shared__ float s_lg[kGc];
@@ -10986,13 +11170,14 @@ __global__ __launch_bounds__(256) void GdnChunkPrepKernel(
 }
 
 // P2
-template<int JG>
+template<int JG, int kGh>
 __global__ __launch_bounds__(256) void GdnChunkScanKernel(
     const __half* __restrict__ conv, const __half* __restrict__ khat,
     const __half* __restrict__ khat_t, const __half* __restrict__ qhat,
     const __half* __restrict__ xmat, const __half* __restrict__ mmat,
     const float* __restrict__ gvec, const float* __restrict__ wvec,
     float* __restrict__ state, __half* __restrict__ raw, int n_chunks) {
+  constexpr int kGch = 2 * kGkh * kGd + kGh * kGd;
   static_assert(JG == 32 || JG == 64 || JG == 128);
   constexpr int kJT = JG / 16;   // row tiles
   constexpr int kJTH = kJT / 2;  // row tiles per wave in steps 1-4
@@ -11245,7 +11430,7 @@ void GatedDeltaNet(
   const unsigned waves = kThreads / 32;
   const bool chunked =
       conv_half && row_split && d == kGdnDim && k_heads == kGkh &&
-      v_heads == kGh && n_tokens % kGc == 0 &&
+      (v_heads == 48 || v_heads == 32) && n_tokens % kGc == 0 &&
       state_snapshots.rows[0] == nullptr && checkpoint.state == nullptr &&
       chunk_scratch != nullptr &&
       chunk_scratch_bytes >= GdnChunkScratchBytes(n_tokens);
@@ -11268,28 +11453,36 @@ void GatedDeltaNet(
     auto* qkmat = reinterpret_cast<__half*>(
         take(chunks * kGkh * kGc * kGc * sizeof(__half)));
     auto* xmat = reinterpret_cast<__half*>(
-        take(chunks * kGh * kGc * kGc * sizeof(__half)));
+        take(chunks * v_heads * kGc * kGc * sizeof(__half)));
     auto* mmat = reinterpret_cast<__half*>(
-        take(chunks * kGh * kGc * kGc * sizeof(__half)));
+        take(chunks * v_heads * kGc * kGc * sizeof(__half)));
     auto* gvec =
-        reinterpret_cast<float*>(take(chunks * kGh * kGc * sizeof(float)));
+        reinterpret_cast<float*>(take(chunks * v_heads * kGc * sizeof(float)));
     auto* wvec =
-        reinterpret_cast<float*>(take(chunks * kGh * kGc * sizeof(float)));
+        reinterpret_cast<float*>(take(chunks * v_heads * kGc * sizeof(float)));
     hipLaunchKernelGGL(
         GdnPrepAbKernel,
         dim3(Blocks(static_cast<std::size_t>(n_tokens) * v_heads)),
         dim3(kThreads), 0, stream, alpha_beta, a, dt, kn,
         static_cast<std::size_t>(n_tokens) * v_heads, v_heads);
-    hipLaunchKernelGGL(GdnChunkNormKernel, dim3(kGkh, chunks), dim3(256), 0,
-                       stream, reinterpret_cast<const __half*>(conv_scratch),
-                       eps, khat, khat_t, qhat, kkmat, qkmat);
-    hipLaunchKernelGGL(GdnChunkPrepKernel, dim3(kGh, chunks), dim3(256), 0,
-                       stream, kkmat, qkmat, kn, xmat, mmat, gvec, wvec);
-    hipLaunchKernelGGL((GdnChunkScanKernel<64>), dim3(kGh, kGd / 64), dim3(256),
-                       0, stream, reinterpret_cast<const __half*>(conv_scratch),
-                       khat, khat_t, qhat, xmat, mmat, gvec, wvec, state,
-                       reinterpret_cast<__half*>(raw),
-                       static_cast<int>(chunks));
+    const auto launch_chunked = [&](auto heads) {
+      constexpr int kV = decltype(heads)::value;
+      hipLaunchKernelGGL(GdnChunkNormKernel<kV>, dim3(kGkh, chunks), dim3(256), 0,
+                         stream, reinterpret_cast<const __half*>(conv_scratch),
+                         eps, khat, khat_t, qhat, kkmat, qkmat);
+      hipLaunchKernelGGL(GdnChunkPrepKernel<kV>, dim3(kV, chunks), dim3(256), 0,
+                         stream, kkmat, qkmat, kn, xmat, mmat, gvec, wvec);
+      hipLaunchKernelGGL((GdnChunkScanKernel<64, kV>), dim3(kV, kGd / 64),
+                         dim3(256), 0, stream,
+                         reinterpret_cast<const __half*>(conv_scratch), khat,
+                         khat_t, qhat, xmat, mmat, gvec, wvec, state,
+                         reinterpret_cast<__half*>(raw), static_cast<int>(chunks));
+    };
+    if (v_heads == 48) {
+      launch_chunked(std::integral_constant<int, 48>{});
+    } else {
+      launch_chunked(std::integral_constant<int, 32>{});
+    }
   } else if (row_split && d == kGdnDim && state_snapshots.rows[0] == nullptr) {
     if (conv_half) {
       hipLaunchKernelGGL(GdnPrepKqKernel<true>, dim3(k_heads, n_tokens),
@@ -11791,14 +11984,15 @@ bool WmmaCausalAttention(const float* q, const float* gate,
     const dim3 grid(
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
         kWmmaKvHeads);
-    const auto launch_sparse = [&](auto query_heads) {
+    const auto launch_sparse = [&](auto query_heads, auto wide_split) {
       constexpr std::uint32_t kLaunchHeads = decltype(query_heads)::value;
+      constexpr bool kTwoBank = decltype(wide_split)::value;
       // At deep sparse windows, staging the current V before fetching the
       // next one shortens their overlapping register lifetimes.
       if (start_pos >= 65536) {
         hipLaunchKernelGGL(
             (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true,
-                                       kLaunchHeads>),
+                                       kLaunchHeads, kTwoBank>),
             grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
             mask_words, out, start_pos, n_tokens, first_group
   #if GUFO_ATTN_PROBE
@@ -11809,7 +12003,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
       } else {
         hipLaunchKernelGGL(
             (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
-                                       kLaunchHeads>),
+                                       kLaunchHeads, kTwoBank>),
             grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
             mask_words, out, start_pos, n_tokens, first_group
   #if GUFO_ATTN_PROBE
@@ -11819,10 +12013,22 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         );
       }
     };
+    static const bool two_bank = [] {
+      const char* v = std::getenv("GUFO_TWO_BANK");
+      return v != nullptr && v[0] == '1';
+    }();
+    const auto launch_split = [&](auto query_heads) {
+      if (two_bank) {
+        launch_sparse(query_heads, std::true_type{});
+      } else {
+        launch_sparse(query_heads, std::false_type{});
+      }
+    };
     if (small_heads) {
-      launch_sparse(std::integral_constant<std::uint32_t, kWmmaSmallQueryHeads>{});
+      launch_split(
+          std::integral_constant<std::uint32_t, kWmmaSmallQueryHeads>{});
     } else {
-      launch_sparse(std::integral_constant<std::uint32_t, kWmmaQueryHeads>{});
+      launch_split(std::integral_constant<std::uint32_t, kWmmaQueryHeads>{});
     }
 #if GUFO_ATTN_PROBE
     if (dbg_live) {
@@ -11936,14 +12142,23 @@ void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
   }
 }
 
-void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
-                  std::uint32_t n_tokens, std::uint32_t n_experts,
-                  std::uint32_t k, hipStream_t stream) {
-  (void)GuardedMemsetAsync(GUFO_SITE, counts, 0,
-                           n_experts * sizeof(std::uint32_t), stream);
+void ExpertCountsReusing(const std::int32_t* ids, std::uint32_t* counts,
+                         std::uint32_t n_tokens, std::uint32_t n_experts,
+                         std::uint32_t k, bool counts_clean,
+                         hipStream_t stream) {
+  if (!counts_clean) {
+    (void)GuardedMemsetAsync(GUFO_SITE, counts, 0,
+                             n_experts * sizeof(std::uint32_t), stream);
+  }
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
   hipLaunchKernelGGL(ExpertCountsKernel, dim3(Blocks(slots)), dim3(kThreads), 0,
                      stream, ids, counts, slots);
+}
+
+void ExpertCounts(const std::int32_t* ids, std::uint32_t* counts,
+                  std::uint32_t n_tokens, std::uint32_t n_experts,
+                  std::uint32_t k, hipStream_t stream) {
+  ExpertCountsReusing(ids, counts, n_tokens, n_experts, k, false, stream);
 }
 
 __global__ void NanScanKernel(const unsigned int* words, std::size_t count,
