@@ -358,6 +358,73 @@ int main(int argc, char** argv) try {
         CheckHip(hipFree(p), "hipFree");
     }
   }
+  {
+    std::string error;
+    auto blas = q::BlasLt::Create(nullptr, &error);
+    if (!blas)
+      throw std::runtime_error(error);
+    const auto bf16 = [](std::size_t count, std::uint32_t seed, float scale) {
+      std::vector<std::uint16_t> v(count);
+      for (auto& e : v) {
+        const float f =
+            scale *
+            static_cast<float>(static_cast<int>(Next(&seed) % 2001) - 1000) /
+            1000.0F;
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &f, 4);
+        e = static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >>
+                                       16);
+      }
+      return v;
+    };
+    const auto host = [](const float* d, std::size_t count) {
+      std::vector<float> h(count);
+      CheckHip(hipMemcpy(h.data(), d, count * 4, hipMemcpyDeviceToHost),
+               "hipMemcpy");
+      return h;
+    };
+    constexpr int kMaxN = 16640;
+    std::vector<int> ns;
+    for (int n = 1; n <= 64; ++n)
+      ns.push_back(n);
+    for (int n = 128; n <= kMaxN; n += 128)
+      ns.push_back(n);
+    std::uint32_t seed = 977U;
+    for (int i = 0; i < 160; ++i)
+      ns.push_back(1 + static_cast<int>(Next(&seed) % kMaxN));
+    for (const int m : {8192, 2048, 4096, 1024}) {
+      constexpr int k = 2048;
+      auto* w = Upload(bf16(std::size_t{static_cast<unsigned>(m)} * k, 61U + m, 0.05F));
+      auto* x = Upload(bf16(std::size_t{kMaxN} * k, 62U, 3.0F));
+      const std::size_t bytes = std::size_t{kMaxN} * m * sizeof(float);
+      auto* y_lib = static_cast<float*>(Zeros(bytes));
+      auto* y_own = static_cast<float*>(Zeros(bytes));
+      int routed = 0;
+      int differ = 0;
+      for (const int n : ns) {
+        if (!blas->UsesOwnKernel(HIP_R_16BF, m, n, k, &error))
+          continue;
+        ++routed;
+        if (!blas->LibraryGemm(w, x, y_lib, HIP_R_16BF, m, n, k, &error))
+          throw std::runtime_error(error);
+        if (!blas->Gemm(w, x, y_own, HIP_R_16BF, m, n, k, &error))
+          throw std::runtime_error(error);
+        CheckHip(hipDeviceSynchronize(), "hipDeviceSynchronize");
+        const auto a = host(y_lib, std::size_t{static_cast<unsigned>(n)} * m);
+        const auto b = host(y_own, std::size_t{static_cast<unsigned>(n)} * m);
+        if (std::memcmp(a.data(), b.data(), a.size() * 4) != 0) {
+          if (++differ <= 10)
+            std::printf("ple m %d n %d DIFF\n", m, n);
+        }
+      }
+      std::printf("ple m %d k %d: %d of %zu sampled n take the own kernel, "
+                  "bitwise differ at %d\n",
+                  m, k, routed, ns.size(), differ);
+      for (void* p : {static_cast<void*>(w), static_cast<void*>(x),
+                      static_cast<void*>(y_lib), static_cast<void*>(y_own)})
+        CheckHip(hipFree(p), "hipFree");
+    }
+  }
   return 0;
 } catch (const std::exception& e) {
   std::fprintf(stderr, "dense_gemm_bench: %s\n", e.what());
