@@ -2858,8 +2858,9 @@ bool Executor::InjectFusable(const DeviceMixer& m,
                       c.hidden_size <= model_->max_half_cols();
   const bool half_mixer =
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
-  return n_tokens >= 96 && extras && c.hc_count == 4 && c.hidden_size == 2560 &&
-         c.hc_low_rank == 320 && (m.up.type == GgmlType::kQ8_0 || half_mixer) &&
+  return n_tokens >= 96 && extras && c.hc_count == 4 &&
+         c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
+         (m.up.type == GgmlType::kQ8_0 || half_mixer) &&
          m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank &&
          !m.inject.empty() && m.inject.type == GgmlType::kF32;
 }
@@ -3015,7 +3016,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
   const bool fused_projection =
       xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
-      c.hidden_size == 2560 && c.hc_low_rank == 320 &&
+      c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
       (m.up.type == GgmlType::kQ8_0 || half_mixer) && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection && half_mixer) {
@@ -3034,7 +3035,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
     // The up projection writes x_half; keep its input in the gate buffer.
     if (!HcDownF16Gemm(m.down.data, s_.xn_q8t,
                        reinterpret_cast<__half*>(s_.hc_gate), n_tokens,
-                       stream_)) {
+                       c.hc_low_rank, c.HcDim(), stream_)) {
       AssignError(error_msg, "fused HC down projection failed");
       return false;
     }
@@ -4350,6 +4351,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                              l.ffn_gate_exps.type == GgmlType::kIQ4_XS) &&
                             l.ffn_up_exps.type == l.ffn_gate_exps.type &&
                             (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
+                             l.ffn_down_exps.type == GgmlType::kQ5_K ||
                              l.ffn_down_exps.type == GgmlType::kQ8_0 ||
                              l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
                             c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
@@ -4444,6 +4446,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const WeightType down_type =
         l.ffn_down_exps.type == GgmlType::kQ8_0     ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kIQ4_NL ? WeightType::kIQ4_NL
+        : l.ffn_down_exps.type == GgmlType::kQ5_K   ? WeightType::kQ5_K
                                                     : WeightType::kQ5_1;
     // Larger down tiles amortize weight decoding. Reuse the 64-token map
     // when it has no more padded rows than the 48-token map.

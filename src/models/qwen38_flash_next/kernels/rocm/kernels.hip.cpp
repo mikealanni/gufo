@@ -8118,13 +8118,25 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
 }
 
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
-                   std::uint32_t n_tokens, hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr)
+                   std::uint32_t n_tokens, std::uint32_t rank, std::uint32_t k,
+                   hipStream_t stream) {
+  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+      k % 32 != 0)
     return false;
-  hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true, 5>),
-                     dim3((n_tokens + 127) / 128, 5), dim3(kThreads), 0, stream,
-                     w, x_tiled, out, n_tokens, 320, 10240);
-  return true;
+  const dim3 grid((n_tokens + 127) / 128, rank / 64);
+  if (rank == 320) {
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true, 5>),
+                       grid, dim3(kThreads), 0, stream, w, x_tiled, out,
+                       n_tokens, rank, k);
+    return true;
+  }
+  if (rank == 256) {
+    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<64, 128, 4, 2, 4, true, 4>),
+                       grid, dim3(kThreads), 0, stream, w, x_tiled, out,
+                       n_tokens, rank, k);
+    return true;
+  }
+  return false;
 }
 
 bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
@@ -9343,7 +9355,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
                   bool half_weights) {
-  if (n_tokens < 96 || hidden != 2560 || rank != 320 || up == nullptr ||
+  if (n_tokens < 96 || hidden % 64 != 0 || rank % 64 != 0 || up == nullptr ||
       low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {
