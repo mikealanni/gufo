@@ -426,6 +426,128 @@ __global__ void AttentionKernel(const float* q, const __half* k_cache,
       acc / l;
 }
 
+constexpr std::uint32_t kSparseBlock = 64;
+constexpr std::uint32_t kSparseSink = 2;
+constexpr std::uint32_t kSparseLocal = 32;
+constexpr std::uint32_t kSelectMaxBlocks = 4608;
+
+// Decode block selection, one block per (kv head, token): slots[0] is the
+// count, then the block numbers: two sink blocks, the 32 blocks before the
+// query's block plus its own, and the `top` older blocks with the best Quest
+// bound (per dimension the largest product over the query heads of the group).
+// Exact while no more than `top` older blocks exist.
+__global__ __launch_bounds__(1024) void SparseSelectKernel(
+    const float* __restrict__ q, const __half* __restrict__ kmm,
+    const std::uint32_t* __restrict__ start_pos, std::uint32_t heads,
+    std::uint32_t kv_heads, std::uint32_t nblk, std::uint32_t top,
+    std::int32_t* __restrict__ list) {
+  __shared__ float q_s[8 * 128];
+  __shared__ std::uint32_t key_s[kSelectMaxBlocks];
+  __shared__ std::uint32_t count_s;
+  __shared__ std::uint32_t cursor_s;
+  __shared__ std::uint32_t base_s;
+  const std::uint32_t group = heads / kv_heads;
+  const std::uint32_t kv_head = blockIdx.x;
+  const std::uint32_t pos = *start_pos + blockIdx.y;
+  const std::uint32_t pb = pos / kSparseBlock;
+  const std::uint32_t ls = pb >= kSparseLocal ? pb - kSparseLocal : 0;
+  const std::uint32_t sink_end = min(kSparseSink, ls);
+  const std::uint32_t ncand = ls - sink_end;
+  std::int32_t* out =
+      list + (static_cast<std::size_t>(blockIdx.y) * kv_heads + kv_head) *
+                 kDecodeMaxSlots;
+  const std::uint32_t tid = threadIdx.x;
+  std::uint32_t n = 1;
+  if (tid == 0) {
+    for (std::uint32_t b = 0; b < sink_end; ++b)
+      out[n++] = static_cast<std::int32_t>(b);
+    for (std::uint32_t b = ls; b <= pb; ++b)
+      out[n++] = static_cast<std::int32_t>(b);
+    cursor_s = n;
+    base_s = n;
+  }
+  if (ncand <= top) {
+    __syncthreads();
+    if (tid == 0) {
+      std::uint32_t c = cursor_s;
+      for (std::uint32_t b = sink_end; b < ls; ++b)
+        out[c++] = static_cast<std::int32_t>(b);
+      out[0] = static_cast<std::int32_t>(c - 1);
+    }
+    return;
+  }
+  for (std::uint32_t i = tid; i < group * 128; i += blockDim.x) {
+    q_s[i] =
+        q[(static_cast<std::size_t>(blockIdx.y) * heads + kv_head * group) *
+              128 +
+          i];
+  }
+  __syncthreads();
+  const std::uint32_t lane = tid % 32;
+  const std::uint32_t wave = tid / 32;
+  for (std::uint32_t b = sink_end + wave; b < ls; b += blockDim.x / 32) {
+    const __half* row = kmm + (std::size_t{kv_head} * nblk + b) * 256;
+    float sum = 0.0F;
+    for (std::uint32_t dd = 0; dd < 4; ++dd) {
+      const std::uint32_t d = lane * 4 + dd;
+      const float hi = __half2float(row[d]);
+      const float lo = __half2float(row[128 + d]);
+      float best = -3.0e38F;
+      for (std::uint32_t h = 0; h < group; ++h) {
+        const float qv = q_s[h * 128 + d];
+        best = fmaxf(best, fmaxf(qv * hi, qv * lo));
+      }
+      sum += best;
+    }
+    for (int off = 16; off > 0; off >>= 1)
+      sum += __shfl_xor(sum, off, 32);
+    if (lane == 0) {
+      const std::uint32_t bits = __float_as_uint(sum);
+      key_s[b - sink_end] =
+          bits ^ ((bits >> 31) != 0 ? 0xffffffffU : 0x80000000U);
+    }
+  }
+  __syncthreads();
+  std::uint32_t lo_key = 0;
+  std::uint32_t hi_key = 0xffffffffU;
+  while (lo_key < hi_key) {
+    const std::uint32_t mid =
+        lo_key + (hi_key - lo_key) / 2 + ((hi_key - lo_key) & 1U);
+    if (tid == 0)
+      count_s = 0;
+    __syncthreads();
+    std::uint32_t c = 0;
+    for (std::uint32_t i = tid; i < ncand; i += blockDim.x)
+      c += key_s[i] >= mid ? 1U : 0U;
+    atomicAdd(&count_s, c);
+    __syncthreads();
+    if (count_s >= top)
+      lo_key = mid;
+    else
+      hi_key = mid - 1;
+    __syncthreads();
+  }
+  const std::uint32_t thr = lo_key;
+  __syncthreads();
+  for (std::uint32_t i = tid; i < ncand; i += blockDim.x) {
+    if (key_s[i] > thr) {
+      const std::uint32_t at = atomicAdd(&cursor_s, 1U);
+      out[at] = static_cast<std::int32_t>(sink_end + i);
+    }
+  }
+  __syncthreads();
+  for (std::uint32_t i = tid; i < ncand; i += blockDim.x) {
+    if (key_s[i] == thr) {
+      const std::uint32_t at = atomicAdd(&cursor_s, 1U);
+      if (at < base_s + top)
+        out[at] = static_cast<std::int32_t>(sink_end + i);
+    }
+  }
+  __syncthreads();
+  if (tid == 0)
+    out[0] = static_cast<std::int32_t>(min(cursor_s, base_s + top) - 1);
+}
+
 // One block per (kv head, key slice, token). Each wave owns one query head of
 // the GQA group; the block stages K/V tiles in LDS once for all of them. In the
 // score pass a lane owns a key (full dot product from LDS), in the PV pass a
@@ -433,13 +555,14 @@ __global__ void AttentionKernel(const float* q, const __half* k_cache,
 constexpr int kGqaTile = 64;
 constexpr int kGqaKPad = 130;  // halves per K row in LDS: odd word stride
 
+template<bool kSparse>
 __global__ void AttentionSliceKernel(const float* q, const __half* k_cache,
                                      const __half* v_cache, float* partial,
                                      const std::uint32_t* start_pos,
                                      std::uint32_t heads,
                                      std::uint32_t kv_heads, std::uint32_t d,
-                                     std::uint32_t window,
-                                     std::uint32_t splits) {
+                                     std::uint32_t window, std::uint32_t splits,
+                                     const std::int32_t* list) {
   __shared__ __half k_s[kGqaTile * kGqaKPad];
   __shared__ __half v_s[kGqaTile * 128];
   __shared__ float q_s[8 * 128];
@@ -454,9 +577,16 @@ __global__ void AttentionSliceKernel(const float* q, const __half* k_cache,
   const float scale = rsqrtf(static_cast<float>(d));
   const std::uint32_t first =
       (window > 0 && pos >= window) ? pos - window + 1 : 0;
-  const std::uint32_t chunk = (pos + 1 - first + splits - 1) / splits;
-  const std::uint32_t k0 = first + split * chunk;
-  const std::uint32_t k1 = min(pos + 1, k0 + chunk);
+  const std::int32_t* slots =
+      kSparse
+          ? list + (static_cast<std::size_t>(blockIdx.z) * kv_heads + kv_head) *
+                       kDecodeMaxSlots
+          : nullptr;
+  const std::uint32_t span =
+      kSparse ? static_cast<std::uint32_t>(slots[0]) : pos + 1 - first;
+  const std::uint32_t chunk = (span + splits - 1) / splits;
+  const std::uint32_t k0 = (kSparse ? 0 : first) + split * chunk;
+  const std::uint32_t k1 = min((kSparse ? 0 : first) + span, k0 + chunk);
 
   for (std::uint32_t i = threadIdx.x; i < group * d; i += blockDim.x) {
     q_s[i] =
@@ -466,9 +596,12 @@ __global__ void AttentionSliceKernel(const float* q, const __half* k_cache,
   float m = kNegInf;
   float l = 0.0F;
   float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-  for (std::uint32_t tile = k0; tile < k1; tile += kGqaTile) {
+  for (std::uint32_t t = k0; t < k1; t += kSparse ? 1U : kGqaTile) {
+    const std::uint32_t tile =
+        kSparse ? static_cast<std::uint32_t>(slots[1 + t]) * kGqaTile : t;
     const std::uint32_t cnt =
-        min(static_cast<std::uint32_t>(kGqaTile), k1 - tile);
+        kSparse ? min(static_cast<std::uint32_t>(kGqaTile), pos + 1 - tile)
+                : min(static_cast<std::uint32_t>(kGqaTile), k1 - t);
     __syncthreads();
     for (std::uint32_t i = threadIdx.x; i < cnt * (d / 8); i += blockDim.x) {
       const std::uint32_t key = i / (d / 8);
@@ -676,9 +809,6 @@ constexpr int kWmmaPStride = kWmmaKeys + 8;
 // the softmax max and sum are in-register, the probabilities are already the
 // B operand of O^T = V^T P^T (after one lane swap), and no row statistics ever
 // cross lanes except one max per tile.
-constexpr std::uint32_t kSparseBlock = 64;
-constexpr std::uint32_t kSparseSink = 2;
-constexpr std::uint32_t kSparseLocal = 32;
 constexpr std::uint32_t kSparseList = 512;
 // Block scores live in the K and V LDS tiles (18,944 bytes).
 constexpr std::uint32_t kSparseMaxBlocks = 4608;
@@ -709,6 +839,8 @@ __global__ void PoolKeyBlocksKernel(const __half* __restrict__ k_cache,
   const std::uint32_t d = threadIdx.x;
   const std::size_t kv_row = static_cast<std::size_t>(kv_heads) * kWmmaHeadDim;
   const std::uint32_t key0 = block * kSparseBlock;
+  if (block >= nblk || key0 > last_key)
+    return;
   const std::uint32_t key1 = min(key0 + kSparseBlock - 1, last_key);
   float hi = -65504.0F;
   float lo = 65504.0F;
@@ -1607,7 +1739,8 @@ bool AttentionWmmaSparse(const __half* q, const __half* k_cache,
                          std::uint32_t kv_heads, std::uint32_t head_dim,
                          hipStream_t stream) {
   if (head_dim != kWmmaHeadDim || heads != kv_heads * kWmmaGroup ||
-      nblk > kSparseMaxBlocks || top_blocks + kSparseSink + kSparseLocal + 4 > kSparseList)
+      nblk > kSparseMaxBlocks ||
+      top_blocks + kSparseSink + kSparseLocal + 4 > kSparseList)
     return false;
   AttentionWmmaKernel<true>
       <<<dim3(kv_heads, (n_tokens + kWmmaTokens - 1) / kWmmaTokens),
@@ -1635,13 +1768,40 @@ void AttentionSplit(const float* q, const __half* k_cache,
                     std::uint32_t kv_heads, std::uint32_t head_dim,
                     std::uint32_t window, std::uint32_t splits,
                     hipStream_t stream) {
-  AttentionSliceKernel<<<dim3(kv_heads, splits, n_tokens),
-                         (heads / kv_heads) * 32, 0, stream>>>(
-      q, k_cache, v_cache, partial, start_pos, heads, kv_heads, head_dim,
-      window, splits);
+  AttentionSliceKernel<false>
+      <<<dim3(kv_heads, splits, n_tokens), (heads / kv_heads) * 32, 0,
+         stream>>>(q, k_cache, v_cache, partial, start_pos, heads, kv_heads,
+                   head_dim, window, splits, nullptr);
   AttentionMergeKernel<<<dim3(heads, n_tokens), kAttnBlock, 0, stream>>>(
       partial, sinks, out, static_cast<unsigned char*>(out_q8), heads, head_dim,
       splits);
+}
+
+void AttentionSplitSparse(const float* q, const __half* k_cache,
+                          const __half* v_cache, const __half* kmm,
+                          std::uint32_t nblk, std::uint32_t top_blocks,
+                          std::int32_t* list, const float* sinks, float* out,
+                          void* out_q8, float* partial, std::uint32_t n_tokens,
+                          const std::uint32_t* start_pos, std::uint32_t heads,
+                          std::uint32_t kv_heads, std::uint32_t head_dim,
+                          std::uint32_t splits, hipStream_t stream) {
+  SparseSelectKernel<<<dim3(kv_heads, n_tokens), 1024, 0, stream>>>(
+      q, kmm, start_pos, heads, kv_heads, nblk, top_blocks, list);
+  AttentionSliceKernel<true>
+      <<<dim3(kv_heads, splits, n_tokens), (heads / kv_heads) * 32, 0,
+         stream>>>(q, k_cache, v_cache, partial, start_pos, heads, kv_heads,
+                   head_dim, 0, splits, list);
+  AttentionMergeKernel<<<dim3(heads, n_tokens), kAttnBlock, 0, stream>>>(
+      partial, sinks, out, static_cast<unsigned char*>(out_q8), heads, head_dim,
+      splits);
+}
+
+void PoolKeyBlocksDecode(const __half* k_cache, __half* kmm,
+                         const std::uint32_t* start_pos, std::uint32_t n_tokens,
+                         std::uint32_t kv_heads, std::uint32_t nblk,
+                         hipStream_t stream) {
+  PoolKeyBlocksKernel<<<dim3(2, kv_heads), kWmmaHeadDim, 0, stream>>>(
+      k_cache, kmm, start_pos, n_tokens, kv_heads, nblk);
 }
 
 void CaptureTapRows(const float* src, float* dst, std::uint32_t rows,

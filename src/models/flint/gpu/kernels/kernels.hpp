@@ -85,6 +85,29 @@ bool AttentionWmmaSparse(const __half* q, const __half* k_cache,
                          std::uint32_t kv_heads, std::uint32_t head_dim,
                          hipStream_t stream);
 
+constexpr std::uint32_t kDecodeMaxSlots = 456;
+
+/// Decode attention (1..8 tokens) over a block-sparse key set of the global
+/// layers: a selection kernel writes, per (token, kv head), the block list
+/// (two sink blocks, the 32 before the query and its own, and the `top_blocks`
+/// older blocks with the best Quest bound), then split-K attention reads only
+/// those. `list` holds n_tokens * kv_heads * kDecodeMaxSlots entries. Exact
+/// while no more than `top_blocks` older blocks exist. Graph-capturable.
+void AttentionSplitSparse(const float* q, const __half* k_cache,
+                          const __half* v_cache, const __half* kmm,
+                          std::uint32_t nblk, std::uint32_t top_blocks,
+                          std::int32_t* list, const float* sinks, float* out,
+                          void* out_q8, float* partial, std::uint32_t n_tokens,
+                          const std::uint32_t* start_pos, std::uint32_t heads,
+                          std::uint32_t kv_heads, std::uint32_t head_dim,
+                          std::uint32_t splits, hipStream_t stream);
+
+/// PoolKeyBlocks for decode widths, with the grid independent of the position.
+void PoolKeyBlocksDecode(const __half* k_cache, __half* kmm,
+                         const std::uint32_t* start_pos, std::uint32_t n_tokens,
+                         std::uint32_t kv_heads, std::uint32_t nblk,
+                         hipStream_t stream);
+
 /// Recomputes the pooled key bounds of every 64-key block that positions
 /// [start, start + n_tokens) touch. `start_host` mirrors *start_pos.
 void PoolKeyBlocks(const __half* k_cache, __half* kmm,
