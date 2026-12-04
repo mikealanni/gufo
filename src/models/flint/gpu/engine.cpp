@@ -32,7 +32,8 @@ constexpr float kShexpNpuScale = 64.0F;
 // combine multiplies it back.
 constexpr float kRoutedActScale = 64.0F;
 // Global layers before this one stay exact: sparse attention there costs the
-// most quality (KL 0.04-0.05 per group of early layers against 0.014 for 25-48).
+// most quality (KL 0.04-0.05 per group of early layers against 0.014 for
+// 25-48).
 constexpr std::uint32_t kSparseFirstLayer = 25;
 constexpr std::uint32_t kSparseSinkBlocks = 2;
 constexpr std::uint32_t kSparseLocalBlocks = 32;
@@ -40,7 +41,8 @@ constexpr std::uint32_t kVecExpertRows = 32;
 constexpr std::uint32_t kMaxTopK = 16;
 constexpr std::uint32_t kMaxExperts = 256;
 constexpr std::uint32_t kSwaSplits = 8;
-constexpr std::uint32_t kGlobalSplits = 32;
+constexpr std::uint32_t kGlobalSplits = 64;
+constexpr std::uint32_t kSparseDecodeSplits = 32;
 constexpr std::uint32_t kQ8MaxK = 6144;
 // The W8A8 kernel mis-computes the stacked Q/K/V matrix; it takes mmq.
 constexpr std::uint32_t kStackedQkvRows = 5120;
@@ -365,6 +367,7 @@ struct Session::Impl {
   DeviceBuffer<float> gate_e, up_e, down_e, sh_gate, sh_up, sh_out;
   DeviceBuffer<float> expert_scale, shared_scale, shared_const, expert_const;
   DeviceBuffer<float> dense_gate, dense_up, last, d_logits, attn_part;
+  DeviceBuffer<std::int32_t> dec_list;
   DeviceBuffer<float> dflash_capture;
   std::unique_ptr<hip::QwenDFlashGpuExecutor> dflash;
   std::uint32_t dflash_capture_rows{0};
@@ -574,7 +577,9 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
        last.Allocate(c.hidden_size) &&
        d_logits.Allocate(std::size_t{Session::kMaxVerifyRows} * c.vocab_size) &&
        attn_part.Allocate(std::size_t{kVecBatch} * c.num_heads * kGlobalSplits *
-                          (c.head_dim + 2));
+                          (c.head_dim + 2)) &&
+       dec_list.Allocate(std::size_t{kVecBatch} * c.num_kv *
+                         rocm::kDecodeMaxSlots);
   const std::size_t q8_bytes = qfn_mmq_q8_1_bytes(kVecBatch, kQ8MaxK);
   const std::size_t tiled_bytes =
       qwen38_flash_next::rocm::Q8TiledBytes(tile, kQ8MaxK);
@@ -1269,6 +1274,18 @@ bool Session::Impl::AttnCore(std::uint32_t il, std::uint32_t n, bool prune,
                    c.HasRope(il), stream, vec ? nullptr : q_half.get());
   const std::uint32_t chunk_start =
       static_cast<std::uint32_t>(position) + (bank != 0 ? chunk_first : 0U);
+  static const long kDecodeLoEnv = [] {
+    const char* e = std::getenv("FLINT_DECODE_SPARSE_LO");
+    return e != nullptr ? std::atol(e) : -1L;
+  }();
+  const std::uint32_t decode_lo =
+      kDecodeLoEnv >= 0 ? static_cast<std::uint32_t>(kDecodeLoEnv) : sparse_lo;
+  const bool decode_sparse =
+      sparse && vec && !c.IsSwa(il) && il >= decode_lo && il <= sparse_hi;
+  if (decode_sparse) {
+    rocm::PoolKeyBlocksDecode(k_cache[il].get(), kmm[il].get(), cpos, n,
+                              c.num_kv, sparse_nblk, stream);
+  }
   if (sparse && !vec && !c.IsSwa(il)) {
     rocm::PoolKeyBlocks(k_cache[il].get(), kmm[il].get(), cpos, chunk_start, n,
                         c.num_kv, sparse_nblk, stream);
@@ -1283,11 +1300,20 @@ bool Session::Impl::AttnCore(std::uint32_t il, std::uint32_t n, bool prune,
   if (vec) {
     // Only Q8_0 projections read the Q8_1 rows; other types need floats.
     const bool q8_out = L.attn_output.type == GgmlType::kQ8_0;
-    rocm::AttentionSplit(q.get(), k_cache[il].get(), v_cache[il].get(),
-                         static_cast<const float*>(L.attn_sinks.data),
-                         attn.get(), q8_out ? q8_b : nullptr, attn_part.get(),
-                         n, cpos, c.num_heads, c.num_kv, c.head_dim, window,
-                         window > 0 ? kSwaSplits : kGlobalSplits, stream);
+    if (decode_sparse) {
+      rocm::AttentionSplitSparse(
+          q.get(), k_cache[il].get(), v_cache[il].get(), kmm[il].get(),
+          sparse_nblk, sparse_top, dec_list.get(),
+          static_cast<const float*>(L.attn_sinks.data), attn.get(),
+          q8_out ? q8_b : nullptr, attn_part.get(), n, cpos, c.num_heads,
+          c.num_kv, c.head_dim, kSparseDecodeSplits, stream);
+    } else {
+      rocm::AttentionSplit(q.get(), k_cache[il].get(), v_cache[il].get(),
+                           static_cast<const float*>(L.attn_sinks.data),
+                           attn.get(), q8_out ? q8_b : nullptr, attn_part.get(),
+                           n, cpos, c.num_heads, c.num_kv, c.head_dim, window,
+                           window > 0 ? kSwaSplits : kGlobalSplits, stream);
+    }
     ao.q = q8_out ? q8_b : nullptr;
     cn->ao_q8 = q8_out;
   } else {

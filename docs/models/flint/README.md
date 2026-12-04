@@ -52,6 +52,7 @@ steps that got here are in [PREFILL.md](PREFILL.md).
 | --- | --- |
 | `FLINT_PROFILE=1` | Per-stage GPU timing for prefill and decode |
 | `FLINT_SPARSE_ATTN=1` | Block-sparse attention on the global layers; approximate, exact below about 19k tokens, works to 4,608 blocks (about 295k tokens); see Quality |
+| `FLINT_DECODE_SPARSE_LO=N` | First global layer whose decode attention is block-sparse (default 25, the sparse prefill range; 0 for all global layers). Needs `FLINT_SPARSE_ATTN=1`; exact while the context has no more than 256 older blocks (about 19k tokens). Plain decode at 150k tokens: 27.5 tok/s exact, 36.7 with 25, 51.4 with 0 |
 | `FLINT_SPARSE_TOPK=N` | Older 64-key blocks kept per 16-token group (default 256, at most 400) |
 | `GUFO_NPU_DIR=<repo>/tools/npu` | Use the NPU (shared-expert gate/up, and QKV for banks of 3,000+ tokens); needs the fabric clock held and a binary named `gufo*` |
 | `FLINT_NPU_SHEXP_LAYERS=lo,hi` | Layers whose shared expert runs on the NPU (default all; `38,48` is about 5% slower but near-lossless on prompts that are sensitive to the roughly 1% NPU error) |
