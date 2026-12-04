@@ -4636,7 +4636,8 @@ constexpr std::uint32_t kWmmaMemberShift = 28;
 /// four selections overlap far less than 32 (measured at 16k depth: 846
 /// versus 2,478 selected blocks against 512 per query).
 template<std::uint32_t kQueryRows, std::uint32_t kKeys, bool kPackHeads,
-         bool kLateV = false, std::uint32_t kQHeads = kWmmaQueryHeads>
+         bool kLateV = false, std::uint32_t kQHeads = kWmmaQueryHeads,
+         bool kWideSplit = false>
 __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     const float* __restrict__ q, const float* __restrict__ gate,
     const __half* __restrict__ k_cache, const __half* __restrict__ v_cache,
@@ -4666,7 +4667,7 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
   // Sparse S tiles split their K sweep over every wave; the dense window
   // keeps its two-way order.
   constexpr std::uint32_t kKSplit =
-      (kPackHeads && 8 % kSTiles == 0) ? 8 / kSTiles : 2;
+      (kPackHeads && kWideSplit && 8 % kSTiles == 0) ? 8 / kSTiles : 2;
   constexpr std::uint32_t kKStepsPerWave = kWmmaKSteps / kKSplit;
   constexpr std::uint32_t kRows = kRowBlocks * 16;
   constexpr std::uint32_t kOTilesPerWave = (kRowBlocks * kWmmaKSteps) / 8;
@@ -11929,14 +11930,15 @@ bool WmmaCausalAttention(const float* q, const float* gate,
     const dim3 grid(
         (n_tokens + kPackedQueries - 1) / kPackedQueries - first_group,
         kWmmaKvHeads);
-    const auto launch_sparse = [&](auto query_heads) {
+    const auto launch_sparse = [&](auto query_heads, auto wide_split) {
       constexpr std::uint32_t kLaunchHeads = decltype(query_heads)::value;
+      constexpr bool kTwoBank = decltype(wide_split)::value;
       // At deep sparse windows, staging the current V before fetching the
       // next one shortens their overlapping register lifetimes.
       if (start_pos >= 65536) {
         hipLaunchKernelGGL(
             (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, true,
-                                       kLaunchHeads>),
+                                       kLaunchHeads, kTwoBank>),
             grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
             mask_words, out, start_pos, n_tokens, first_group
   #if GUFO_ATTN_PROBE
@@ -11947,7 +11949,7 @@ bool WmmaCausalAttention(const float* q, const float* gate,
       } else {
         hipLaunchKernelGGL(
             (WmmaCausalAttentionKernel<kPackedQueries, kWmmaKeys, true, false,
-                                       kLaunchHeads>),
+                                       kLaunchHeads, kTwoBank>),
             grid, dim3(kThreads), 0, stream, q, gate, k_cache, v_cache, mask,
             mask_words, out, start_pos, n_tokens, first_group
   #if GUFO_ATTN_PROBE
@@ -11957,10 +11959,22 @@ bool WmmaCausalAttention(const float* q, const float* gate,
         );
       }
     };
+    static const bool two_bank = [] {
+      const char* v = std::getenv("GUFO_TWO_BANK");
+      return v != nullptr && v[0] == '1';
+    }();
+    const auto launch_split = [&](auto query_heads) {
+      if (two_bank) {
+        launch_sparse(query_heads, std::true_type{});
+      } else {
+        launch_sparse(query_heads, std::false_type{});
+      }
+    };
     if (small_heads) {
-      launch_sparse(std::integral_constant<std::uint32_t, kWmmaSmallQueryHeads>{});
+      launch_split(
+          std::integral_constant<std::uint32_t, kWmmaSmallQueryHeads>{});
     } else {
-      launch_sparse(std::integral_constant<std::uint32_t, kWmmaQueryHeads>{});
+      launch_split(std::integral_constant<std::uint32_t, kWmmaQueryHeads>{});
     }
 #if GUFO_ATTN_PROBE
     if (dbg_live) {
