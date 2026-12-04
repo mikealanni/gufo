@@ -8243,8 +8243,15 @@ bool W8A8Gemm(const void* w, const void* x_tiled, float* out, std::size_t batch,
     constexpr int kBN = 128;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
                     static_cast<unsigned int>((m + kBM - 1) / kBM));
-    hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
-                       dim3(kThreads), 0, stream, w, x_tiled, out, batch, m, k);
+    if (grid.y % 4 == 0) {
+      hipLaunchKernelGGL(
+          (W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2, false, 4>), grid,
+          dim3(kThreads), 0, stream, w, x_tiled, out, batch, m, k);
+    } else {
+      hipLaunchKernelGGL((W8A8BlockedWmmaGEMMKernel<kBM, kBN, 2, 4, 2>), grid,
+                         dim3(kThreads), 0, stream, w, x_tiled, out, batch, m,
+                         k);
+    }
   } else {
     constexpr int kBN = 64;
     const dim3 grid(static_cast<unsigned int>((batch + kBN - 1) / kBN),
