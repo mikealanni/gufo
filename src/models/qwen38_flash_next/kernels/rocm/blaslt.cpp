@@ -178,7 +178,7 @@ bool BlasLt::Gemm(const void* weights, const void* input, float* out,
   // Every F16 projection of the hidden row (router, GDN alpha/beta at any
   // expert count): library plans are chosen per token count, so a row's
   // logits would depend on its pass width.
-  if (type == HIP_R_16F && k == 2560) {
+  if (type == HIP_R_16F && (k == 2560 || k == 2048)) {
     return UnquantizedF16Gemm(weights, static_cast<const __half*>(input), out,
                               n, m, k, stream_);
   }
