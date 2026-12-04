@@ -116,6 +116,7 @@ struct qfn_stack_pool : public ggml_hip_pool {
     size_t capacity = 0;
     size_t top = 0;
     std::vector<std::pair<char *, size_t>> live;
+    std::vector<char> overflow;
 
     explicit qfn_stack_pool(int device) : device(device) {}
 
@@ -127,10 +128,7 @@ struct qfn_stack_pool : public ggml_hip_pool {
         if (bytes <= capacity) return;
         /* Growing invalidates outstanding pointers, so it only happens while
          * nothing is live; the arena starts generous to keep that true. */
-        if (top != 0) {
-            fprintf(stderr, "qfn_stack_pool: arena exhausted with live allocations\n");
-            abort();
-        }
+        if (top != 0) return;
         (void)hipDeviceSynchronize();
         if (base) (void)hipFree(base);
         size_t next = capacity ? capacity : (size_t) 256 << 20;
@@ -143,9 +141,20 @@ struct qfn_stack_pool : public ggml_hip_pool {
         ggml_hip_set_device(device);
         const size_t aligned = (size + 255) & ~(size_t) 255;
         if (top + aligned > capacity) reserve(top + aligned);
+        if (top + aligned > capacity) {
+            /* Live allocations pin the arena; serve this one from its own
+             * block, released in the same LIFO order. */
+            char *block = nullptr;
+            HIP_CHECK(hipMalloc((void **) &block, aligned));
+            live.emplace_back(block, aligned);
+            overflow.push_back(1);
+            if (actual_size) *actual_size = aligned;
+            return block;
+        }
         char *ptr = base + top;
         top += aligned;
         live.emplace_back(ptr, aligned);
+        overflow.push_back(0);
         if (actual_size) *actual_size = aligned;
         return ptr;
     }
@@ -156,7 +165,13 @@ struct qfn_stack_pool : public ggml_hip_pool {
             fprintf(stderr, "qfn_stack_pool: non-LIFO free\n");
             abort();
         }
-        top -= live.back().second;
+        if (overflow.back()) {
+            (void)hipDeviceSynchronize();
+            (void)hipFree(live.back().first);
+        } else {
+            top -= live.back().second;
+        }
+        overflow.pop_back();
         live.pop_back();
     }
 };
