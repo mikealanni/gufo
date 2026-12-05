@@ -54,8 +54,8 @@ second NPU process. A command is treated as heavy when `p_yes` reaches
 `--judge-cutoff`.
 
 - **Model.** `~/run-gufo.sh` picks the judge from the loaded model: pplx for
-  `27b`, `35b`, `flint` and `inkling`; d1 for `flash-next`, `glm`, `glm-coder`
-  and `laguna`. An explicit `GUFO_JUDGE` overrides that. Both run on the general
+  `27b`, `35b`, `flint` and `inkling`; d1 for `qwen4-35b`, `flash-next`, `glm`,
+  `glm-coder` and `laguna`. An explicit `GUFO_JUDGE` overrides that. Both run on the general
   NPU engine (`gufo-judge`, built from `tools/npu/gen`). d1 (d1-2B, Q8_0) uses
   about 2.3 GB of RAM; pplx (Qwen3.5-4B, Q8_0) about 370 ms per request and 4.5 GB
   real RAM (measured as the drop in `MemAvailable`; NPU buffers do not show in
@@ -72,6 +72,37 @@ second NPU process. A command is treated as heavy when `p_yes` reaches
   on d1 (both light), while 34/38 and 11/13 labeled heavy commands still stop
   gufo respectively. Each false stop costs a gufo reload (about 70 s), so tune
   from `~/.gufo/jev-log/jev.sqlite3` before relying on it.
+
+## Small model
+
+With the d1 judge the same resident process also answers short chat requests, so
+opencode can send session titles to the NPU instead of the main model (which
+otherwise reasons for thousands of tokens on a title). The guard answers
+`POST /v1/chat/completions` itself when the body's `model` is `jev-small`; every
+other model id is proxied to gufo as before.
+
+- **One load.** The judge process holds a single d1 engine that serves both the
+  decision pass and chat, one GGUF read. The judge answers are bit-identical to
+  the decision-only engine (48 commands, no flips, about 150 ms each). Cost:
+  about 5.5 GB RSS and a 26 s start (the decision-only judge starts in 5.5 s).
+- **Parallel start.** The guard starts the judge next to gufo, so startup is the
+  longer of the two. Until the judge answers `READY` the guard uses its patterns
+  only. A `jev-small` request that arrives meanwhile waits up to 45 s for it
+  instead of failing over to the main model.
+- **Protocol.** A chat line is `\x01CHAT<TAB>max_new<TAB>role<TAB>text...`
+  (escaped like judge lines); the answer is `CHATOUT<TAB>tokens<TAB>ms<TAB>text`
+  or `CHATERR<TAB>reason`. Chat and judge lines share the pipe under one lock, so
+  a judge question can wait for a title that is generating (0.4 s).
+- **Limits.** At most 64 new tokens; each message is cut to 3,000 characters and
+  the whole prompt to 6,000. Output stops at the first newline, and the guard
+  returns the first non-empty line. Streaming and non-streaming are supported.
+  The pplx judge has no chat: the route answers `503`.
+- **Speed.** A title takes 0.3 to 1.1 s (d1-2B Q8_0 decode about 30 tok/s).
+- **Log.** `small model request: ...` and `small model answer in ...s: '<title>'`
+  in the guard log; `small model request waits for the judge to load` when it
+  arrives early.
+
+Point opencode at it with `small_model` (see [JEV-SETUP.md](JEV-SETUP.md)).
 
 ## Start-up check
 

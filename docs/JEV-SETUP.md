@@ -63,7 +63,7 @@ Run `python3 tools/jev/guard.py --help` for the full list on your version.
 | `GUFO_MODEL_PATH` | Weights file for that model. |
 | `GUFO_THINK=off` | Thinking is off for every request; clients cannot turn it back on. |
 | `GUFO_EFFORT` | Default reasoning effort (`low` if unset). |
-| `GUFO_JUDGE` | Decision model: `pplx` (default) or `d1`. |
+| `GUFO_JUDGE` | Decision model: `pplx` or `d1`. Only d1 also serves the `jev-small` chat route. |
 | `JUDGE_CUTOFF` | Overrides the judge cutoff. |
 
 ## 2. Install the opencode plugin
@@ -100,6 +100,27 @@ Point opencode at the guard in `~/.config/opencode/opencode.json`:
 ```
 
 The model key must match the id gufo serves (`curl :8900/v1/models`).
+
+### Titles on the NPU (small model)
+
+With the d1 judge, add a `jev-small` model to the same provider and set it as
+`small_model` so opencode sends session titles to the guard's NPU model:
+
+```json
+{
+  "small_model": "local-gufo/jev-small",
+  "provider": {
+    "local-gufo": {
+      "models": {
+        "jev-small": { "name": "jev-small d1-2B NPU (titles)", "limit": { "context": 3000, "output": 64 } }
+      }
+    }
+  }
+}
+```
+
+Restart opencode after changing it. The guard log shows `small model request`
+and `small model answer` for each title. See [JEV.md](JEV.md#small-model).
 
 ### Start opencode without a background service
 
