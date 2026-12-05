@@ -1545,15 +1545,18 @@ __global__ void NarrowKernel(const float* x, T* out, std::size_t count) {
 constexpr unsigned kSmallGemmRows = 4;
 template<WeightType type, unsigned tokens, bool grouped = false,
          bool kWhole = false>
-__global__ void SmallGemmKernel(const void* w, const float* x, float* out,
-                                std::uint32_t m, std::uint32_t k) {
+__device__ __forceinline__ void SmallGemmBody(std::uint32_t bx,
+                                              std::uint32_t by, const void* w,
+                                              const float* x, float* out,
+                                              std::uint32_t m,
+                                              std::uint32_t k) {
   if constexpr (grouped) {
-    x += std::size_t{blockIdx.y} * tokens * k;
-    out += std::size_t{blockIdx.y} * tokens * m;
+    x += std::size_t{by} * tokens * k;
+    out += std::size_t{by} * tokens * m;
   }
   const std::uint32_t lane = threadIdx.x % warpSize;
   const std::uint32_t row =
-      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+      bx * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= m) {
     return;
   }
@@ -1659,6 +1662,14 @@ __global__ void SmallGemmKernel(const void* w, const float* x, float* out,
   }
 }
 
+template<WeightType type, unsigned tokens, bool grouped = false,
+         bool kWhole = false>
+__global__ void SmallGemmKernel(const void* w, const float* x, float* out,
+                                std::uint32_t m, std::uint32_t k) {
+  SmallGemmBody<type, tokens, grouped, kWhole>(blockIdx.x, blockIdx.y, w, x,
+                                               out, m, k);
+}
+
 __global__ void PleGateKernel(const float* key_n, const float* query_n,
                               const float* value, float* gated,
                               std::uint32_t hidden, std::uint32_t streams) {
@@ -1739,10 +1750,10 @@ __global__ void PleInjectKernel(float* res, const float* gated,
 /// carries no block-wide reductions. One wave per (token, head) row.
 constexpr unsigned kGdnDim = 128;
 template<bool kBatch>
-__global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
-                              std::uint32_t n_rows, std::uint32_t k_heads,
-                              std::uint32_t channels, float eps,
-                              const GdnBatchItem* batch, std::uint32_t active) {
+__device__ __forceinline__ void GdnPrepBody(
+    std::uint32_t bx, const float* conv_out, float* qn, float* kn,
+    std::uint32_t n_rows, std::uint32_t k_heads, std::uint32_t channels,
+    float eps, const GdnBatchItem* batch, std::uint32_t active) {
   if constexpr (kBatch) {
     if ((active & (1U << blockIdx.z)) == 0)
       return;
@@ -1755,7 +1766,7 @@ __global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
   constexpr std::uint32_t d = kGdnDim;
   const std::uint32_t lane = threadIdx.x % warpSize;
   const std::uint32_t row =
-      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+      bx * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= n_rows) {
     return;
   }
@@ -1785,6 +1796,15 @@ __global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
     q_out[i] = qv[r] * qs;
     k_out[i] = kv[r] * ks;
   }
+}
+
+template<bool kBatch>
+__global__ void GdnPrepKernel(const float* conv_out, float* qn, float* kn,
+                              std::uint32_t n_rows, std::uint32_t k_heads,
+                              std::uint32_t channels, float eps,
+                              const GdnBatchItem* batch, std::uint32_t active) {
+  GdnPrepBody<kBatch>(blockIdx.x, conv_out, qn, kn, n_rows, k_heads, channels,
+                      eps, batch, active);
 }
 
 __device__ inline float4 LoadHalf4(const __half* p) {
@@ -2170,13 +2190,12 @@ __device__ __forceinline__ float GdnLastUpdate(float state, float decay,
 }
 
 template<bool kBatch>
-__global__ void GdnKernel(const float* conv_out, const float* qn,
-                          const float* kn, const float* alpha_beta,
-                          const float* a, const float* dt, float* state,
-                          float* raw, RollbackRows snapshots,
-                          std::uint32_t n_tokens, std::uint32_t k_heads,
-                          std::uint32_t v_heads, const GdnBatchItem* batch,
-                          std::uint32_t active, GdnCheckpoint checkpoint) {
+__device__ __forceinline__ void GdnBody(
+    std::uint32_t bx, std::uint32_t by, const float* conv_out, const float* qn,
+    const float* kn, const float* alpha_beta, const float* a, const float* dt,
+    float* state, float* raw, RollbackRows snapshots, std::uint32_t n_tokens,
+    std::uint32_t k_heads, std::uint32_t v_heads, const GdnBatchItem* batch,
+    std::uint32_t active, GdnCheckpoint checkpoint) {
   if constexpr (kBatch) {
     if ((active & (1U << blockIdx.z)) == 0)
       return;
@@ -2191,10 +2210,9 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   }
   constexpr std::uint32_t d = kGdnDim;
   constexpr std::uint32_t slice = d / kGdnLanes;
-  const std::uint32_t h = blockIdx.x;
+  const std::uint32_t h = bx;
   const std::uint32_t kh = h % k_heads;
-  const std::uint32_t j =
-      blockIdx.y * kGdnRowsPerBlock + threadIdx.x / kGdnLanes;
+  const std::uint32_t j = by + threadIdx.x / kGdnLanes;
   const std::uint32_t lane = threadIdx.x % kGdnLanes;
   const std::uint32_t i0 = lane * slice;
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
@@ -2290,6 +2308,19 @@ __global__ void GdnKernel(const float* conv_out, const float* qn,
   }
 }
 
+template<bool kBatch>
+__global__ void GdnKernel(const float* conv_out, const float* qn,
+                          const float* kn, const float* alpha_beta,
+                          const float* a, const float* dt, float* state,
+                          float* raw, RollbackRows snapshots,
+                          std::uint32_t n_tokens, std::uint32_t k_heads,
+                          std::uint32_t v_heads, const GdnBatchItem* batch,
+                          std::uint32_t active, GdnCheckpoint checkpoint) {
+  GdnBody<kBatch>(blockIdx.x, blockIdx.y * kGdnRowsPerBlock, conv_out, qn, kn,
+                  alpha_beta, a, dt, state, raw, snapshots, n_tokens, k_heads,
+                  v_heads, batch, active, checkpoint);
+}
+
 __global__ void RestoreGdnStateKernel(float* state, RollbackRows snapshots,
                                       std::uint32_t keep, std::uint32_t k_heads,
                                       std::uint32_t v_heads) {
@@ -2375,10 +2406,10 @@ __global__ void NpuDecodeStreamRowsKernel(
 }
 
 template<bool kBatch, bool kRawHalf = false>
-__global__ void GdnEpilogueKernel(
-    const void* raw_in, const float* z, std::uint32_t z_stride,
-    const float* norm_w, float* out, void* out_q8, __half* out_half,
-    std::uint32_t n_rows, std::uint32_t v_heads, float eps,
+__device__ __forceinline__ void GdnEpilogueBody(
+    std::uint32_t bx, const void* raw_in, const float* z,
+    std::uint32_t z_stride, const float* norm_w, float* out, void* out_q8,
+    __half* out_half, std::uint32_t n_rows, std::uint32_t v_heads, float eps,
     const GdnBatchItem* batch, std::uint32_t active, void* out_q8_1,
     std::uint32_t out_half_stride = 0,
     const std::uint8_t* const* z_streams = nullptr,
@@ -2396,8 +2427,7 @@ __global__ void GdnEpilogueKernel(
   }
   constexpr std::uint32_t d = kGdnDim;
   const std::uint32_t lane = threadIdx.x % warpSize;
-  const std::size_t row =
-      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const std::size_t row = bx * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= n_rows) {
     return;
   }
@@ -2478,6 +2508,22 @@ __global__ void GdnEpilogueKernel(
   }
 }
 
+template<bool kBatch, bool kRawHalf = false>
+__global__ void GdnEpilogueKernel(
+    const void* raw_in, const float* z, std::uint32_t z_stride,
+    const float* norm_w, float* out, void* out_q8, __half* out_half,
+    std::uint32_t n_rows, std::uint32_t v_heads, float eps,
+    const GdnBatchItem* batch, std::uint32_t active, void* out_q8_1,
+    std::uint32_t out_half_stride = 0,
+    const std::uint8_t* const* z_streams = nullptr,
+    std::uint32_t z_stream_stride = 0, std::uint32_t z_tokens = 0,
+    std::uint32_t z_gpu_cols = 0) {
+  GdnEpilogueBody<kBatch, kRawHalf>(
+      blockIdx.x, raw_in, z, z_stride, norm_w, out, out_q8, out_half, n_rows,
+      v_heads, eps, batch, active, out_q8_1, out_half_stride, z_streams,
+      z_stream_stride, z_tokens, z_gpu_cols);
+}
+
 /// Row j of the rolling state after token t is row (t + 1 + j) of the
 /// concatenation [history ; rows], for any history depth `hist`.
 __global__ void RollingSnapshotKernel(
@@ -2545,12 +2591,11 @@ __device__ __forceinline__ float SsmConv4Value(float4 w, float x0, float x1,
 }
 
 template<bool kSaveHistory, bool kBatch>
-__global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
-                               const float* w, float* conv_state, float* out,
-                               std::uint32_t n_tokens, std::uint32_t channels,
-                               RollbackRows snapshots,
-                               const GdnBatchItem* batch,
-                               std::uint32_t active) {
+__device__ __forceinline__ void SsmConv4Body(
+    std::uint32_t bx, std::uint32_t by, const float* qkv,
+    std::uint32_t qkv_stride, const float* w, float* conv_state, float* out,
+    std::uint32_t n_tokens, std::uint32_t channels, RollbackRows snapshots,
+    const GdnBatchItem* batch, std::uint32_t active) {
   if constexpr (kBatch) {
     if ((active & (1U << blockIdx.z)) == 0)
       return;
@@ -2560,11 +2605,11 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
     out = item.conv_scratch;
     n_tokens = item.n_tokens;
   }
-  const std::uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
+  const std::uint32_t c = bx * blockDim.x + threadIdx.x;
   if (c >= channels) {
     return;
   }
-  const std::uint32_t t0 = blockIdx.y * kSsmConvTokensPerThread;
+  const std::uint32_t t0 = by * kSsmConvTokensPerThread;
   const float4 taps = *reinterpret_cast<const float4*>(w + c * kSsmConvTaps);
   // window[i] holds token t0 - 3 + i.
   float window[kSsmConvTaps - 1];
@@ -2610,6 +2655,18 @@ __global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
     for (std::uint32_t j = 0; j < kSsmConvTaps - 1; ++j)
       conv_state[std::size_t{j} * channels + c] = window[j];
   }
+}
+
+template<bool kSaveHistory, bool kBatch>
+__global__ void SsmConv4Kernel(const float* qkv, std::uint32_t qkv_stride,
+                               const float* w, float* conv_state, float* out,
+                               std::uint32_t n_tokens, std::uint32_t channels,
+                               RollbackRows snapshots,
+                               const GdnBatchItem* batch,
+                               std::uint32_t active) {
+  SsmConv4Body<kSaveHistory, kBatch>(blockIdx.x, blockIdx.y, qkv, qkv_stride, w,
+                                     conv_state, out, n_tokens, channels,
+                                     snapshots, batch, active);
 }
 
 __global__ void SsmConv4StreamsKernel(
@@ -4096,14 +4153,10 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
 template<unsigned MaxExperts>
-__global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
-                                 std::int32_t* ids, float* weights,
-                                 std::uint32_t n_experts, std::uint32_t k) {
-  __shared__ float probs[1024];
-  __shared__ float shared[32];
-  __shared__ std::uint32_t chosen[32];
-  __shared__ float chosen_p[32];
-  const std::uint32_t t = blockIdx.x;
+__device__ __forceinline__ void RouterTopKBody(
+    std::uint32_t t, const float* logits, std::uint32_t stride,
+    std::int32_t* ids, float* weights, std::uint32_t n_experts, std::uint32_t k,
+    float* probs, float* shared, std::uint32_t* chosen, float* chosen_p) {
   const float* src = logits + static_cast<std::size_t>(t) * stride;
   float local_max = -INFINITY;
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -4171,6 +4224,18 @@ __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
       weights[t * k + slot] = chosen_p[slot] / sum;
     }
   }
+}
+
+template<unsigned MaxExperts>
+__global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
+                                 std::int32_t* ids, float* weights,
+                                 std::uint32_t n_experts, std::uint32_t k) {
+  __shared__ float probs[1024];
+  __shared__ float shared[32];
+  __shared__ std::uint32_t chosen[32];
+  __shared__ float chosen_p[32];
+  RouterTopKBody<MaxExperts>(blockIdx.x, logits, stride, ids, weights,
+                             n_experts, k, probs, shared, chosen, chosen_p);
 }
 
 /// grid (tokens, dim chunks of kThreads). Up to kMaxSlots slots, every read
@@ -11369,6 +11434,84 @@ __global__ __launch_bounds__(256) void GdnChunkScanKernel(
   }
 }
 
+struct GdnFusedState {
+  unsigned done[3];  ///< convolution, norm and recurrence blocks finished
+  unsigned exited;   ///< epilogue blocks finished
+};
+
+/// A decode pass's Gated DeltaNet (one to eight rows) in one launch:
+/// SsmConv4Kernel<true, false>, GdnPrepKernel, GdnKernel and
+/// GdnEpilogueKernel as consecutive block ranges of one grid, each range
+/// waiting for the one before it. Blocks are dispatched in index order, so a
+/// waiting range never holds wave slots a range it waits for still needs.
+/// Every value comes from the same body as the separate kernels (the
+/// recurrence maps two of GdnKernel's 128-thread blocks to one block).
+template<bool kRawHalf>
+__launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_out, float* qn, float* kn, float* raw, float* state, float* out,
+    void* out_q8, __half* out_half, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, float eps, void* out_q8_1,
+    std::uint32_t out_half_stride, GdnFusedState* st) {
+  constexpr std::uint32_t kWaves = kThreads / 32;
+  constexpr std::uint32_t kBlocksPerHead = kGdnDim * kGdnLanes / kThreads;
+  constexpr std::uint32_t kRowsPerBlock = kThreads / kGdnLanes;
+  const std::uint32_t channels = (2 * k_heads + v_heads) * kGdnDim;
+  const std::uint32_t conv_blocks = (channels + kThreads - 1) / kThreads;
+  const std::uint32_t prep_blocks = (n_tokens * k_heads + kWaves - 1) / kWaves;
+  const std::uint32_t gdn_blocks = v_heads * kBlocksPerHead;
+  const std::uint32_t epilogue_blocks =
+      (n_tokens * v_heads + kWaves - 1) / kWaves;
+  std::uint32_t block = blockIdx.x;
+
+  if (block < conv_blocks) {
+    SsmConv4Body<true, false>(block, 0, qkv, qkv_stride, conv_w, conv_state,
+                              conv_out, n_tokens, channels, conv_snapshots,
+                              nullptr, 0);
+    FusedDone(&st->done[0]);
+    return;
+  }
+  block -= conv_blocks;
+  if (block < prep_blocks) {
+    FusedWait(&st->done[0], conv_blocks);
+    GdnPrepBody<false>(block, conv_out, qn, kn, n_tokens * k_heads, k_heads,
+                       channels, eps, nullptr, 0);
+    FusedDone(&st->done[1]);
+    return;
+  }
+  block -= prep_blocks;
+  if (block < gdn_blocks) {
+    FusedWait(&st->done[1], prep_blocks);
+    GdnBody<false>(block / kBlocksPerHead,
+                   block % kBlocksPerHead * kRowsPerBlock, conv_out, qn, kn,
+                   alpha_beta, a, dt, state, raw, state_snapshots, n_tokens,
+                   k_heads, v_heads, nullptr, 0, GdnCheckpoint{});
+    FusedDone(&st->done[2]);
+    return;
+  }
+  block -= gdn_blocks;
+  FusedWait(&st->done[2], gdn_blocks);
+  GdnEpilogueBody<false, kRawHalf>(block, raw, z, z_stride, norm_w, out, out_q8,
+                                   out_half, n_tokens * v_heads, v_heads, eps,
+                                   nullptr, 0, out_q8_1, out_half_stride);
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_AGENT) == epilogue_blocks - 1) {
+    FusedClear(&st->done[0]);
+    FusedClear(&st->done[1]);
+    FusedClear(&st->done[2]);
+    FusedClear(&st->exited);
+  }
+}
+
+std::size_t GdnFusedStateBytes() {
+  return sizeof(GdnFusedState);
+}
+
 void GatedDeltaNet(
     const float* qkv, std::uint32_t qkv_stride, const float* z,
     std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
@@ -11382,7 +11525,7 @@ void GatedDeltaNet(
     void* out_q8_1, void (*before_epilogue)(void*), void* before_epilogue_arg,
     const std::uint8_t* const* z_streams, std::uint32_t z_stream_stride,
     std::uint32_t z_tokens, std::uint32_t z_gpu_cols, bool conv_half,
-    void* chunk_scratch, std::size_t chunk_scratch_bytes) {
+    void* chunk_scratch, std::size_t chunk_scratch_bytes, void* fused_state) {
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
@@ -11390,6 +11533,28 @@ void GatedDeltaNet(
   if (checkpoint.history != nullptr)
     HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history,
                   checkpoint.tokens, channels, kernel - 1, stream);
+  const bool fused =
+      fused_state != nullptr && !convolved && saved_history &&
+      checkpoint.history == nullptr && checkpoint.state == nullptr &&
+      before_epilogue == nullptr && z_streams == nullptr && d == kGdnDim &&
+      n_tokens >= 1 && !(row_split && state_snapshots.rows[0] == nullptr) &&
+      !(conv_half && n_tokens % kGc == 0);
+  if (fused) {
+    const unsigned waves_per_block = kThreads / 32;
+    const std::uint32_t blocks =
+        (channels + kThreads - 1) / kThreads +
+        (n_tokens * k_heads + waves_per_block - 1) / waves_per_block +
+        v_heads * (kGdnDim * kGdnLanes / kThreads) +
+        (n_tokens * v_heads + waves_per_block - 1) / waves_per_block;
+    hipLaunchKernelGGL(
+        (GdnDecodeFusedKernel<false>), dim3(blocks), dim3(kThreads), 0, stream,
+        qkv, qkv_stride, z, z_stride, alpha_beta, conv_w, a, dt, norm_w,
+        conv_state, conv_scratch, qn, kn, raw, state, out, out_q8, out_half,
+        state_snapshots, conv_snapshots, n_tokens, k_heads, v_heads, eps,
+        out_q8 == nullptr && out_half == nullptr ? out_q8_1 : nullptr,
+        out_half_stride, static_cast<GdnFusedState*>(fused_state));
+    return;
+  }
   if (!convolved) {
     if (saved_history) {
       hipLaunchKernelGGL((SsmConv4Kernel<true, false>), dim3(Blocks(channels)),
@@ -12127,6 +12292,131 @@ __global__ void ExpertCountsKernel(const std::int32_t* ids,
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
   if (i < slots && ids[i] >= 0) {
     atomicAdd(counts + ids[i], 1u);
+  }
+}
+
+/// Counters of RouterFusedKernel, zero between launches.
+struct RouterFusedState {
+  unsigned done;    ///< projection blocks finished
+  unsigned exited;  ///< selection blocks finished
+};
+
+/// A decode pass's router in one launch: SmallGemmKernel's rows (eight per
+/// block) and then RouterTopKKernel's block per token, which waits for every
+/// logit row. Each wave and block keeps its kernel's arithmetic.
+template<WeightType type, unsigned tokens, bool kWhole>
+__launch_bounds__(kThreads) __global__
+    void RouterFusedKernel(const void* w, const float* x, float* logits,
+                           std::uint32_t m, std::uint32_t k, std::int32_t* ids,
+                           float* weights, std::uint32_t n_experts,
+                           std::uint32_t top_k, RouterFusedState* st) {
+  __shared__ float probs[1024];
+  __shared__ float shared[32];
+  __shared__ std::uint32_t chosen[32];
+  __shared__ float chosen_p[32];
+  constexpr std::uint32_t kRows = kThreads / 32;
+  const std::uint32_t gemm_blocks = (m + kRows - 1) / kRows;
+  if (blockIdx.x < gemm_blocks) {
+    SmallGemmBody<type, tokens, false, kWhole>(blockIdx.x, 0, w, x, logits, m,
+                                               k);
+    FusedDone(&st->done);
+    return;
+  }
+  FusedWait(&st->done, gemm_blocks);
+  RouterTopKBody<512>(blockIdx.x - gemm_blocks, logits, m, ids, weights,
+                      n_experts, top_k, probs, shared, chosen, chosen_p);
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {
+    FusedClear(&st->done);
+    FusedClear(&st->exited);
+  }
+}
+
+std::size_t RouterFusedStateBytes() {
+  return sizeof(RouterFusedState);
+}
+
+namespace {
+
+template<WeightType type, unsigned tokens>
+void LaunchRouterFused(const void* w, const float* x, float* logits,
+                       std::uint32_t m, std::uint32_t k, std::int32_t* ids,
+                       float* weights, std::uint32_t n_experts,
+                       std::uint32_t top_k, void* state, hipStream_t stream) {
+  constexpr std::uint32_t kRows = kThreads / 32;
+  const bool whole = (reinterpret_cast<std::uintptr_t>(w) |
+                      reinterpret_cast<std::uintptr_t>(x)) %
+                             16 ==
+                         0 &&
+                     k % (32 * 4 * 4) == 0;
+  const dim3 grid((m + kRows - 1) / kRows + tokens);
+  const auto st = static_cast<RouterFusedState*>(state);
+  if (whole) {
+    hipLaunchKernelGGL((RouterFusedKernel<type, tokens, true>), grid,
+                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                       weights, n_experts, top_k, st);
+  } else {
+    hipLaunchKernelGGL((RouterFusedKernel<type, tokens, false>), grid,
+                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                       weights, n_experts, top_k, st);
+  }
+}
+
+template<WeightType type>
+void RouterFusedForType(const void* w, const float* x, float* logits,
+                        std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                        std::int32_t* ids, float* weights,
+                        std::uint32_t n_experts, std::uint32_t top_k,
+                        void* state, hipStream_t stream) {
+  switch (tokens) {
+#define GUFO_ROUTER_FUSED(n)                                            \
+  case n:                                                               \
+    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
+                                      n_experts, top_k, state, stream)
+    GUFO_ROUTER_FUSED(1);
+    GUFO_ROUTER_FUSED(2);
+    GUFO_ROUTER_FUSED(3);
+    GUFO_ROUTER_FUSED(4);
+    GUFO_ROUTER_FUSED(5);
+    GUFO_ROUTER_FUSED(6);
+    GUFO_ROUTER_FUSED(7);
+    GUFO_ROUTER_FUSED(8);
+#undef GUFO_ROUTER_FUSED
+    default:
+      throw std::logic_error("fused router requires 1-8 token rows");
+  }
+}
+
+}  // namespace
+
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                 std::int32_t* ids, float* weights, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream) {
+  if (state == nullptr || tokens == 0 || tokens > 8 || n_experts > 512 ||
+      top_k > 32 || m <= n_experts) {
+    return false;
+  }
+  switch (type) {
+    case WeightType::kF32:
+      RouterFusedForType<WeightType::kF32>(w, x, logits, tokens, m, k, ids,
+                                           weights, n_experts, top_k, state,
+                                           stream);
+      return true;
+    case WeightType::kF16:
+      RouterFusedForType<WeightType::kF16>(w, x, logits, tokens, m, k, ids,
+                                           weights, n_experts, top_k, state,
+                                           stream);
+      return true;
+    case WeightType::kBF16:
+      RouterFusedForType<WeightType::kBF16>(w, x, logits, tokens, m, k, ids,
+                                            weights, n_experts, top_k, state,
+                                            stream);
+      return true;
+    default:
+      return false;
   }
 }
 

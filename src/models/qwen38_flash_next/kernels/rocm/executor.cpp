@@ -166,6 +166,10 @@ constexpr std::uint32_t kRoutedGateWideMin =
 constexpr std::uint32_t kRoutedDownWideMin =
     129;                                     ///< bucket for 192-token tiles
 constexpr std::uint32_t kNpuSlicesMax = 12;  ///< C buffers per NPU group
+/// Draft head rows whose sketch logit lies within this margin of the largest
+/// get their exact logit (MtpHead). A row outside the margin only changes a
+/// draft, never verified text.
+constexpr float kDraftSketchMargin = 10.0F;
 constexpr std::uint32_t kNpuWholeSlices = 16;
 // The widest dense trunk matrix: the linear-attention input stack.
 constexpr std::size_t kDequantHalfMaxElems = std::size_t{16384} * 2560;
@@ -1487,6 +1491,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->hc_fused_state_ == nullptr) {
     return nullptr;
   }
+  e->router_fused_state_ =
+      Alloc<std::uint8_t>(e->allocations_, RouterFusedStateBytes(), error_msg);
+  if (e->router_fused_state_ == nullptr) {
+    return nullptr;
+  }
+  e->gdn_fused_state_ =
+      Alloc<std::uint8_t>(e->allocations_, GdnFusedStateBytes(), error_msg);
+  if (e->gdn_fused_state_ == nullptr) {
+    return nullptr;
+  }
   const std::size_t slots = T * c.num_experts_used;
   {
     void* control = nullptr;
@@ -1652,6 +1666,43 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->mtp_head_rows_ = rows;
       e->mtp_tail_base_ = kTailBase;
       e->mtp_tail_rows_ = vocab - kTailBase;
+    }
+  }
+  if (e->mtp_head_rows_ != 0 && model.has_mtp()) {
+    const DeviceTensor& head = model.output();
+    if (head.type == GgmlType::kQ6_K && head.cols % 256 == 0 &&
+        head.cols <= 3072) {
+      const std::size_t groups_per_row = head.cols / 32;
+      const std::size_t rows = e->mtp_head_rows_ + e->mtp_tail_rows_;
+      const std::size_t code_bytes =
+          rows * groups_per_row * sizeof(std::uint32_t) * 2;
+      const std::size_t scale_offset =
+          code_bytes + rows * sizeof(float) + 2 * sizeof(std::uint32_t);
+      auto* sketch = Alloc<std::uint8_t>(
+          e->allocations_, scale_offset + rows * groups_per_row, error_msg);
+      if (sketch == nullptr)
+        return nullptr;
+      auto* row_scales = reinterpret_cast<float*>(sketch + code_bytes);
+      auto* counters = reinterpret_cast<std::uint32_t*>(row_scales + rows);
+      std::uint8_t* scales = sketch + scale_offset;
+      const std::size_t row_bytes = std::size_t{head.cols} / 256 * 210;
+      const void* tail = static_cast<const std::uint8_t*>(head.data) +
+                         row_bytes * e->mtp_tail_base_;
+      const std::size_t prefix_groups = e->mtp_head_rows_ * groups_per_row;
+      if (qfn_mmq_q6_K_sketch_build(head.data, sketch, scales, row_scales,
+                                    static_cast<int>(e->mtp_head_rows_),
+                                    static_cast<int>(head.cols),
+                                    nullptr) != 0 ||
+          qfn_mmq_q6_K_sketch_build(
+              tail, sketch + prefix_groups * 8, scales + prefix_groups,
+              row_scales + e->mtp_head_rows_,
+              static_cast<int>(e->mtp_tail_rows_), static_cast<int>(head.cols),
+              nullptr) != 0 ||
+          hipStreamSynchronize(nullptr) != hipSuccess) {
+        AssignError(error_msg, "draft head sketch failed");
+        return nullptr;
+      }
+      e->mtp_sketch_ = {sketch, scales, row_scales, counters};
     }
   }
   if (model.has_mtp()) {
@@ -3767,7 +3818,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                 } : nullptr,
                 &npu_finish, z_streams, z_stream_stride, z_group_tokens,
                 z_gpu_cols, Whole().table != nullptr,
-                chunk_scratch, chunk_scratch_bytes);
+                chunk_scratch, chunk_scratch_bytes, gdn_fused_state_);
   if (npu_finish) {
     npu_finish();
     npu_finish = nullptr;
@@ -4271,11 +4322,20 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
   const Config& c = config();
   const std::uint32_t used = c.num_experts_used;
   // Router logits and the shared-expert gate come out of one GEMM.
-  if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
-    return false;
+  const bool fused_router =
+      !MatrixRows(n_tokens) && n_tokens <= 8 &&
+      (l.router.type == GgmlType::kF32 || l.router.type == GgmlType::kF16 ||
+       l.router.type == GgmlType::kBF16) &&
+      RouterFused(l.router.data, SmallType(l.router.type), x, s_.router,
+                  n_tokens, l.router.rows, l.router.cols, s_.ids, s_.weights,
+                  c.num_experts, used, router_fused_state_, stream_);
+  if (!fused_router) {
+    if (!Dense(l.router, x, s_.router, n_tokens, error_msg)) {
+      return false;
+    }
+    RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
+               c.num_experts, used, stream_);
   }
-  RouterTopK(s_.router, c.num_experts + 1, s_.ids, s_.weights, n_tokens,
-             c.num_experts, used, stream_);
   if (ExpertMatrixRows(n_tokens)) {
     if (TraceRace()) {
       static std::atomic<bool> warned_counts{false};
@@ -4634,7 +4694,7 @@ bool Executor::CopyTrunkHidden(const Session& session, std::span<float> hidden,
 }
 
 bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
-                       bool candidates, bool full_vocab,
+                       bool candidates, bool full_vocab, bool greedy,
                        std::string* error_msg) const {
   const DeviceTensor& output = model_->output();
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg)) {
@@ -4655,11 +4715,28 @@ bool Executor::MtpHead(const DeviceMixer& head, const float* res, bool token,
     tail.rows = mtp_tail_rows_;
     tail.data =
         static_cast<std::uint8_t*>(output.data) + row_bytes * mtp_tail_base_;
-    if (!Dense(first, s_.mixed, s_.logits, 1, error_msg) ||
-        !Dense(tail, s_.mixed, s_.logits + mtp_head_rows_, 1, error_msg)) {
+    head_rows = mtp_head_rows_ + mtp_tail_rows_;
+    if (token && greedy && mtp_sketch_.codes != nullptr) {
+      // Exact logits for the rows that can hold the argmax, sketch logits for
+      // the rest: the argmax is the dense head's, and only a draft (never
+      // verified text) can differ.
+      Q8Input q;
+      if (!Quantize(s_.mixed, 1, output.cols, &q, error_msg))
+        return false;
+      if (qfn_mmq_q6_K_sketch_vec_preq(
+              mtp_sketch_.codes, mtp_sketch_.scales, mtp_sketch_.row_scales,
+              first.data, tail.data, q.data, s_.logits, mtp_sketch_.counters,
+              static_cast<int>(head_rows), static_cast<int>(output.cols),
+              static_cast<int>(mtp_head_rows_), kDraftSketchMargin,
+              stream_) != 0) {
+        AssignError(error_msg, "Q6_K draft head sketch failed");
+        return false;
+      }
+    } else if (!Dense(first, s_.mixed, s_.logits, 1, error_msg) ||
+               !Dense(tail, s_.mixed, s_.logits + mtp_head_rows_, 1,
+                      error_msg)) {
       return false;
     }
-    head_rows = mtp_head_rows_ + mtp_tail_rows_;
   } else if (!Dense(output, s_.mixed, s_.logits, 1, error_msg)) {
     return false;
   }
@@ -7096,12 +7173,13 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.token != nullptr} << 41) |
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
-      (std::uint64_t{output.full_vocab} << 46);
+      (std::uint64_t{output.full_vocab} << 46) |
+      (std::uint64_t{output.greedy} << 47);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,
                    graph ? graph_pool : pool, hidden_source, output.trace,
-                   output.kv_only, output.full_vocab);
+                   output.kv_only, output.full_vocab, output.greedy);
   };
   if (!Run(session, key, graph, body, error_msg, true, "mtp")) {
     return false;
@@ -7126,7 +7204,8 @@ bool Executor::MtpForward(Session& session,
 bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        bool token, bool candidates, std::string* error_msg,
                        std::uint32_t pool_grid, const float* hidden_source,
-                       MtpTrace* trace, bool kv_only, bool full_vocab) const {
+                       MtpTrace* trace, bool kv_only, bool full_vocab,
+                       bool greedy) const {
   const Config& c = config();
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
@@ -7332,7 +7411,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   return (!token && !candidates) ||
-         MtpHead(l.nextn_head, last, token, candidates, full_vocab, error_msg);
+         MtpHead(l.nextn_head, last, token, candidates, full_vocab,
+                 greedy, error_msg);
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
