@@ -3959,9 +3959,11 @@ int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& rea
       text += chat_tok->Decode(std::span<const std::uint32_t>(&next, 1));
       ++produced;
       if (produced == max_new) break;
-      if (const auto blank = text.find("\n\n"); blank != std::string::npos && text.find_first_not_of(" \n") < blank) {
-        text.resize(blank);
-        break;
+      if (const auto first = text.find_first_not_of(" \n"); first != std::string::npos) {
+        if (const auto eol = text.find('\n', first); eol != std::string::npos) {
+          text.resize(eol);
+          break;
+        }
       }
       if (!engine->Step(std::span<const std::uint32_t>(&next, 1), &hd)) {
         failed = true;
