@@ -1508,4 +1508,265 @@ void mul_mat_vec_moe_gated(const void* gate, const void* up, ggml_type type,
   }
 }
 
+
+// Two-bit sketch of a Q6_K draft head (greedy draft steps read it instead of
+// the head): per 32 weights four levels (c - 1.5) * scale, the scale stored as
+// e in row_scale * 2^(-e / 16). A 32-weight group is one (half, quarter) of a
+// Q6_K block, so its values are d * sc * (q - 32) with two scales.
+struct SketchGroup {
+  uint32_t words[2];
+};
+
+constexpr int kSketchBuildThreads = 96;  // groups per row <= 96 (K <= 3072)
+
+__launch_bounds__(kSketchBuildThreads) static __global__
+    void sketch_q6k_build(const block_q6_K* __restrict__ q6k,
+                          SketchGroup* __restrict__ codes,
+                          uint8_t* __restrict__ scales,
+                          float* __restrict__ row_scales, const int groups) {
+  __shared__ float largest[kSketchBuildThreads / 32];
+  const size_t row = blockIdx.x;
+  const int j_group = threadIdx.x;
+  const bool active = j_group < groups;
+  const size_t g = row * groups + (active ? j_group : 0);
+  const block_q6_K& b = q6k[g / 8];
+  const int j = static_cast<int>(g % 8);
+  const int half = j / 4;
+  const int quarter = j % 4;
+  const float d = __half2float(b.d);
+  float x[32];
+  float sum2 = 0.0f;
+  for (int l = 0; l < 32; ++l) {
+    const uint8_t ql = b.ql[half * 64 + (quarter & 1) * 32 + l];
+    const int nib = quarter < 2 ? (ql & 0xF) : (ql >> 4);
+    const int hi = (b.qh[half * 32 + l] >> (2 * quarter)) & 3;
+    const int q = (nib | (hi << 4)) - 32;
+    const int sc = b.scales[half * 8 + 2 * quarter + l / 16];
+    x[l] = d * static_cast<float>(sc) * static_cast<float>(q);
+    sum2 += x[l] * x[l];
+  }
+  const auto code = [](float v, float scale) {
+    return max(0, min(3, static_cast<int>(floorf(v / scale + 2.0f))));
+  };
+  const auto error_of = [&](float scale) {
+    float error = 0.0f;
+    for (int i = 0; i < 32; ++i) {
+      const float diff =
+          (static_cast<float>(code(x[i], scale)) - 1.5f) * scale - x[i];
+      error += diff * diff;
+    }
+    return error;
+  };
+  const float rms = sqrtf(sum2 / 32.0f);
+  float best_scale = 0.0f;
+  float best_error = INFINITY;
+  for (int step = 0; step <= 16 && rms > 0.0f; ++step) {
+    const float scale = rms * (0.6f + 0.05f * static_cast<float>(step));
+    const float error = error_of(scale);
+    if (error < best_error) {
+      best_error = error;
+      best_scale = scale;
+    }
+  }
+  if (!active)
+    best_scale = 0.0f;
+  float top = best_scale;
+  for (int offset = 16; offset > 0; offset /= 2)
+    top = fmaxf(top, __shfl_xor(top, offset, 32));
+  if (threadIdx.x % 32 == 0)
+    largest[threadIdx.x / 32] = top;
+  __syncthreads();
+  float row_scale = 0.0f;
+  for (int w = 0; w < kSketchBuildThreads / 32; ++w)
+    row_scale = fmaxf(row_scale, largest[w]);
+  if (!active)
+    return;
+  if (threadIdx.x == 0)
+    row_scales[row] = row_scale;
+  int e = 255;
+  float scale = 0.0f;
+  if (best_scale > 0.0f) {
+    const float exact = -16.0f * log2f(best_scale / row_scale);
+    const int lo = max(0, min(255, static_cast<int>(floorf(exact))));
+    const int hi_e = min(255, lo + 1);
+    const float s_lo = row_scale * exp2f(-static_cast<float>(lo) / 16.0f);
+    const float s_hi = row_scale * exp2f(-static_cast<float>(hi_e) / 16.0f);
+    e = error_of(s_lo) <= error_of(s_hi) ? lo : hi_e;
+    scale = e == lo ? s_lo : s_hi;
+  }
+  SketchGroup out{};
+  for (int i = 0; i < 32; ++i) {
+    const int c = scale > 0.0f ? code(x[i], scale) : 0;
+    // Weight 16 h + 4 s + b: word h, byte b, bits 2 s.
+    const int within = i % 16;
+    out.words[i / 16] |= static_cast<uint32_t>(c)
+                         << (8 * (within % 4) + 2 * (within / 4));
+  }
+  codes[g] = out;
+  scales[g] = static_cast<uint8_t>(e);
+}
+
+// The ordered unsigned image of a float: larger floats map to larger words,
+// and 0 lies below every finite value.
+static __device__ __forceinline__ uint32_t sketch_order(float v) {
+  const uint32_t bits = __float_as_uint(v);
+  return (bits & 0x80000000u) != 0 ? ~bits : bits | 0x80000000u;
+}
+
+static __device__ __forceinline__ float sketch_unorder(uint32_t word) {
+  return __uint_as_float((word & 0x80000000u) != 0 ? word & 0x7FFFFFFFu
+                                                   : ~word);
+}
+
+constexpr int kSketchGroups = 3;  // 32-weight groups per lane, K <= 3072
+constexpr int kSketchRowsPerWave = 4;
+constexpr int kSketchWaves = 8;
+
+// Approximate logits of every row from the sketch; the block's largest logit
+// goes to *max_word as sketch_order bits.
+__launch_bounds__(32 * kSketchWaves) static __global__ void mul_mat_vec_sketch2(
+    const uint2* __restrict__ codes, const uint8_t* __restrict__ scales,
+    const float* __restrict__ row_scales, const block_q8_1* __restrict__ input,
+    float* __restrict__ output, uint32_t* __restrict__ max_word, int groups,
+    int rows) {
+  __shared__ float block_max[kSketchWaves];
+  const int lane = threadIdx.x % 32;
+  const int wave = threadIdx.x / 32;
+  int xq[kSketchGroups][8];
+  float xd[kSketchGroups], xs[kSketchGroups];
+#pragma unroll
+  for (int g = 0; g < kSketchGroups; ++g) {
+    const int gi = lane + 32 * g;
+    const block_q8_1& x = input[gi < groups ? gi : 0];
+    __builtin_memcpy(xq[g], x.qs, sizeof(xq[g]));
+    xd[g] = __low2float(x.ds);
+    xs[g] = __high2float(x.ds);
+  }
+  float best = -INFINITY;
+  const int row0 = (blockIdx.x * kSketchWaves + wave) * kSketchRowsPerWave;
+#pragma unroll
+  for (int r = 0; r < kSketchRowsPerWave; ++r) {
+    const int row = row0 + r;
+    if (row >= rows)
+      break;
+    float acc = 0.0f;
+    const float row_scale = row_scales[row];
+#pragma unroll
+    for (int g = 0; g < kSketchGroups; ++g) {
+      const int gi = lane + 32 * g;
+      if (gi < groups) {
+        const uint2 c = codes[static_cast<size_t>(row) * groups + gi];
+        const float dw =
+            row_scale *
+            exp2f(-0.0625f *
+                  static_cast<float>(
+                      scales[static_cast<size_t>(row) * groups + gi]));
+        int isum = 0;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+          isum = __builtin_amdgcn_sudot4(false, (c.x >> (2 * s)) & 0x03030303,
+                                         true, xq[g][s], isum, false);
+          isum = __builtin_amdgcn_sudot4(false, (c.y >> (2 * s)) & 0x03030303,
+                                         true, xq[g][4 + s], isum, false);
+        }
+        acc += dw * (xd[g] * static_cast<float>(isum) - 1.5f * xs[g]);
+      }
+    }
+    acc = warp_reduce_sum<32>(acc);
+    if (lane == 0)
+      output[row] = acc;
+    best = fmaxf(best, acc);
+  }
+  if (lane == 0)
+    block_max[wave] = best;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float m = block_max[0];
+    for (int w = 1; w < kSketchWaves; ++w)
+      m = fmaxf(m, block_max[w]);
+    if (m > -INFINITY)
+      atomicMax(max_word, sketch_order(m));
+  }
+}
+
+// The dense Q6_K dot product again for the rows whose sketch logit lies within
+// `margin` of the largest: one wave per 32 rows, each candidate row with
+// mul_mat_vec_q_dense's loop and reduction. Rows below `prefix_rows` read
+// `weights`, the rest `tail_weights`. The last block clears the counters.
+__launch_bounds__(32, 1) static __global__ void mul_mat_vec_q6k_rescore(
+    const void* __restrict__ weights, const void* __restrict__ tail_weights,
+    const block_q8_1* __restrict__ input, float* __restrict__ output,
+    uint32_t* __restrict__ max_word, uint32_t* __restrict__ exited,
+    const uint32_t ncols_x, const uint32_t nrows_x, const uint32_t prefix_rows,
+    const float margin) {
+  constexpr int qi = QI6_K;
+  constexpr int vdr = VDR_Q6_K_Q8_1_MMVQ;
+  constexpr int blocks_per_iter = vdr * 32 / qi;
+  const int lane = threadIdx.x;
+  const float threshold =
+      sketch_unorder(__hip_atomic_load(max_word, __ATOMIC_RELAXED,
+                                       __HIP_MEMORY_SCOPE_AGENT)) -
+      margin;
+  const int base = blockIdx.x * 32;
+  const bool candidate = base + lane < static_cast<int>(nrows_x) &&
+                         output[base + lane] >= threshold;
+  uint32_t pending = static_cast<uint32_t>(__ballot(candidate));
+  const int blocks_per_row = ncols_x / QK_K;
+  const int kqs = vdr * (lane % (qi / vdr));
+  while (pending != 0) {
+    const uint32_t row = base + __builtin_ctz(pending);
+    pending &= pending - 1;
+    const void* w = row < prefix_rows ? weights : tail_weights;
+    const uint32_t local = row < prefix_rows ? row : row - prefix_rows;
+    const int row_offset = local * blocks_per_row;
+    float sum = 0.0f;
+    for (int kbx = lane / (qi / vdr); kbx < blocks_per_row;
+         kbx += blocks_per_iter) {
+      const int kby = kbx * (QK_K / QK8_1);
+      sum += vec_dot_q6_K_q8_1(w, &input[kby], row_offset + kbx, kqs);
+    }
+    sum = warp_reduce_sum<32>(sum);
+    if (lane == 0)
+      output[row] = isfinite(sum) ? sum : 0.0f;
+  }
+  if (lane == 0 &&
+      __hip_atomic_fetch_add(exited, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_AGENT) == gridDim.x - 1) {
+    __hip_atomic_store(max_word, 0u, __ATOMIC_RELAXED,
+                       __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(exited, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+}
+
+void sketch_q6k_build_dispatch(const void* weights, void* codes, void* scales,
+                               float* row_scales, int k, int rows,
+                               hipStream_t stream) {
+  const int groups = k / 32;
+  GGML_ASSERT(k % QK_K == 0 && groups <= kSketchBuildThreads);
+  sketch_q6k_build<<<rows, kSketchBuildThreads, 0, stream>>>(
+      static_cast<const block_q6_K*>(weights),
+      static_cast<SketchGroup*>(codes), static_cast<uint8_t*>(scales),
+      row_scales, groups);
+}
+
+void mul_mat_vec_q6k_sketch_dispatch(const void* codes, const void* scales,
+                                     const float* row_scales,
+                                     const void* weights,
+                                     const void* tail_weights,
+                                     const block_q8_1* input, float* output,
+                                     uint32_t* counters, int k, int rows,
+                                     int prefix_rows, float margin,
+                                     hipStream_t stream) {
+  const int groups = k / 32;
+  GGML_ASSERT(k % QK_K == 0 && groups <= 32 * kSketchGroups);
+  constexpr int rows_per_block = kSketchRowsPerWave * kSketchWaves;
+  mul_mat_vec_sketch2<<<(rows + rows_per_block - 1) / rows_per_block,
+                        32 * kSketchWaves, 0, stream>>>(
+      static_cast<const uint2*>(codes), static_cast<const uint8_t*>(scales),
+      row_scales, input, output, counters, groups, rows);
+  mul_mat_vec_q6k_rescore<<<(rows + 31) / 32, 32, 0, stream>>>(
+      weights, tail_weights, input, output, counters, counters + 1, k, rows,
+      prefix_rows, margin);
+}
+
 }  // namespace qfn_mmq

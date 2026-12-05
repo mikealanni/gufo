@@ -591,6 +591,37 @@ static int moe_vector_projection(int weight_type, const void* W,
   return 0;
 }
 
+extern "C" int qfn_mmq_q6_K_sketch_build(const void* W, void* codes,
+                                         void* scales, float* row_scales,
+                                         int M, int K, hipStream_t stream) {
+  if (!W || !codes || !scales || !row_scales || M <= 0 || K <= 0 ||
+      K % QK_K != 0 || K > 3072) {
+    fprintf(stderr, "qfn_mmq_q6_K_sketch_build: bad arguments M=%d K=%d\n", M,
+            K);
+    return -1;
+  }
+  sketch_q6k_build_dispatch(W, codes, scales, row_scales, K, M, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
+extern "C" int qfn_mmq_q6_K_sketch_vec_preq(
+    const void* codes, const void* scales, const float* row_scales,
+    const void* W, const void* W_tail, const void* X_q8, float* out_f32,
+    uint32_t* counters, int M, int K, int prefix_rows, float margin,
+    hipStream_t stream) {
+  if (!codes || !scales || !row_scales || !W || !W_tail || !X_q8 || !out_f32 ||
+      !counters || M <= 0 || K <= 0 || K % QK_K != 0 || K > 3072 ||
+      prefix_rows <= 0 || prefix_rows > M) {
+    fprintf(stderr, "qfn_mmq_q6_K_sketch_vec_preq: bad arguments M=%d K=%d\n",
+            M, K);
+    return -1;
+  }
+  mul_mat_vec_q6k_sketch_dispatch(codes, scales, row_scales, W, W_tail,
+                                  static_cast<const block_q8_1*>(X_q8), out_f32,
+                                  counters, K, M, prefix_rows, margin, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 extern "C" int qfn_mmq_moe_vec(int weight_type, const void* W,
                                const float* X_f32, const int32_t* ids,
                                float* out_f32, int M, int K, int n_tokens,

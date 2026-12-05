@@ -377,6 +377,9 @@ public:
     bool kv_only{false};
     /// Score every output row, not the drafting subset.
     bool full_vocab{false};
+    /// A greedy draft reads only the argmax and the top candidates' mass, so
+    /// the head may score rows through the two-bit sketch.
+    bool greedy{false};
   };
   struct MtpHeadItem {
     Session* session;
@@ -635,7 +638,8 @@ private:
                 std::uint32_t rows, std::string* error) const;
   /// Selects the greedy token or compact candidates from full MTP logits.
   bool MtpHead(const DeviceMixer& head, const float* res, bool token,
-               bool candidates, bool full_vocab, std::string* error_msg) const;
+               bool candidates, bool full_vocab, bool greedy,
+               std::string* error_msg) const;
 
   /// Enqueues one trunk batch (control and token upload through logits).
   bool ForwardBody(Session& session, std::uint32_t n, std::uint32_t n_logits,
@@ -658,7 +662,7 @@ private:
   bool MtpBody(Session& session, std::uint32_t n, std::uint32_t pos, bool token,
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
-               bool full_vocab) const;
+               bool full_vocab, bool greedy) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
@@ -946,6 +950,16 @@ private:
   std::uint32_t mtp_head_rows_{0};
   std::uint32_t mtp_tail_rows_{0};
   std::uint32_t mtp_tail_base_{0};
+  /// Two-bit sketch of the draft head rows (Q6_K output only): greedy draft
+  /// steps read it instead of the head and rescore the rows near the largest
+  /// sketch logit exactly. Null codes without one.
+  struct DraftSketch {
+    const void* codes{nullptr};
+    const void* scales{nullptr};
+    const float* row_scales{nullptr};
+    std::uint32_t* counters{nullptr};
+  };
+  DraftSketch mtp_sketch_;
   [[nodiscard]] std::uint32_t MtpTokenId(
       std::uint32_t index, bool full_vocab = false) const noexcept {
     if (full_vocab)
@@ -1071,6 +1085,10 @@ private:
   mutable PendingCombine pending_combine_;
   /// HcMixQ8Fused's counters and intermediates (HcMixQ8FusedStateBytes).
   void* hc_fused_state_{nullptr};
+  /// GatedDeltaNet's fused-pass counters (zeroed).
+  void* gdn_fused_state_{nullptr};
+  /// RouterFused's counters (zeroed).
+  void* router_fused_state_{nullptr};
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

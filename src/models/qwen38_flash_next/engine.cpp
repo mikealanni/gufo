@@ -865,7 +865,8 @@ bool Session::DraftCatchUp(std::int32_t next_token, bool propose,
                         ? &draft_token_
                         : nullptr,
            .candidates = candidates,
-           .full_vocab = WantFullVocab()},
+           .full_vocab = WantFullVocab(),
+           .greedy = candidates == nullptr},
           error_msg)) {
     return false;
   }
@@ -1555,7 +1556,8 @@ bool Session::PrepareDecode(const DecodeRequest& request,
                              -1,
                              {.token = sampled ? nullptr : &pending->draft,
                               .candidates = &pending->candidates,
-                              .full_vocab = WantFullVocab()},
+                              .full_vocab = WantFullVocab(),
+                              .greedy = !sampled},
                              error_msg)) {
           return false;
         }
@@ -2079,7 +2081,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
           p.chain.size() < p.width) {
         heads.push_back({requests[i].session->session_.get(),
                          {.token = p.sampled ? nullptr : &p.draft,
-                          .candidates = p.sampled ? &p.candidates : nullptr}});
+                          .candidates = p.sampled ? &p.candidates : nullptr,
+                          .greedy = !p.sampled}});
       }
     }
     if (heads.empty())

@@ -56,6 +56,22 @@ int qfn_mmq_q4_K_moe_pair_unique(const void* W_a, const void* W_b,
 // Routed vector projection for GGML Q4_K/Q5_K/Q5_1/Q8_0. Optional paired
 // weights use the same shape, routing and quantized input; both outputs are
 // [n_tokens][n_expert_used][M]. W_b and out_b must be supplied together.
+// Builds the two-bit sketch of `M` Q6_K draft head rows (K <= 3072) into
+// caller buffers: M * K / 32 * 8 bytes of codes, M * K / 32 scale bytes and M
+// row scales.
+int qfn_mmq_q6_K_sketch_build(const void* W, void* codes, void* scales,
+                              float* row_scales, int M, int K,
+                              hipStream_t stream);
+// One caller-quantized row through the sketch: sketch logits for all M rows,
+// then the exact Q6_K logit for rows within `margin` of the largest. Rows
+// below `prefix_rows` read W, the rest `W_tail`.
+int qfn_mmq_q6_K_sketch_vec_preq(const void* codes, const void* scales,
+                                 const float* row_scales, const void* W,
+                                 const void* W_tail, const void* X_q8,
+                                 float* out, uint32_t* counters, int M, int K,
+                                 int prefix_rows, float margin,
+                                 hipStream_t stream);
+
 int qfn_mmq_moe_vec(int weight_type, const void* W, const float* X_f32,
                     const int32_t* ids, float* out, int M, int K, int n_tokens,
                     int n_experts, int n_expert_used, hipStream_t stream,
