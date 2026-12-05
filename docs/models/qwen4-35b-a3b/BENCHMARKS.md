@@ -1,6 +1,6 @@
 # Qwen4 35B-A3B benchmarks
 
-Measured 2026-12-03 (prefill rows to 16K re-measured 2026-12-04) on gfx1151 with UD-Q4_K_XL and the Q8_0 MTP sidecar. Prefill
+Measured 2026-12-03 (prefill rows re-measured 2026-12-04) on gfx1151 with UD-Q4_K_XL and the Q8_0 MTP sidecar. Prefill
 uses `gufo bench` (`-r 3` or more); decode is greedy chat requests to
 `gufo serve` through the jev guard, 700 new tokens, mean of three runs. The depth
 rows prefill an 8192-token chunk after the stated context.
@@ -11,10 +11,10 @@ rows prefill an 8192-token chunk after the stated context.
 | `-p 4096` | 3,173 | 3,416 |
 | `-p 8192` | 2,958 | 4,011 |
 | `-p 16384` | not measured | 3,799 |
-| 8192 after 32k | not measured | 2,888 |
-| 8192 after 64k | not measured | 2,908 |
-| 8192 after 128k | not measured | 2,715 |
-| 8192 after 256k | not measured | 2,388 |
+| 8192 after 32k | not measured | 3,581 |
+| 8192 after 64k | not measured | 3,417 |
+| 8192 after 128k | not measured | 3,175 |
+| 8192 after 256k | not measured | 2,728 |
 
 | Decode, tok/s | plain | MTP | MTP acceptance |
 | --- | --- | --- | --- |
