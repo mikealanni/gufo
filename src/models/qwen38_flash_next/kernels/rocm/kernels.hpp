@@ -631,6 +631,15 @@ bool RoutedGatedF16Gemm(const void* gate, const void* up, WeightType type,
 
 /// F32/BF16/F16 projection in groups of up to eight token rows. Each token
 /// keeps the same accumulation order at every batch width.
+/// Bytes of the zeroed device state RouterFused's `state` points to.
+std::size_t RouterFusedStateBytes();
+/// One to eight rows of the router projection and its top-k in one launch;
+/// logits are [tokens][m] with the first n_experts columns softmaxed.
+/// False (nothing launched) when the shape or weight type is not covered.
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                 std::int32_t* ids, float* weights, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream);
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,
                std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                hipStream_t stream);
