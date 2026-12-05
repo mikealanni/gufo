@@ -1594,17 +1594,22 @@ class Guard:
             "judge": self.judge is not None and self.judge.proc is not None
             and self.judge.proc.returncode is None})
 
+    async def start_judge(self):
+        # Loads next to gufo; self.judge stays None (patterns only) until the sidecar answers READY.
+        t0 = time.time()
+        judge = Judge(self.a.gufo_bin, self.a.judge_model, self.a.npu_dir, judge_prompt(self.a.judge_model))
+        try:
+            await judge.start()
+        except Exception as exc:
+            log(f"judge sidecar unavailable ({exc}); using patterns and memory watchdog only")
+            return
+        self.judge = judge
+        log(f"judge sidecar ready in {time.time() - t0:.1f}s")
+
     async def run(self):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
         if self.a.judge_model:
-            try:
-                self.judge = Judge(self.a.gufo_bin, self.a.judge_model, self.a.npu_dir,
-                                   judge_prompt(self.a.judge_model))
-                await self.judge.start()
-                log("judge sidecar ready")
-            except Exception as exc:
-                log(f"judge sidecar unavailable ({exc}); using patterns and memory watchdog only")
-                self.judge = None
+            asyncio.create_task(self.start_judge())
         asyncio.create_task(self.memory_watchdog())
         asyncio.create_task(self.kfd_watchdog())
         asyncio.create_task(self.supervisor())
