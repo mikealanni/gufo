@@ -158,6 +158,14 @@ WeightType SmallType(GgmlType type) {
 // The tier's tiled kernels compute whole column tiles; below this width the
 // matrix-vector kernels read each weight once per row and win outright.
 constexpr std::uint32_t kVecBatch = 8;
+
+// Decode weight warming (Executor::WarmWeights): the first bytes of each
+// attention output projection during the recurrence or attention, with the
+// FFN mixer's down projection, and the next attention mixer's down projection
+// after the MoE.
+constexpr std::size_t kWarmOutputBytes = std::size_t{12} << 20;
+constexpr std::size_t kWarmMixerBytes = std::size_t{4} << 20;
+constexpr std::uint32_t kWarmBlocks = 40;
 constexpr std::uint32_t kWidePrefillRows = 256;
 constexpr std::uint32_t kRoutedWideTokens =
     3072;  ///< per-expert wide gate/up and down tiles from here
@@ -1334,6 +1342,11 @@ void Session::Reset(bool reuse_mtp) {
 }
 
 Executor::~Executor() {
+  for (hipEvent_t event : {warm_fork_, warm_done_})
+    if (event != nullptr)
+      (void)hipEventDestroy(event);
+  if (warm_stream_ != nullptr)
+    (void)hipStreamDestroy(warm_stream_);
   if (gdn_chunk_scratch_ != nullptr) {
     (void)hipStreamSynchronize(stream_);
     (void)hipFree(gdn_chunk_scratch_);
@@ -1410,6 +1423,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     return nullptr;
   }
   if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
+    return nullptr;
+  }
+  if (!Check(hipStreamCreate(&e->warm_stream_), "weight warm stream",
+             error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->warm_fork_, hipEventDisableTiming),
+             "weight warm fork event", error_msg) ||
+      !Check(hipEventCreateWithFlags(&e->warm_done_, hipEventDisableTiming),
+             "weight warm join event", error_msg)) {
     return nullptr;
   }
   if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
@@ -3801,6 +3822,9 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     chunk_scratch = gdn_chunk_scratch_;
     chunk_scratch_bytes = gdn_chunk_scratch_bytes_;
   }
+  if (project_output)
+    WarmWeights(n_tokens, &l.hc_ffn.down, kWarmMixerBytes, &l.ssm_out,
+                kWarmOutputBytes);
   GatedDeltaNet(qkv, qkv_stride, z, z_stride, s_.alpha_beta, l.ssm_conv1d.f32(),
                 l.ssm_a.f32(), l.ssm_dt.f32(), l.ssm_norm.f32(), s.conv_state,
                 s_.conv_scratch, s_.qn, s_.kn, s_.gdn_raw, s.state, s_.gdn_out,
@@ -4038,6 +4062,9 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
     UnpackQGate(s_.qg, 2 * c.AttentionQDim(), s_.q, s_.attn_gate, nullptr,
                 nullptr, n_tokens, c.num_heads, c.head_dim, 0, stream_);
   }
+  if (project_output)
+    WarmWeights(n_tokens, &l.hc_ffn.down, kWarmMixerBytes, &l.attn_out,
+                kWarmOutputBytes);
   if (!prepared) {
     RmsNormRows(s_.q, l.attn_q_norm.f32(), s_.q, n_tokens * c.num_heads,
                 c.head_dim, 1, c.rms_eps, stream_);
@@ -4803,9 +4830,75 @@ GraphLog g_graph_log;
 
 }  // namespace
 
+namespace {
+
+/// Bytes of a weight as the decode GEMV reads it (0 for an unhandled type).
+std::size_t DecodeWeightBytes(const DeviceTensor& w) {
+  const std::size_t n = std::size_t{w.rows} * w.cols * w.experts;
+  switch (w.decode_data != nullptr ? w.decode_type : w.type) {
+    case GgmlType::kQ8_0:
+      return n / 32 * 34;
+    case GgmlType::kQ4_1:
+      return n / 32 * 20;
+    case GgmlType::kQ5_1:
+      return n / 32 * 24;
+    case GgmlType::kF16:
+    case GgmlType::kBF16:
+      return n * 2;
+    case GgmlType::kF32:
+      return n * 4;
+    default:
+      return 0;
+  }
+}
+
+}  // namespace
+
+void Executor::WarmWeights(std::uint32_t n_tokens, const DeviceTensor* a,
+                           std::size_t a_bytes, const DeviceTensor* b,
+                           std::size_t b_bytes) const {
+  if (prefill_phase || warm_off_ || n_tokens != 1)
+    return;
+  WarmRanges ranges;
+  for (auto [w, bytes] : {std::pair{a, a_bytes}, std::pair{b, b_bytes}}) {
+    if (w == nullptr || w->empty() || bytes == 0)
+      continue;
+    bytes = std::min(bytes, DecodeWeightBytes(*w)) / 16 * 16;
+    if (bytes == 0)
+      continue;
+    ranges.data[ranges.count] =
+        w->decode_data != nullptr ? w->decode_data : w->data;
+    ranges.bytes[ranges.count++] = bytes;
+  }
+  if (ranges.count == 0)
+    return;
+  if (hipEventRecord(warm_fork_, stream_) != hipSuccess ||
+      hipStreamWaitEvent(warm_stream_, warm_fork_, 0) != hipSuccess)
+    return;
+  WarmRangesLaunch(ranges, kWarmBlocks, warm_stream_);
+  warm_pending_ = true;
+}
+
+void Executor::JoinWarm() const {
+  if (!warm_pending_)
+    return;
+  warm_pending_ = false;
+  if (hipEventRecord(warm_done_, warm_stream_) != hipSuccess ||
+      hipStreamWaitEvent(stream_, warm_done_, 0) != hipSuccess)
+    (void)hipStreamSynchronize(warm_stream_);
+}
+
 bool Executor::Run(Session& session, std::uint64_t key, bool graph,
-                   const std::function<bool()>& body, std::string* error_msg,
+                   const std::function<bool()>& pass, std::string* error_msg,
                    bool synchronize, const char* label) const {
+  // Every pass (and so every capture) ends with its weight warming joined.
+  const auto body = [&] {
+    struct Join {
+      const Executor* executor;
+      ~Join() { executor->JoinWarm(); }
+    } join{this};
+    return pass();
+  };
   // A batch shape runs eagerly once before it is captured: the first pass
   // grows the GEMM tier's arena, which capture forbids.
   if (graph && session.warmed_.contains(key)) {
@@ -5265,6 +5358,8 @@ bool Executor::ForwardBodyRange(
                  error_msg) ||
           !Moe(l, s_.mixed, s_.block_out, rows, error_msg))
         return false;
+      if (il + 1 < end_layer)
+        WarmWeights(rows, &layers[il + 1].hc_attn.down, kWarmMixerBytes);
       if (!NanProbeRows("moeR", s_.block_out, rows, c.hidden_size, il,
                         error_msg))
         return false;
@@ -7206,6 +7301,12 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
                        std::uint32_t pool_grid, const float* hidden_source,
                        MtpTrace* trace, bool kv_only, bool full_vocab,
                        bool greedy) const {
+  struct WarmOff {
+    bool& flag;
+    bool previous;
+    explicit WarmOff(bool& f) : flag(f), previous(f) { flag = true; }
+    ~WarmOff() { flag = previous; }
+  } warm_off{warm_off_};
   const Config& c = config();
   const DeviceLayer& l = model_->mtp();
   const std::uint32_t hc_dim = c.HcDim();
