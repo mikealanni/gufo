@@ -1545,15 +1545,18 @@ __global__ void NarrowKernel(const float* x, T* out, std::size_t count) {
 constexpr unsigned kSmallGemmRows = 4;
 template<WeightType type, unsigned tokens, bool grouped = false,
          bool kWhole = false>
-__global__ void SmallGemmKernel(const void* w, const float* x, float* out,
-                                std::uint32_t m, std::uint32_t k) {
+__device__ __forceinline__ void SmallGemmBody(std::uint32_t bx,
+                                              std::uint32_t by, const void* w,
+                                              const float* x, float* out,
+                                              std::uint32_t m,
+                                              std::uint32_t k) {
   if constexpr (grouped) {
-    x += std::size_t{blockIdx.y} * tokens * k;
-    out += std::size_t{blockIdx.y} * tokens * m;
+    x += std::size_t{by} * tokens * k;
+    out += std::size_t{by} * tokens * m;
   }
   const std::uint32_t lane = threadIdx.x % warpSize;
   const std::uint32_t row =
-      blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+      bx * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   if (row >= m) {
     return;
   }
@@ -1657,6 +1660,14 @@ __global__ void SmallGemmKernel(const void* w, const float* x, float* out,
       out[static_cast<std::size_t>(j) * m + row] = total;
     }
   }
+}
+
+template<WeightType type, unsigned tokens, bool grouped = false,
+         bool kWhole = false>
+__global__ void SmallGemmKernel(const void* w, const float* x, float* out,
+                                std::uint32_t m, std::uint32_t k) {
+  SmallGemmBody<type, tokens, grouped, kWhole>(blockIdx.x, blockIdx.y, w, x,
+                                               out, m, k);
 }
 
 __global__ void PleGateKernel(const float* key_n, const float* query_n,
@@ -4142,14 +4153,10 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
 template<unsigned MaxExperts>
-__global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
-                                 std::int32_t* ids, float* weights,
-                                 std::uint32_t n_experts, std::uint32_t k) {
-  __shared__ float probs[1024];
-  __shared__ float shared[32];
-  __shared__ std::uint32_t chosen[32];
-  __shared__ float chosen_p[32];
-  const std::uint32_t t = blockIdx.x;
+__device__ __forceinline__ void RouterTopKBody(
+    std::uint32_t t, const float* logits, std::uint32_t stride,
+    std::int32_t* ids, float* weights, std::uint32_t n_experts, std::uint32_t k,
+    float* probs, float* shared, std::uint32_t* chosen, float* chosen_p) {
   const float* src = logits + static_cast<std::size_t>(t) * stride;
   float local_max = -INFINITY;
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
@@ -4217,6 +4224,18 @@ __global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
       weights[t * k + slot] = chosen_p[slot] / sum;
     }
   }
+}
+
+template<unsigned MaxExperts>
+__global__ void RouterTopKKernel(const float* logits, std::uint32_t stride,
+                                 std::int32_t* ids, float* weights,
+                                 std::uint32_t n_experts, std::uint32_t k) {
+  __shared__ float probs[1024];
+  __shared__ float shared[32];
+  __shared__ std::uint32_t chosen[32];
+  __shared__ float chosen_p[32];
+  RouterTopKBody<MaxExperts>(blockIdx.x, logits, stride, ids, weights,
+                             n_experts, k, probs, shared, chosen, chosen_p);
 }
 
 /// grid (tokens, dim chunks of kThreads). Up to kMaxSlots slots, every read
@@ -12273,6 +12292,131 @@ __global__ void ExpertCountsKernel(const std::int32_t* ids,
       blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
   if (i < slots && ids[i] >= 0) {
     atomicAdd(counts + ids[i], 1u);
+  }
+}
+
+/// Counters of RouterFusedKernel, zero between launches.
+struct RouterFusedState {
+  unsigned done;    ///< projection blocks finished
+  unsigned exited;  ///< selection blocks finished
+};
+
+/// A decode pass's router in one launch: SmallGemmKernel's rows (eight per
+/// block) and then RouterTopKKernel's block per token, which waits for every
+/// logit row. Each wave and block keeps its kernel's arithmetic.
+template<WeightType type, unsigned tokens, bool kWhole>
+__launch_bounds__(kThreads) __global__
+    void RouterFusedKernel(const void* w, const float* x, float* logits,
+                           std::uint32_t m, std::uint32_t k, std::int32_t* ids,
+                           float* weights, std::uint32_t n_experts,
+                           std::uint32_t top_k, RouterFusedState* st) {
+  __shared__ float probs[1024];
+  __shared__ float shared[32];
+  __shared__ std::uint32_t chosen[32];
+  __shared__ float chosen_p[32];
+  constexpr std::uint32_t kRows = kThreads / 32;
+  const std::uint32_t gemm_blocks = (m + kRows - 1) / kRows;
+  if (blockIdx.x < gemm_blocks) {
+    SmallGemmBody<type, tokens, false, kWhole>(blockIdx.x, 0, w, x, logits, m,
+                                               k);
+    FusedDone(&st->done);
+    return;
+  }
+  FusedWait(&st->done, gemm_blocks);
+  RouterTopKBody<512>(blockIdx.x - gemm_blocks, logits, m, ids, weights,
+                      n_experts, top_k, probs, shared, chosen, chosen_p);
+  __syncthreads();
+  if (threadIdx.x == 0 &&
+      __hip_atomic_fetch_add(&st->exited, 1u, __ATOMIC_ACQ_REL,
+                             __HIP_MEMORY_SCOPE_AGENT) == tokens - 1) {
+    FusedClear(&st->done);
+    FusedClear(&st->exited);
+  }
+}
+
+std::size_t RouterFusedStateBytes() {
+  return sizeof(RouterFusedState);
+}
+
+namespace {
+
+template<WeightType type, unsigned tokens>
+void LaunchRouterFused(const void* w, const float* x, float* logits,
+                       std::uint32_t m, std::uint32_t k, std::int32_t* ids,
+                       float* weights, std::uint32_t n_experts,
+                       std::uint32_t top_k, void* state, hipStream_t stream) {
+  constexpr std::uint32_t kRows = kThreads / 32;
+  const bool whole = (reinterpret_cast<std::uintptr_t>(w) |
+                      reinterpret_cast<std::uintptr_t>(x)) %
+                             16 ==
+                         0 &&
+                     k % (32 * 4 * 4) == 0;
+  const dim3 grid((m + kRows - 1) / kRows + tokens);
+  const auto st = static_cast<RouterFusedState*>(state);
+  if (whole) {
+    hipLaunchKernelGGL((RouterFusedKernel<type, tokens, true>), grid,
+                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                       weights, n_experts, top_k, st);
+  } else {
+    hipLaunchKernelGGL((RouterFusedKernel<type, tokens, false>), grid,
+                       dim3(kThreads), 0, stream, w, x, logits, m, k, ids,
+                       weights, n_experts, top_k, st);
+  }
+}
+
+template<WeightType type>
+void RouterFusedForType(const void* w, const float* x, float* logits,
+                        std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                        std::int32_t* ids, float* weights,
+                        std::uint32_t n_experts, std::uint32_t top_k,
+                        void* state, hipStream_t stream) {
+  switch (tokens) {
+#define GUFO_ROUTER_FUSED(n)                                            \
+  case n:                                                               \
+    return LaunchRouterFused<type, n>(w, x, logits, m, k, ids, weights, \
+                                      n_experts, top_k, state, stream)
+    GUFO_ROUTER_FUSED(1);
+    GUFO_ROUTER_FUSED(2);
+    GUFO_ROUTER_FUSED(3);
+    GUFO_ROUTER_FUSED(4);
+    GUFO_ROUTER_FUSED(5);
+    GUFO_ROUTER_FUSED(6);
+    GUFO_ROUTER_FUSED(7);
+    GUFO_ROUTER_FUSED(8);
+#undef GUFO_ROUTER_FUSED
+    default:
+      throw std::logic_error("fused router requires 1-8 token rows");
+  }
+}
+
+}  // namespace
+
+bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
+                 std::uint32_t tokens, std::uint32_t m, std::uint32_t k,
+                 std::int32_t* ids, float* weights, std::uint32_t n_experts,
+                 std::uint32_t top_k, void* state, hipStream_t stream) {
+  if (state == nullptr || tokens == 0 || tokens > 8 || n_experts > 512 ||
+      top_k > 32 || m <= n_experts) {
+    return false;
+  }
+  switch (type) {
+    case WeightType::kF32:
+      RouterFusedForType<WeightType::kF32>(w, x, logits, tokens, m, k, ids,
+                                           weights, n_experts, top_k, state,
+                                           stream);
+      return true;
+    case WeightType::kF16:
+      RouterFusedForType<WeightType::kF16>(w, x, logits, tokens, m, k, ids,
+                                           weights, n_experts, top_k, state,
+                                           stream);
+      return true;
+    case WeightType::kBF16:
+      RouterFusedForType<WeightType::kBF16>(w, x, logits, tokens, m, k, ids,
+                                            weights, n_experts, top_k, state,
+                                            stream);
+      return true;
+    default:
+      return false;
   }
 }
 

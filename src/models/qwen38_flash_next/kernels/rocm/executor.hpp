@@ -1087,6 +1087,8 @@ private:
   void* hc_fused_state_{nullptr};
   /// GatedDeltaNet's fused-pass counters (zeroed).
   void* gdn_fused_state_{nullptr};
+  /// RouterFused's counters (zeroed).
+  void* router_fused_state_{nullptr};
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
