@@ -57,3 +57,19 @@ void mul_mat_vec_moe_batch_wave64(const void* gate, const void* up,
                                  float* output, int k, int rows,
                                  int experts_used, int input_stride,
                                  hipStream_t stream);
+
+// Two-bit sketch of a Q6_K draft head: build (k a multiple of 256, at most
+// 3072), then sketch logits for every row and the exact dense logit for each
+// row within `margin` of the largest. Rows below prefix_rows read `weights`,
+// the rest `tail_weights`. counters: two zeroed words, zero again after.
+void sketch_q6k_build_dispatch(const void* weights, void* codes, void* scales,
+                               float* row_scales, int k, int rows,
+                               hipStream_t stream);
+void mul_mat_vec_q6k_sketch_dispatch(const void* codes, const void* scales,
+                                     const float* row_scales,
+                                     const void* weights,
+                                     const void* tail_weights,
+                                     const block_q8_1* input, float* output,
+                                     uint32_t* counters, int k, int rows,
+                                     int prefix_rows, float margin,
+                                     hipStream_t stream);
