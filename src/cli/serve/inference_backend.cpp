@@ -7717,11 +7717,15 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
             &resolved_disk_cache_config.model_artifact_fingerprint, error)) {
       return false;
     }
-    if (DiskCacheEnabled(resolved_disk_cache_config) && (mtp || dflash) &&
+    // Persisted sessions hold the MTP head's state; the DFlash2 drafter is
+    // rebuilt from the trunk after a restore.
+    if (DiskCacheEnabled(resolved_disk_cache_config) &&
+        (mtp || dflash || automatic) &&
         resolved_disk_cache_config.draft_model_artifact_fingerprint.empty() &&
         !FingerprintArtifactFile(
-            mtp ? "Qwen3.8-Flash-Next MTP" : "Qwen3.8-Flash-Next DFlash2",
-            speculative_config.draft_model_path,
+            dflash ? "Qwen3.8-Flash-Next DFlash2" : "Qwen3.8-Flash-Next MTP",
+            automatic ? speculative_config.secondary_model_path
+                      : speculative_config.draft_model_path,
             &resolved_disk_cache_config.draft_model_artifact_fingerprint,
             error)) {
       return false;
@@ -8113,8 +8117,9 @@ bool InferenceBackend::load(
              "its draft sidecar");
     return false;
   }
-  if ((use_mtp || use_dflash) && (speculative_config.max_draft_tokens == 0 ||
-                                  speculative_config.min_draft_tokens != 1)) {
+  if ((use_mtp || use_dflash || use_auto) &&
+      (speculative_config.max_draft_tokens == 0 ||
+       speculative_config.min_draft_tokens != 1)) {
     SetError(error,
              "Qwen3.8-Flash-Next drafts a fixed chain; custom draft "
              "floors are unsupported");
@@ -8122,7 +8127,7 @@ bool InferenceBackend::load(
   }
   if (DiskCacheEnabled(disk_cache_config) &&
       (!IsSha256Hex(disk_cache_config.model_artifact_fingerprint) ||
-       ((use_mtp || use_dflash) &&
+       ((use_mtp || use_dflash || use_auto) &&
         !IsSha256Hex(disk_cache_config.draft_model_artifact_fingerprint)) ||
        disk_cache_config.capacity_bytes == 0)) {
     SetError(error,

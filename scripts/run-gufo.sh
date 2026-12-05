@@ -11,7 +11,8 @@
 #
 # Required: GUFO_MODEL = the GGUF (for flash-next the first shard, ...-00001-of-00003.gguf)
 # Optional: GUFO_MTP (flash-next: shared Q8_0 sidecar; qwen4-35b: its Q8_0 MTP GGUF, or "builtin" for the head inside the checkpoint; 27b: MTP GGUF; 35b: "embedded" by default),
-#           GUFO_DFLASH (DFlash2 draft GGUF. flash-next uses it alone when set, unless GUFO_FN_SPEC=mtp;
+#           GUFO_DFLASH (DFlash2 draft GGUF. qwen4-35b: with GUFO_SPEC=auto and the MTP sidecar the server picks per request (default is MTP only), defaulting to ~/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf;
+#                        flash-next uses it alone when set, unless GUFO_FN_SPEC=mtp;
 #                        27b/35b: with an MTP head the server picks per request),
 #           GUFO_PREFILL_CHUNK (default 8192; the pass size while another request is decoding or waiting),
 #           GUFO_BIN, PORT, JOBS, GUFO_CONTEXT (default 131072 for flash-next, 262144 for 27b and 35b), GUFO_EFFORT,
@@ -110,8 +111,13 @@ elif [ "$KIND" = ling32 ]; then
   [ "${GUFO_SPEC:-}" != off ] && SPEC=(--speculative mtp --mtp-model embedded)
 elif [ "$KIND" = qwen4-35b ]; then
   [ "$MTP" = builtin ] && MTP=$GUFO_MODEL
+  [ -z "$DFLASH" ] && [ -f "$HOME/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" ] && DFLASH=$HOME/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf
   if [ -n "$MTP" ] && [ -f "$MTP" ]; then
-    SPEC=(--speculative mtp --mtp-model "$MTP")
+    if [ "${GUFO_SPEC:-mtp}" = auto ] && [ -n "$DFLASH" ] && [ -f "$DFLASH" ]; then
+      SPEC=(--speculative auto --mtp-model "$MTP" --dflash-model "$DFLASH")
+    else
+      SPEC=(--speculative mtp --mtp-model "$MTP")
+    fi
   else
     echo "WARNING: no MTP sidecar (set GUFO_MTP to the mtp-Qwen4-35B-A3B Q8_0 GGUF): running without speculative decoding." >&2
   fi
