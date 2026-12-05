@@ -1494,12 +1494,15 @@ class Guard:
         except (TypeError, ValueError):
             limit = 32
         limit = max(1, min(limit, CHAT_MAX_TOKENS))
+        log(f"small model request: {len(messages)} messages, {sum(len(t) for _, t in messages)} chars, max_tokens={limit}")
+        t0 = time.time()
         text = None
         if messages:
             try:
                 text = await self.judge.chat(messages, limit) if self.judge is not None else None
             except (asyncio.TimeoutError, RuntimeError, OSError):
                 text = None
+        log(f"small model answer in {time.time() - t0:.2f}s: {text!r}" if text is not None else "small model unavailable (judge has no chat)")
         if text is None:
             return web.json_response({"error": {"message": "small model unavailable"}}, status=503)
         text = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
