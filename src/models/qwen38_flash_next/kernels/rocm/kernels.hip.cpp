@@ -11508,6 +11508,34 @@ __launch_bounds__(kThreads) __global__ void GdnDecodeFusedKernel(
   }
 }
 
+namespace {
+
+__global__ __launch_bounds__(256) void WarmRangesKernel(WarmRanges ranges,
+                                                        unsigned* sink) {
+  unsigned acc = 0;
+  for (int r = 0; r < ranges.count; ++r) {
+    const auto* p = static_cast<const uint4*>(ranges.data[r]);
+    const std::size_t n = ranges.bytes[r] / sizeof(uint4);
+    for (std::size_t i = std::size_t{blockIdx.x} * blockDim.x + threadIdx.x;
+         i < n; i += std::size_t{gridDim.x} * blockDim.x) {
+      const uint4 v = p[i];
+      acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+  }
+  if (acc == 0x9e3779b9u && sink != nullptr)
+    *sink = acc;
+}
+
+}  // namespace
+
+void WarmRangesLaunch(const WarmRanges& ranges, std::uint32_t blocks,
+                      hipStream_t stream) {
+  if (ranges.count == 0 || blocks == 0)
+    return;
+  hipLaunchKernelGGL(WarmRangesKernel, dim3(blocks), dim3(256), 0, stream,
+                     ranges, nullptr);
+}
+
 std::size_t GdnFusedStateBytes() {
   return sizeof(GdnFusedState);
 }

@@ -720,6 +720,20 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    bool conv_half = false, void* chunk_scratch = nullptr,
                    std::size_t chunk_scratch_bytes = 0,
                    void* fused_state = nullptr);
+/// Byte ranges a decode pass reads soon (weights): WarmRanges reads them so
+/// that their later reads hit the last-level cache (MALL).
+struct WarmRanges {
+  static constexpr int kMax = 4;
+  const void* data[kMax]{};
+  std::size_t bytes[kMax]{};
+  int count{0};
+};
+
+/// Reads every range of `ranges` with `blocks` blocks; the values are
+/// discarded. Only the cache state changes.
+void WarmRangesLaunch(const WarmRanges& ranges, std::uint32_t blocks,
+                      hipStream_t stream);
+
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows runs as one launch.
 std::size_t GdnFusedStateBytes();
