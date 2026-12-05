@@ -3854,6 +3854,7 @@ int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& rea
   opt.gguf = model;
   opt.programs = programs;
   opt.context = 4096;
+  const bool shared = std::getenv("GUFO_JUDGE_CHAT") != nullptr;
   opt.rows = 512;  // decision passes: one 512-row program per layer
   opt.decision = true;
   std::string err;
@@ -3862,6 +3863,28 @@ int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& rea
     std::fprintf(stderr, "d1 engine: %s\n", err.c_str());
     return 1;
   }
+  std::unique_ptr<gufo::models::lfm3::npu::Engine> chat_engine;
+  std::shared_ptr<gufo::models::lfm3::Tokenizer> chat_tok;
+  std::uint32_t chat_eos = 7;
+  if (shared) {
+    gufo::models::lfm3::npu::Options copt;
+    copt.gguf = model;
+    copt.programs = programs;
+    copt.context = 4096;
+    setenv("GUFO_LFM3_INT4", "1", 0);
+    chat_engine = gufo::models::lfm3::npu::Engine::Create(copt, &err);
+    if (!chat_engine) {
+      std::fprintf(stderr, "d1 chat engine: %s\n", err.c_str());
+      return 1;
+    }
+    chat_tok = std::shared_ptr<gufo::models::lfm3::Tokenizer>(gufo::models::lfm3::Tokenizer::Load(reader, &err).release());
+    if (!chat_tok) {
+      std::fprintf(stderr, "d1 chat tokenizer: %s\n", err.c_str());
+      return 1;
+    }
+    chat_eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id").value_or(7);
+  }
+  const int judge_threads = omp_get_max_threads();
   auto oracle = std::getenv("GUFO_D1_ORACLE") ? gufo::models::lfm3::Weights::Bind(reader, &err) : std::nullopt;
   const auto forward = [&](std::span<const std::uint32_t> tokens, std::span<const std::int32_t> groups, std::span<const std::uint32_t> sequences,
                            std::span<const std::uint32_t> slots, std::span<const std::uint32_t> vocabulary, std::span<float> logits) {
@@ -3887,8 +3910,89 @@ int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& rea
   }
   std::printf("READY\n");
   std::fflush(stdout);
+  const auto escape_line = [](std::string_view text) {
+    std::string out;
+    for (const char ch : text) {
+      if (ch == '\\') out += "\\\\";
+      else if (ch == '\n') out += "\\n";
+      else if (ch == '\t') out += "\\t";
+      else if (ch == '\r') out += "\\r";
+      else out.push_back(ch);
+    }
+    return out;
+  };
+  // Chat line: "<0x01>CHAT<TAB>max_new<TAB>role<TAB>content<TAB>role<TAB>content..." (contents escaped like judge lines). The answer is one
+  // line "CHATOUT<TAB>tokens<TAB>ms<TAB>escaped text", or "CHATERR<TAB>reason".
+  const auto chat = [&](const std::string& line) {
+    std::vector<std::string> fields;
+    for (std::size_t at = 0; at <= line.size();) {
+      const auto next = line.find('\t', at);
+      fields.push_back(line.substr(at, next == std::string::npos ? std::string::npos : next - at));
+      if (next == std::string::npos) break;
+      at = next + 1;
+    }
+    if (fields.size() < 4 || fields.size() % 2 != 0) {
+      std::printf("CHATERR\tbad request\n");
+      return;
+    }
+    const std::uint32_t max_new = static_cast<std::uint32_t>(std::clamp(std::atoi(fields[1].c_str()), 1, 256));
+    std::vector<std::pair<std::string, std::string>> msgs;
+    for (std::size_t i = 2; i + 1 < fields.size(); i += 2) msgs.emplace_back(fields[i], UnescapeJev(fields[i + 1]));
+    const auto ids = chat_tok->Encode(gufo::models::lfm3::Tokenizer::Render(msgs, false));
+    constexpr std::size_t kMaxChatPrompt = 3000;
+    if (ids.empty() || ids.size() > kMaxChatPrompt) {
+      std::printf("CHATERR\tprompt of %zu tokens is outside 1..%zu\n", ids.size(), kMaxChatPrompt);
+      return;
+    }
+    const auto t0 = Clock::now();
+    chat_engine->Reset();
+    std::vector<float> hd;
+    constexpr int kChatPrefillThreads = 12, kChatDecodeThreads = 2;
+    omp_set_num_threads(kChatPrefillThreads);
+    for (std::size_t o = 0, m = 0; o < ids.size(); o += m) {
+      m = std::min<std::size_t>(ids.size() - o, chat_engine->PrefillRows());
+      if (!chat_engine->Step(std::span<const std::uint32_t>(&ids[o], m), &hd)) {
+        omp_set_num_threads(judge_threads);
+        std::printf("CHATERR\tstep failed\n");
+        return;
+      }
+      chat_engine->Commit(static_cast<std::uint32_t>(m));
+    }
+    const std::size_t hidden = hd.size() / std::min<std::size_t>(ids.size(), chat_engine->PrefillRows());
+    std::uint32_t next = chat_engine->Argmax(&hd[hd.size() - hidden]);
+    omp_set_num_threads(kChatDecodeThreads);
+    std::string text;
+    std::uint32_t produced = 0;
+    bool failed = false;
+    while (produced < max_new && next != chat_eos && !chat_tok->IsStop(next)) {
+      text += chat_tok->Decode(std::span<const std::uint32_t>(&next, 1));
+      ++produced;
+      if (produced == max_new) break;
+      if (const auto blank = text.find("\n\n"); blank != std::string::npos && text.find_first_not_of(" \n") < blank) {
+        text.resize(blank);
+        break;
+      }
+      if (!chat_engine->Step(std::span<const std::uint32_t>(&next, 1), &hd)) {
+        failed = true;
+        break;
+      }
+      chat_engine->Commit(1);
+      next = chat_engine->Argmax(hd.data());
+    }
+    omp_set_num_threads(judge_threads);
+    if (failed) {
+      std::printf("CHATERR\tstep failed\n");
+      return;
+    }
+    std::printf("CHATOUT\t%u\t%.1f\t%s\n", produced, Ms(t0), escape_line(text).c_str());
+  };
   std::string line;
   while (std::getline(std::cin, line)) {
+    if (shared && line.rfind("\x01" "CHAT\t", 0) == 0) {
+      chat(line.substr(5));
+      std::fflush(stdout);
+      continue;
+    }
     const auto tab = line.find('\t');
     const std::string question = UnescapeJev(std::string_view(line).substr(0, tab));
     const std::string context = tab == std::string::npos ? std::string() : UnescapeJev(std::string_view(line).substr(tab + 1));
