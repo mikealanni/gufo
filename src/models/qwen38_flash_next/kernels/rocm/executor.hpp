@@ -667,6 +667,14 @@ private:
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
   /// `label` names the pass in the GUFO_GRAPH_LOG=1 capture/launch log.
+  /// Queues reads of the first `bytes` of each weight on warm_stream_ once
+  /// the main stream reaches this point (decode passes only), so the weights
+  /// a later kernel reads are in the last-level cache.
+  void WarmWeights(std::uint32_t n_tokens, const DeviceTensor* a,
+                   std::size_t a_bytes, const DeviceTensor* b = nullptr,
+                   std::size_t b_bytes = 0) const;
+  /// Orders the main stream after the queued reads.
+  void JoinWarm() const;
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
            bool synchronize = true, const char* label = "trunk") const;
@@ -1085,6 +1093,16 @@ private:
   mutable PendingCombine pending_combine_;
   /// HcMixQ8Fused's counters and intermediates (HcMixQ8FusedStateBytes).
   void* hc_fused_state_{nullptr};
+  /// Weight warming (WarmWeights): a read-only side stream that fills the
+  /// last-level cache with weights a later kernel reads while short
+  /// latency-bound kernels leave DRAM idle.
+  hipStream_t warm_stream_{nullptr};
+  hipEvent_t warm_fork_{nullptr};
+  hipEvent_t warm_done_{nullptr};
+  mutable bool warm_pending_{false};
+  /// Set while the draft block runs: its single-row passes lose to the
+  /// extra stream dependencies.
+  mutable bool warm_off_{false};
   /// GatedDeltaNet's fused-pass counters (zeroed).
   void* gdn_fused_state_{nullptr};
   /// RouterFused's counters (zeroed).
