@@ -6234,7 +6234,33 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
     const WideSegment* rows =
         !whole && segment != 0 ? &wide_segments_[segment - 1] : nullptr;
     const std::size_t slot = local - 1;
-    for (std::size_t il = 0; il < session.linear_.size(); ++il) {
+    // One launch restores every layer's state and history when it can.
+    bool batched = false;
+    if (start == nullptr) {
+      GdnRestoreLayers batch;
+      bool fits = true;
+      for (std::size_t il = 0; il < session.linear_.size() && fits; ++il) {
+        auto& l = session.linear_[il];
+        if (l.state == nullptr)
+          continue;
+        if (batch.count == GdnRestoreLayers::kMax) {
+          fits = false;
+          break;
+        }
+        const auto& conv_rows = rows ? rows->conv[il] : l.conv_snapshots;
+        batch.state[batch.count] = l.state;
+        batch.rows[batch.count] = rows ? rows->state[il] : l.state_snapshots;
+        batch.conv[batch.count] = l.conv_state;
+        batch.conv_src[batch.count++] = conv_rows.rows[slot];
+      }
+      batched =
+          fits && conv_elems <= UINT32_MAX &&
+          RestoreGdnLayers(batch, local, c.ssm_num_k_heads, c.ssm_num_v_heads,
+                           static_cast<std::uint32_t>(conv_elems), stream_);
+      if (batched && !Check(hipGetLastError(), "state rollback", error_msg))
+        return false;
+    }
+    for (std::size_t il = 0; il < session.linear_.size() && !batched; ++il) {
       auto& l = session.linear_[il];
       if (l.state == nullptr) {
         continue;
