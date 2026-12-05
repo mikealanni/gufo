@@ -33,6 +33,24 @@ constexpr std::size_t GdnRollbackRowFloats(std::uint32_t row,
   return row == 0 ? std::size_t{v_heads} * dim * dim
                   : std::size_t{k_heads} * dim + v_heads * (dim + 2);
 }
+/// Rollback inputs of every linear-attention layer (RestoreGdnLayers).
+struct GdnRestoreLayers {
+  static constexpr int kMax = 40;
+  float* state[kMax]{};
+  RollbackRows rows[kMax]{};
+  float* conv[kMax]{};
+  const float* conv_src[kMax]{};
+  int count{0};
+};
+
+/// RestoreGdnState of every layer plus its convolution history copy
+/// (conv_src to conv, conv_elems floats) in one launch. False, with nothing
+/// queued, when an address is not 16-byte aligned or there are too many
+/// layers; the caller then restores the layers one by one.
+bool RestoreGdnLayers(const GdnRestoreLayers& layers, std::uint32_t keep,
+                      std::uint32_t k_heads, std::uint32_t v_heads,
+                      std::uint32_t conv_elems, hipStream_t stream);
+
 void RestoreGdnState(float* state, RollbackRows snapshots, std::uint32_t keep,
                      std::uint32_t k_heads, std::uint32_t v_heads,
                      hipStream_t stream);
@@ -720,6 +738,20 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    bool conv_half = false, void* chunk_scratch = nullptr,
                    std::size_t chunk_scratch_bytes = 0,
                    void* fused_state = nullptr);
+/// Byte ranges a decode pass reads soon (weights): WarmRanges reads them so
+/// that their later reads hit the last-level cache (MALL).
+struct WarmRanges {
+  static constexpr int kMax = 4;
+  const void* data[kMax]{};
+  std::size_t bytes[kMax]{};
+  int count{0};
+};
+
+/// Reads every range of `ranges` with `blocks` blocks; the values are
+/// discarded. Only the cache state changes.
+void WarmRangesLaunch(const WarmRanges& ranges, std::uint32_t blocks,
+                      hipStream_t stream);
+
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows runs as one launch.
 std::size_t GdnFusedStateBytes();
