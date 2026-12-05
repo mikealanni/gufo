@@ -251,6 +251,8 @@ public:
     /// Zero-based completed trunk layers whose residual mean is captured, in
     /// the drafter's feature order.
     std::vector<std::uint32_t> dflash_layers;
+    /// Capture the attention mixer input of each listed layer instead.
+    bool dflash_mixed_input{false};
     /// YaRN frequency-scaling factor for the trunk's RoPE. 1 disables YaRN
     /// (plain theta, byte-identical to the pre-YaRN path); a caller that
     /// requests a context above the model's native length passes
@@ -887,6 +889,7 @@ private:
   float* dflash_capture_{nullptr};
   std::uint32_t dflash_capture_rows_{0};
   bool dflash_captures_last_layer_{false};
+  bool dflash_mixed_input_{false};
   std::vector<std::uint32_t> dflash_taps_;
   [[nodiscard]] const float* VerificationLogits() const {
     return selected_logits_ != nullptr ? selected_logits_ : s_.logits;

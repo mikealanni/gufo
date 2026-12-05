@@ -119,7 +119,8 @@ __global__ void dflash_noncausal_attention_wave_kernel(
     const float* __restrict__ block_v, float* __restrict__ out,
     uint32_t current_pos, uint32_t history_length, uint32_t block_count,
     uint32_t sliding_window, uint32_t num_q_heads, uint32_t num_kv_heads,
-    uint32_t head_dim, float scale, uint32_t history_capacity) {
+    uint32_t head_dim, float scale, uint32_t history_capacity,
+    uint32_t causal) {
   constexpr uint32_t kPrefetch = 32;
   const uint32_t tok = blockIdx.x, h = blockIdx.y * QueryHeads;
   if (tok >= block_count || h + QueryHeads > num_q_heads)
@@ -193,7 +194,9 @@ __global__ void dflash_noncausal_attention_wave_kernel(
 #pragma unroll
       for (unsigned g = 0; g < QueryHeads; ++g)
         scores[g * total_k + history_count + p] =
-            distance < sliding_window ? dot[g] * scale : -1e20F;
+            distance < sliding_window && !(causal && p > tok)
+                ? dot[g] * scale
+                : -1e20F;
     }
   }
   __syncthreads();
@@ -303,7 +306,8 @@ __global__ void dflash_noncausal_attention_kernel(
     const float* __restrict__ block_v, float* __restrict__ out,
     uint32_t current_pos, uint32_t history_length, uint32_t block_count,
     uint32_t sliding_window, uint32_t num_q_heads, uint32_t num_kv_heads,
-    uint32_t head_dim, float scale, uint32_t history_capacity) {
+    uint32_t head_dim, float scale, uint32_t history_capacity,
+    uint32_t causal) {
   const uint32_t tok = blockIdx.x;
   const uint32_t h = blockIdx.y;
   if (tok >= block_count || h >= num_q_heads)
@@ -352,7 +356,8 @@ __global__ void dflash_noncausal_attention_kernel(
                                   ? query_position - key_position
                                   : key_position - query_position;
     s_scores[history_count + p] =
-        distance < sliding_window ? dot * scale : -1e20F;
+        distance < sliding_window && !(causal && p > tok) ? dot * scale
+                                                          : -1e20F;
   }
   __syncthreads();
 
@@ -998,14 +1003,14 @@ void LaunchDFlashNonCausalAttentionScalar(
     std::uint32_t block_count, std::uint32_t sliding_window,
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, float scale, hipStream_t stream,
-    std::uint32_t history_capacity) {
+    std::uint32_t history_capacity, bool causal) {
   const auto geometry = DFlashAttentionGeometry(
       current_pos, history_length, block_count, sliding_window, num_q_heads);
   dflash_noncausal_attention_kernel<<<geometry.grid, 256, geometry.shared_bytes,
                                       stream>>>(
       q, injected_k, injected_v, block_k, block_v, out, current_pos,
       history_length, block_count, sliding_window, num_q_heads, num_kv_heads,
-      head_dim, scale, history_capacity);
+      head_dim, scale, history_capacity, causal ? 1U : 0U);
 }
 
 void LaunchDFlashNonCausalAttentionWave(
@@ -1015,7 +1020,7 @@ void LaunchDFlashNonCausalAttentionWave(
     std::uint32_t block_count, std::uint32_t sliding_window,
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, float scale, hipStream_t stream,
-    std::uint32_t history_capacity) {
+    std::uint32_t history_capacity, bool causal) {
   const auto geometry = DFlashAttentionGeometry(
       current_pos, history_length, block_count, sliding_window, num_q_heads);
   // Wider blocks benefit from two query heads per CTA. Keep narrow blocks
@@ -1029,14 +1034,14 @@ void LaunchDFlashNonCausalAttentionWave(
         <<<grid, 256, 2U * geometry.shared_bytes, stream>>>(
             q, injected_k, injected_v, block_k, block_v, out, current_pos,
             history_length, block_count, sliding_window, num_q_heads,
-            num_kv_heads, head_dim, scale, history_capacity);
+            num_kv_heads, head_dim, scale, history_capacity, causal ? 1U : 0U);
     return;
   }
   dflash_noncausal_attention_wave_kernel<1>
       <<<geometry.grid, 256, geometry.shared_bytes, stream>>>(
           q, injected_k, injected_v, block_k, block_v, out, current_pos,
           history_length, block_count, sliding_window, num_q_heads,
-          num_kv_heads, head_dim, scale, history_capacity);
+          num_kv_heads, head_dim, scale, history_capacity, causal ? 1U : 0U);
 }
 
 void LaunchDFlashNonCausalAttention(
@@ -1046,19 +1051,19 @@ void LaunchDFlashNonCausalAttention(
     std::uint32_t block_count, std::uint32_t sliding_window,
     std::uint32_t num_q_heads, std::uint32_t num_kv_heads,
     std::uint32_t head_dim, float scale, hipStream_t stream,
-    std::uint32_t history_capacity) {
+    std::uint32_t history_capacity, bool causal) {
   // Coalesced float4 reads cover all shipped DFlash2 head dimensions.
   if ((head_dim % 4U) == 0U) {
     LaunchDFlashNonCausalAttentionWave(
         q, injected_k, injected_v, block_k, block_v, out, current_pos,
         history_length, block_count, sliding_window, num_q_heads, num_kv_heads,
-        head_dim, scale, stream, history_capacity);
+        head_dim, scale, stream, history_capacity, causal);
     return;
   }
   LaunchDFlashNonCausalAttentionScalar(
       q, injected_k, injected_v, block_k, block_v, out, current_pos,
       history_length, block_count, sliding_window, num_q_heads, num_kv_heads,
-      head_dim, scale, stream, history_capacity);
+      head_dim, scale, stream, history_capacity, causal);
 }
 
 std::size_t DFlashSelectorScratchElements(std::uint32_t vocab_size) noexcept {

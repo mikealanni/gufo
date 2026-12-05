@@ -1,6 +1,7 @@
 #ifndef GUFO_MODELS_QWEN38_FLASH_NEXT_ENGINE_HPP_
 #define GUFO_MODELS_QWEN38_FLASH_NEXT_ENGINE_HPP_
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -329,6 +330,21 @@ private:
   /// Whole copies accepted in a row at copy_rows_ (two widen it).
   std::uint32_t copy_streak_{0};
   SpeculativeStats stats_;
+  /// With both an MTP head and a DFlash2 drafter loaded, proposes with
+  /// whichever has been committing more tokens per second in this request.
+  struct AutoDraft {
+    double rate[2]{};  ///< tokens/s: [0] MTP, [1] DFlash2
+    std::uint32_t samples[2]{};
+    std::uint32_t idle[2]{};
+    std::uint32_t steps{0};
+    std::uint32_t exploring{0};
+    bool have_last{false};
+    bool last_dflash{false};
+    bool chose_dflash{false};
+    std::size_t last_tokens{0};
+    std::chrono::steady_clock::time_point last;
+  } auto_;
+  [[nodiscard]] bool AutoChoosesDflash();
   std::shared_ptr<const qwen::vision::Prompt> image_prompt_;
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
       std::size_t token_count) const;

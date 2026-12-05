@@ -7638,11 +7638,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
+    const bool automatic =
+        speculative_config.backend == TextSpeculativeBackend::kAuto;
     const bool mtp = speculative_config.backend == TextSpeculativeBackend::kMtp;
     const bool dflash =
         speculative_config.backend == TextSpeculativeBackend::kDFlash;
     if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-        !mtp && !dflash) {
+        !mtp && !dflash && !automatic) {
       SetError(error,
                "Qwen3.8-Flash-Next HTTP models support only MTP or DFlash2 "
                "speculative decoding");
@@ -7659,8 +7661,16 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                "--dflash-model");
       return false;
     }
-    if ((mtp || dflash) && (speculative_config.max_draft_tokens == 0 ||
-                            speculative_config.min_draft_tokens != 1)) {
+    if (automatic && (speculative_config.draft_model_path.empty() ||
+                      speculative_config.secondary_model_path.empty())) {
+      SetError(error,
+               "Qwen3.8-Flash-Next auto decoding requires --mtp-model and "
+               "--dflash-model");
+      return false;
+    }
+    if ((mtp || dflash || automatic) &&
+        (speculative_config.max_draft_tokens == 0 ||
+         speculative_config.min_draft_tokens != 1)) {
       SetError(error,
                "Flash-Next drafting requires a positive draft limit "
                "and --min-draft-tokens 1");
@@ -7680,11 +7690,13 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
         models::qwen38_flash_next::ModelOptions{
             .max_context = max_context,
             .mtp_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kMtp
+                automatic ? speculative_config.secondary_model_path
+                : speculative_config.backend == TextSpeculativeBackend::kMtp
                     ? speculative_config.draft_model_path
                     : std::string{},
             .dflash_model_path =
-                speculative_config.backend == TextSpeculativeBackend::kDFlash
+                automatic || speculative_config.backend ==
+                                 TextSpeculativeBackend::kDFlash
                     ? speculative_config.draft_model_path
                     : std::string{},
             .max_draft_tokens = speculative_config.max_draft_tokens,
@@ -8091,8 +8103,11 @@ bool InferenceBackend::load(
       speculative_config.backend == TextSpeculativeBackend::kMtp;
   const bool use_dflash =
       speculative_config.backend == TextSpeculativeBackend::kDFlash;
+  const bool use_auto =
+      speculative_config.backend == TextSpeculativeBackend::kAuto;
   if (speculative_config.backend != TextSpeculativeBackend::kDisabled &&
-      !((use_mtp && model->HasMtp()) || (use_dflash && model->HasDflash()))) {
+      !((use_mtp && model->HasMtp()) || (use_dflash && model->HasDflash()) ||
+        (use_auto && model->HasMtp() && model->HasDflash()))) {
     SetError(error,
              "Flash-Next speculative decoding requires a model loaded with "
              "its draft sidecar");

@@ -1480,7 +1480,9 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     }
     e->dflash_capture_rows_ = e->options_.dflash_rows;
     e->dflash_taps_ = e->options_.dflash_layers;
+    e->dflash_mixed_input_ = e->options_.dflash_mixed_input;
     e->dflash_captures_last_layer_ =
+        !e->dflash_mixed_input_ &&
         std::find(e->dflash_taps_.begin(), e->dflash_taps_.end(),
                   c.num_layers - 1) != e->dflash_taps_.end();
     e->dflash_capture_ =
@@ -5121,13 +5123,36 @@ bool Executor::ForwardBodyRange(
                     false, n, il, error_msg))
         return false;
     }
-    const bool half_only = WidePrefill(n) && n <= options_.max_batch &&
-                           l.linear && DenseF16Route(l.ssm_in, n) &&
-                           l.ssm_alpha_beta.type == GgmlType::kF16 &&
-                           l.ssm_alpha_beta.cols == l.ssm_in.cols;
+    const bool mixed_tap = dflash_capture_ != nullptr && dflash_mixed_input_ &&
+                           std::find(dflash_taps_.begin(), dflash_taps_.end(),
+                                     il) != dflash_taps_.end();
+    if (mixed_tap && premixed) {
+      AssignError(error_msg, "DFlash mixed-input tap needs the layer mixer");
+      return false;
+    }
+    const bool half_only =
+        !mixed_tap && WidePrefill(n) && n <= options_.max_batch && l.linear &&
+        DenseF16Route(l.ssm_in, n) && l.ssm_alpha_beta.type == GgmlType::kF16 &&
+        l.ssm_alpha_beta.cols == l.ssm_in.cols;
     if (!premixed) {
       if (!HcMix(l.hc_attn, s_.res, normed, s_.mixed, s_.inject, n, error_msg,
                  half_only)) {
+        return false;
+      }
+    }
+    if (mixed_tap) {
+      const auto tap = std::find(dflash_taps_.begin(), dflash_taps_.end(), il);
+      const auto rows = std::min(n, dflash_capture_rows_);
+      const auto width = std::size_t{c.hidden_size} * sizeof(float);
+      const auto copied = hipMemcpy2DAsync(
+          dflash_capture_ +
+              static_cast<std::size_t>(tap - dflash_taps_.begin()) *
+                  c.hidden_size,
+          dflash_taps_.size() * width,
+          s_.mixed + static_cast<std::size_t>(n - rows) * c.hidden_size, width,
+          width, rows, hipMemcpyDeviceToDevice, stream_);
+      if (copied != hipSuccess) {
+        AssignError(error_msg, "DFlash mixed-input capture failed");
         return false;
       }
     }
@@ -5385,7 +5410,7 @@ bool Executor::ForwardBodyRange(
     } else if (!finish(n)) {
       return false;
     }
-    if (dflash_capture_ != nullptr) {
+    if (dflash_capture_ != nullptr && !dflash_mixed_input_) {
       const auto tap = std::find(dflash_taps_.begin(), dflash_taps_.end(), il);
       if (tap != dflash_taps_.end()) {
         const auto rows = std::min(n, dflash_capture_rows_);
@@ -5961,6 +5986,10 @@ bool Executor::ForwardPair(Session& session,
         prepared->valid = false;
         SetScratchHost(scratch, control, host_tokens);
         LoadCache(cache);
+        if (dflash_mixed_input_ &&
+            std::find(dflash_taps_.begin(), dflash_taps_.end(), il) !=
+                dflash_taps_.end())
+          return false;
         const DeviceLayer& l = layers[il];
         const bool linear = l.linear;
         const DeviceTensor& w = linear ? l.ssm_in : l.attn_qkv;

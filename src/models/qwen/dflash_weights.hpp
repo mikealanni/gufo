@@ -40,6 +40,13 @@ struct QwenDFlashConfig {
   /// Attention topology. DFlash-2 is non-causal inside the current block.
   std::uint32_t sliding_window{0};
 
+  /// True when block tokens attend only to earlier block tokens.
+  bool causal{false};
+
+  /// True when the drafter reads the attention mixer input of each tap layer
+  /// instead of the mean of that layer's residual streams.
+  bool tap_mixed_input{false};
+
   /// Number of transformer blocks in the draft model.
   std::uint32_t num_layers{0};
 

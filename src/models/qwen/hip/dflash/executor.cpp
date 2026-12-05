@@ -1295,8 +1295,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
         block_count, df_cfg.sliding_window,
         static_cast<std::uint32_t>(num_q_heads),
         static_cast<std::uint32_t>(num_kv_heads),
-        static_cast<std::uint32_t>(head_dim), scale, stream_,
-        history_capacity_);
+        static_cast<std::uint32_t>(head_dim), scale, stream_, history_capacity_,
+        df_cfg.causal);
     emit("attention", d_attn_out_, q_dim);
 
     RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,
