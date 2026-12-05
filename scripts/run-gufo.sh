@@ -49,7 +49,7 @@ JOBS=${JOBS:-2}
 # One executor serves every GLM session, so more than one job only queues.
 [ "$KIND" = glm ] && JOBS=${JOBS_GLM:-1}
 # Concurrent decode is not characterized on Qwen4-35B-A3B yet.
-[ "$KIND" = qwen4-35b ] && JOBS=${JOBS_QWEN4:-1}
+[ "$KIND" = qwen4-35b ] && JOBS=${JOBS_QWEN4:-2}
 CONTEXT=${GUFO_CONTEXT:-$DEFAULT_CONTEXT}
 # The two-bank NPU prefill wants whole 16384-token passes.
 DEFAULT_CHUNK=8192
