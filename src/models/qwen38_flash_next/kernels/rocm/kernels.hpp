@@ -709,7 +709,11 @@ void GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    std::uint32_t z_stream_stride = 0,
                    std::uint32_t z_tokens = 0, std::uint32_t z_gpu_cols = 0,
                    bool conv_half = false, void* chunk_scratch = nullptr,
-                   std::size_t chunk_scratch_bytes = 0);
+                   std::size_t chunk_scratch_bytes = 0,
+                   void* fused_state = nullptr);
+/// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
+/// With it, a pass of one to eight rows runs as one launch.
+std::size_t GdnFusedStateBytes();
 /// Bytes of scratch the chunked recurrence needs for `n_tokens` tokens.
 std::size_t GdnChunkScratchBytesFor(std::size_t n_tokens);
 

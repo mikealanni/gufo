@@ -1491,6 +1491,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   if (e->hc_fused_state_ == nullptr) {
     return nullptr;
   }
+  e->gdn_fused_state_ =
+      Alloc<std::uint8_t>(e->allocations_, GdnFusedStateBytes(), error_msg);
+  if (e->gdn_fused_state_ == nullptr) {
+    return nullptr;
+  }
   const std::size_t slots = T * c.num_experts_used;
   {
     void* control = nullptr;
@@ -3808,7 +3813,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
                 } : nullptr,
                 &npu_finish, z_streams, z_stream_stride, z_group_tokens,
                 z_gpu_cols, Whole().table != nullptr,
-                chunk_scratch, chunk_scratch_bytes);
+                chunk_scratch, chunk_scratch_bytes, gdn_fused_state_);
   if (npu_finish) {
     npu_finish();
     npu_finish = nullptr;
