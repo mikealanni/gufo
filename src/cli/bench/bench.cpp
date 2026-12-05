@@ -187,7 +187,8 @@ void RegisterBenchOptions(ArgParser& parser, BenchOptions& opt,
     speculative_explicit = true;
     if (value == "off") {
       opt.speculative_backend.clear();
-    } else if (value == "dspark" || value == "dflash2" || value == "mtp") {
+    } else if (value == "dspark" || value == "dflash2" || value == "mtp" ||
+               value == "auto") {
       opt.speculative_backend = value;
     } else {
       if (error != nullptr)
@@ -1282,9 +1283,16 @@ int RunQwen38FlashNextBenchmark(
                 options.validate_prefill_tokens + 1});
   const bool mtp = options.speculative_backend == "mtp";
   const bool dflash = options.speculative_backend == "dflash2";
-  if (!options.speculative_backend.empty() && !mtp && !dflash) {
+  const bool automatic = options.speculative_backend == "auto";
+  if (!options.speculative_backend.empty() && !mtp && !dflash && !automatic) {
     std::cerr << "Error: Qwen3.8-Flash-Next supports --speculative dflash2, "
-                 "mtp, or off\n";
+                 "mtp, auto, or off\n";
+    return 1;
+  }
+  if (automatic &&
+      (options.mtp_model_path.empty() || options.dflash_model_path.empty())) {
+    std::cerr << "Error: --speculative auto requires --mtp-model and "
+                 "--dflash-model\n";
     return 1;
   }
   if (mtp && options.mtp_model_path.empty()) {
@@ -1300,7 +1308,7 @@ int RunQwen38FlashNextBenchmark(
                  "benchmark for concurrent requests\n";
     return 1;
   }
-  if ((mtp || dflash) && options.min_draft_tokens != 1) {
+  if ((mtp || dflash || automatic) && options.min_draft_tokens != 1) {
     std::cerr << "Error: Flash-Next drafting requires --min-draft-tokens 1\n";
     return 1;
   }
@@ -1314,8 +1322,9 @@ int RunQwen38FlashNextBenchmark(
       options.model_path,
       qfn::ModelOptions{
           .max_context = static_cast<std::uint32_t>(required_context),
-          .mtp_model_path = mtp ? options.mtp_model_path : "",
-          .dflash_model_path = dflash ? options.dflash_model_path : "",
+          .mtp_model_path = mtp || automatic ? options.mtp_model_path : "",
+          .dflash_model_path =
+              dflash || automatic ? options.dflash_model_path : "",
           .max_draft_tokens = std::max<std::uint32_t>(1, options.draft_tokens),
       },
       &error);

@@ -284,6 +284,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     exec.dflash_rows =
         std::min<std::uint32_t>(options.max_context, draft.sliding_window);
     exec.dflash_layers = draft.target_layer_ids;
+    exec.dflash_mixed_input = draft.tap_mixed_input;
   }
   m->executor_ =
       rocm::Executor::Create(*m->device_, m->ngram_.get(), exec, error_msg);
@@ -1296,6 +1297,62 @@ void Session::AppendDraft(PendingDecode& pending) {
   pending.chain.push_back(pending.draft);
 }
 
+namespace {
+constexpr double kAutoRateSmoothing = 0.3;
+constexpr double kAutoSwitchMargin = 1.05;
+constexpr std::uint32_t kAutoFirstProbeStep = 12;
+constexpr std::uint32_t kAutoProbeSteps = 3;
+constexpr std::uint32_t kAutoReprobeIdleSteps = 128;
+constexpr double kAutoMaxStepSeconds = 2.0;
+}  // namespace
+
+bool Session::AutoChoosesDflash() {
+  const auto now = std::chrono::steady_clock::now();
+  auto& a = auto_;
+  if (a.have_last) {
+    const double seconds = std::chrono::duration<double>(now - a.last).count();
+    if (tokens_.size() <= a.last_tokens || seconds >= kAutoMaxStepSeconds) {
+      a = AutoDraft{};
+    } else if (seconds > 0.0) {
+      const auto idx = a.last_dflash ? 1U : 0U;
+      const double observed =
+          static_cast<double>(tokens_.size() - a.last_tokens) / seconds;
+      a.rate[idx] = a.samples[idx] == 0
+                        ? observed
+                        : kAutoRateSmoothing * observed +
+                              (1.0 - kAutoRateSmoothing) * a.rate[idx];
+      ++a.samples[idx];
+      a.idle[idx] = 0;
+    }
+  }
+  ++a.idle[0];
+  ++a.idle[1];
+  bool dflash = false;
+  if (a.exploring > 0) {
+    --a.exploring;
+    dflash = a.chose_dflash;
+  } else if (a.steps == kAutoFirstProbeStep && a.samples[1] == 0) {
+    a.exploring = kAutoProbeSteps - 1;
+    dflash = true;
+  } else if (a.steps >= kAutoFirstProbeStep) {
+    const bool best_dflash = a.rate[1] > a.rate[0] * kAutoSwitchMargin;
+    const auto other = best_dflash ? 0U : 1U;
+    if (a.idle[other] > kAutoReprobeIdleSteps) {
+      a.exploring = kAutoProbeSteps - 1;
+      dflash = !best_dflash;
+    } else {
+      dflash = best_dflash;
+    }
+  }
+  ++a.steps;
+  a.chose_dflash = dflash;
+  a.last_dflash = dflash;
+  a.last_tokens = tokens_.size();
+  a.last = now;
+  a.have_last = true;
+  return dflash;
+}
+
 bool Session::PrepareDecode(const DecodeRequest& request,
                             PendingDecode* pending, std::string* error_msg,
                             bool defer_head,
@@ -1414,7 +1471,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
       verify_logits_.resize(pending->chain.size() * model_->VocabSize());
     return true;
   }
-  if (DflashReady() && cap > 1 && !defer_head) {
+  const bool auto_draft = model_->dflash_model_ != nullptr && MtpLoaded();
+  const bool use_dflash = !auto_draft || (cap > 1 && !defer_head &&
+                                          DflashReady() && AutoChoosesDflash());
+  if (use_dflash && DflashReady() && cap > 1 && !defer_head) {
     const bool sampled = sampler.config().uses_random_sampling();
     const bool can_chain = sampler.config().temperature == 0.0F ||
                            (sampled && sampler.config().temperature > 0.0F);

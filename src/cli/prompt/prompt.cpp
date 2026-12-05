@@ -1998,12 +1998,13 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
     const PromptOptions& opt, const core::GgufReader& reader,
     std::chrono::steady_clock::time_point load_start) {
   std::string error;
-  const bool supported_backend = opt.speculative_backend.empty() ||
-                                 opt.speculative_backend == "mtp" ||
-                                 opt.speculative_backend == "dflash2";
+  const bool supported_backend =
+      opt.speculative_backend.empty() || opt.speculative_backend == "mtp" ||
+      opt.speculative_backend == "dflash2" || opt.speculative_backend == "auto";
   if (opt.force_cpu || !supported_backend ||
       ((opt.speculative_backend == "mtp" ||
-        opt.speculative_backend == "dflash2") &&
+        opt.speculative_backend == "dflash2" ||
+        opt.speculative_backend == "auto") &&
        opt.min_draft_tokens != 1)) {
     std::cerr << "Flash-Next requires ROCm and supports MTP or DFlash2 "
                  "with --min-draft-tokens 1\n";
@@ -2018,9 +2019,13 @@ std::shared_ptr<models::qwen38_flash_next::Model> LoadFlashNextModel(
       opt.model_path,
       {.max_context = kDefaultContext,
        .mtp_model_path =
-           opt.speculative_backend == "mtp" ? opt.mtp_model_path : "",
-       .dflash_model_path =
-           opt.speculative_backend == "dflash2" ? opt.dflash_model_path : "",
+           opt.speculative_backend == "mtp" || opt.speculative_backend == "auto"
+               ? opt.mtp_model_path
+               : "",
+       .dflash_model_path = opt.speculative_backend == "dflash2" ||
+                                    opt.speculative_backend == "auto"
+                                ? opt.dflash_model_path
+                                : "",
        .max_draft_tokens = opt.draft_tokens,
        .vision_model_path = opt.vision_model_path},
       &error);
