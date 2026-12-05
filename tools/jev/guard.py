@@ -116,6 +116,13 @@ D1_PROMPT = ("Does this command actively use the GPU right now? Downloading "
              "a model file does not use the GPU. Command: ")
 
 
+SMALL_MODEL_ID = "jev-small"
+CHAT_TIMEOUT_S = 30
+CHAT_MAX_TOKENS = 64
+CHAT_PART_CHARS = 3000
+CHAT_TOTAL_CHARS = 6000
+
+
 def judge_prompt(model):
     return D1_PROMPT if "d1" in os.path.basename(model or "").lower() else PPLX_PROMPT
 
@@ -787,6 +794,9 @@ class Judge:
         self.args = [binary, "judge", "--model", model, "--stdio"]
         libs = "/opt/xilinx/xrt/lib:/home/majed/npu-work/boostshim:/opt/rocm/lib:/opt/rocm/core-7.14/lib"
         self.env = dict(os.environ, GUFO_NPU_DIR=npu_dir, LD_LIBRARY_PATH=libs)
+        if "d1" in os.path.basename(model or "").lower():
+            self.env["GUFO_JUDGE_CHAT"] = "1"  # same process also answers chat lines (small model)
+        self.chat_ok = "GUFO_JUDGE_CHAT" in self.env
         self.proc = None
         self.lock = asyncio.Lock()
 
@@ -815,6 +825,36 @@ class Judge:
                     return float(parts[1])
                 if not line:
                     return None
+
+
+    async def chat(self, messages, max_tokens):
+        if not self.chat_ok or self.proc is None or self.proc.returncode is not None:
+            return None
+        def esc(t):
+            return t.replace("\\", "\\\\").replace("\r", "").replace("\n", "\\n").replace("\t", " ")
+        fields = ["", str(max_tokens)]
+        for role, text in messages:
+            fields += [role, esc(text)]
+        async with self.lock:
+            self.proc.stdin.write(("\x01CHAT" + "\t".join(fields) + "\n").encode())
+            await self.proc.stdin.drain()
+            while True:
+                line = await asyncio.wait_for(self.proc.stdout.readline(), CHAT_TIMEOUT_S)
+                if not line:
+                    return None
+                parts = line.decode().rstrip("\n").split("\t")
+                if parts[0] == "CHATERR":
+                    return None
+                if parts[0] == "CHATOUT" and len(parts) >= 4:
+                    out, i, text = [], 0, parts[3]
+                    while i < len(text):
+                        if text[i] == "\\" and i + 1 < len(text):
+                            i += 1
+                            out.append({"n": "\n", "t": "\t", "r": "\r"}.get(text[i], text[i]))
+                        else:
+                            out.append(text[i])
+                        i += 1
+                    return "".join(out)
 
 
 class Guard:
@@ -1432,6 +1472,56 @@ class Guard:
             return web.json_response({"error": "judge unavailable"}, status=503)
         return web.json_response({"yes": p, "no": 1.0 - p})
 
+    async def small_chat(self, request):
+        raw = await request.read()
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return await self.proxy(request)
+        if not isinstance(data, dict) or data.get("model") != SMALL_MODEL_ID:
+            return await self.proxy(request)
+        messages = []
+        for m in data.get("messages") or []:
+            content = m.get("content")
+            if isinstance(content, list):
+                content = "".join(c.get("text", "") for c in content if isinstance(c, dict))
+            if m.get("role") in ("system", "user", "assistant") and isinstance(content, str) and content:
+                messages.append((m["role"], content[:CHAT_PART_CHARS]))
+        while len(messages) > 1 and sum(len(t) for _, t in messages) > CHAT_TOTAL_CHARS:
+            messages.pop(0)
+        try:
+            limit = int(data.get("max_tokens") or data.get("max_completion_tokens") or 32)
+        except (TypeError, ValueError):
+            limit = 32
+        limit = max(1, min(limit, CHAT_MAX_TOKENS))
+        text = None
+        if messages:
+            try:
+                text = await self.judge.chat(messages, limit) if self.judge is not None else None
+            except (asyncio.TimeoutError, RuntimeError, OSError):
+                text = None
+        if text is None:
+            return web.json_response({"error": {"message": "small model unavailable"}}, status=503)
+        text = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+        created = int(time.time())
+        if not data.get("stream"):
+            return web.json_response({
+                "id": cid, "object": "chat.completion", "created": created, "model": SMALL_MODEL_ID,
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+        resp = web.StreamResponse(headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"})
+        await resp.prepare(request)
+        def chunk(delta, finish):
+            return "data: " + json.dumps({"id": cid, "object": "chat.completion.chunk", "created": created,
+                                          "model": SMALL_MODEL_ID,
+                                          "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}) + "\n\n"
+        await resp.write(chunk({"role": "assistant", "content": text}, None).encode())
+        await resp.write(chunk({}, "stop").encode())
+        await resp.write(b"data: [DONE]\n\n")
+        await resp.write_eof()
+        return resp
+
     async def classify_command(self, request):
         try:
             data = await request.json()
@@ -1522,6 +1612,7 @@ class Guard:
         app.router.add_post("/jev-guard/switch", self.switch)
         app.router.add_post("/jev-guard/classify", self.classify_command)
         app.router.add_post("/jev-guard/judge", self.judge_question)
+        app.router.add_post("/v1/chat/completions", self.small_chat)
         app.router.add_route("*", "/{tail:.*}", self.proxy)
         runner = web.AppRunner(app)
         await runner.setup()
