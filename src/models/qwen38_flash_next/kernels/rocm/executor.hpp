@@ -1085,6 +1085,8 @@ private:
   mutable PendingCombine pending_combine_;
   /// HcMixQ8Fused's counters and intermediates (HcMixQ8FusedStateBytes).
   void* hc_fused_state_{nullptr};
+  /// GatedDeltaNet's fused-pass counters (zeroed).
+  void* gdn_fused_state_{nullptr};
 };
 
 }  // namespace gufo::models::qwen38_flash_next::rocm
