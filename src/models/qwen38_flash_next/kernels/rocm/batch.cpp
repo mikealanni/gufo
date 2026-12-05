@@ -443,7 +443,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
         continue;
       if (!MtpHead(head, item.session->mtp_.h, item.output.token != nullptr,
                    item.output.candidates != nullptr, item.output.full_vocab,
-                   error) ||
+                   item.output.greedy, error) ||
           !Check(hipStreamSynchronize(stream_), error)) {
         return false;
       }
