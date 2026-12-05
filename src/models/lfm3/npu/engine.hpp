@@ -20,6 +20,9 @@ struct Options {
   /// Decision-model process: host attention, no attention xclbin, rows-sized KV
   /// rings.
   bool decision{false};
+  /// Chat engine that can also run Decide(): sliding layers keep host KV
+  /// caches sized for a full decision pass.
+  bool mixed{false};
 };
 
 /// LFM3 engine with every dense projection on the NPU (16-row int5 split-B

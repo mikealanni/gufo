@@ -3850,33 +3850,24 @@ int JudgeLoop(const char* model, const char* programs, gufo::core::GgufReader& r
 int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& reader) {
   setenv("GUFO_ATB", "1", 0);
   setenv("GUFO_ATB_KDYN", "1", 0);
+  const bool shared = std::getenv("GUFO_JUDGE_CHAT") != nullptr;
   gufo::models::lfm3::npu::Options opt;
   opt.gguf = model;
   opt.programs = programs;
   opt.context = 4096;
-  const bool shared = std::getenv("GUFO_JUDGE_CHAT") != nullptr;
   opt.rows = 512;  // decision passes: one 512-row program per layer
-  opt.decision = true;
+  opt.decision = !shared;
+  opt.mixed = shared;
+  if (shared) setenv("GUFO_LFM3_INT4", "1", 0);
   std::string err;
   auto engine = gufo::models::lfm3::npu::Engine::Create(opt, &err);
   if (!engine) {
     std::fprintf(stderr, "d1 engine: %s\n", err.c_str());
     return 1;
   }
-  std::unique_ptr<gufo::models::lfm3::npu::Engine> chat_engine;
   std::shared_ptr<gufo::models::lfm3::Tokenizer> chat_tok;
   std::uint32_t chat_eos = 7;
   if (shared) {
-    gufo::models::lfm3::npu::Options copt;
-    copt.gguf = model;
-    copt.programs = programs;
-    copt.context = 4096;
-    setenv("GUFO_LFM3_INT4", "1", 0);
-    chat_engine = gufo::models::lfm3::npu::Engine::Create(copt, &err);
-    if (!chat_engine) {
-      std::fprintf(stderr, "d1 chat engine: %s\n", err.c_str());
-      return 1;
-    }
     chat_tok = std::shared_ptr<gufo::models::lfm3::Tokenizer>(gufo::models::lfm3::Tokenizer::Load(reader, &err).release());
     if (!chat_tok) {
       std::fprintf(stderr, "d1 chat tokenizer: %s\n", err.c_str());
@@ -3945,21 +3936,21 @@ int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& rea
       return;
     }
     const auto t0 = Clock::now();
-    chat_engine->Reset();
+    engine->Reset();
     std::vector<float> hd;
     constexpr int kChatPrefillThreads = 12, kChatDecodeThreads = 2;
     omp_set_num_threads(kChatPrefillThreads);
     for (std::size_t o = 0, m = 0; o < ids.size(); o += m) {
-      m = std::min<std::size_t>(ids.size() - o, chat_engine->PrefillRows());
-      if (!chat_engine->Step(std::span<const std::uint32_t>(&ids[o], m), &hd)) {
+      m = std::min<std::size_t>(ids.size() - o, engine->PrefillRows());
+      if (!engine->Step(std::span<const std::uint32_t>(&ids[o], m), &hd)) {
         omp_set_num_threads(judge_threads);
         std::printf("CHATERR\tstep failed\n");
         return;
       }
-      chat_engine->Commit(static_cast<std::uint32_t>(m));
+      engine->Commit(static_cast<std::uint32_t>(m));
     }
-    const std::size_t hidden = hd.size() / std::min<std::size_t>(ids.size(), chat_engine->PrefillRows());
-    std::uint32_t next = chat_engine->Argmax(&hd[hd.size() - hidden]);
+    const std::size_t hidden = hd.size() / std::min<std::size_t>(ids.size(), engine->PrefillRows());
+    std::uint32_t next = engine->Argmax(&hd[hd.size() - hidden]);
     omp_set_num_threads(kChatDecodeThreads);
     std::string text;
     std::uint32_t produced = 0;
@@ -3972,12 +3963,12 @@ int D1Stdio(const char* model, const char* programs, gufo::core::GgufReader& rea
         text.resize(blank);
         break;
       }
-      if (!chat_engine->Step(std::span<const std::uint32_t>(&next, 1), &hd)) {
+      if (!engine->Step(std::span<const std::uint32_t>(&next, 1), &hd)) {
         failed = true;
         break;
       }
-      chat_engine->Commit(1);
-      next = chat_engine->Argmax(hd.data());
+      engine->Commit(1);
+      next = engine->Argmax(hd.data());
     }
     omp_set_num_threads(judge_threads);
     if (failed) {

@@ -243,6 +243,7 @@ struct Engine::Impl {
   bool devres_ok{false};
   bool dec_on{false};
   bool decision{false};  // decision-only process: only the 512-row chain
+  bool mixed{false};  // chat engine that also answers Decide()
                          // weights are packed
   const std::int32_t* dec_groups{nullptr};
   std::unique_ptr<gufo::npu::runtime::AttnDevPrep> dprep;
@@ -435,6 +436,7 @@ std::unique_ptr<Engine> Engine::Create(const Options& options_in,
     s.programs_dir = options.programs;
     s.int4 = int4;
     s.decision = options.decision;
+    s.mixed = options.mixed;
     s.npu_attn = !options.decision && (!int4 || std::getenv("GUFO_ATB")) &&
                  !std::getenv("GUFO_CPU_ATTN") && options.context >= 1;
     s.m_qkv.resize(L);
@@ -534,11 +536,12 @@ std::unique_ptr<Engine> Engine::Create(const Options& options_in,
         // tokens for window 256).
         const std::uint32_t l_ring = l_swa ? s.window + s.window / 2 : 0;
         s.capacity[l] = l_swa ? std::max({s.window + kRows, l_ring,
-                                          options.decision ? options.rows : 0u})
+                                          (options.decision || options.mixed) ? options.rows : 0u})
                               : options.context;
         if (s.npu_attn && s.kvh == 4 && s.hd == 128 && s.heads == 16 &&
             (c.layers[l] == LayerType::kFullAttention ||
-             (l_ring && l_ring % 16 == 0 && options.context >= l_ring)))
+             (l_ring && l_ring % 16 == 0 && options.context >= l_ring &&
+              !options.mixed)))
           s.m_attn[l] = l_swa ? s.rt.MakeAttnLayer(l_ring, l_ring, s.window)
                               : s.rt.MakeAttnLayer(options.context);
         s.k_cache[l].assign(std::size_t{s.capacity[l]} * s.kvd, 0);
@@ -2350,7 +2353,7 @@ bool Engine::Decide(std::span<const std::uint32_t> tokens,
     std::vector<std::uint32_t> padded_tokens;
     std::vector<std::int32_t> padded_groups;
     std::span<const std::uint32_t> seq_tokens = tokens.subspan(a, b - a);
-    if (s.decision && b - a < kMinRows) {
+    if ((s.decision || s.mixed) && b - a < kMinRows) {
       padded_tokens.assign(seq_tokens.begin(), seq_tokens.end());
       padded_tokens.resize(kMinRows,
                            seq_tokens.empty() ? 0u : seq_tokens.back());
