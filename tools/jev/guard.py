@@ -117,6 +117,7 @@ D1_PROMPT = ("Does this command actively use the GPU right now? Downloading "
 
 
 SMALL_MODEL_ID = "jev-small"
+JUDGE_WAIT_S = 45
 CHAT_TIMEOUT_S = 30
 CHAT_MAX_TOKENS = 64
 CHAT_PART_CHARS = 3000
@@ -1494,6 +1495,13 @@ class Guard:
         except (TypeError, ValueError):
             limit = 32
         limit = max(1, min(limit, CHAT_MAX_TOKENS))
+        settled = getattr(self, "judge_settled", None)
+        if self.judge is None and settled is not None and not settled.is_set():
+            log("small model request waits for the judge to load")
+            try:
+                await asyncio.wait_for(settled.wait(), JUDGE_WAIT_S)
+            except asyncio.TimeoutError:
+                pass
         log(f"small model request: {len(messages)} messages, {sum(len(t) for _, t in messages)} chars, max_tokens={limit}")
         t0 = time.time()
         text = None
@@ -1502,7 +1510,7 @@ class Guard:
                 text = await self.judge.chat(messages, limit) if self.judge is not None else None
             except (asyncio.TimeoutError, RuntimeError, OSError):
                 text = None
-        log(f"small model answer in {time.time() - t0:.2f}s: {text!r}" if text is not None else "small model unavailable (judge has no chat)")
+        log(f"small model answer in {time.time() - t0:.2f}s: {text!r}" if text is not None else "small model unavailable (judge not loaded or not a chat judge)")
         if text is None:
             return web.json_response({"error": {"message": "small model unavailable"}}, status=503)
         text = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
@@ -1602,14 +1610,19 @@ class Guard:
             await judge.start()
         except Exception as exc:
             log(f"judge sidecar unavailable ({exc}); using patterns and memory watchdog only")
+            self.judge_settled.set()
             return
         self.judge = judge
+        self.judge_settled.set()
         log(f"judge sidecar ready in {time.time() - t0:.1f}s")
 
     async def run(self):
         self.session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
+        self.judge_settled = asyncio.Event()
         if self.a.judge_model:
             asyncio.create_task(self.start_judge())
+        else:
+            self.judge_settled.set()
         asyncio.create_task(self.memory_watchdog())
         asyncio.create_task(self.kfd_watchdog())
         asyncio.create_task(self.supervisor())
