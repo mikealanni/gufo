@@ -143,25 +143,25 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 | Decode by quantization, tok/s (`gufo bench`, 256 tokens) | plain | MTP | DFlash2 | auto |
 | --- | --- | --- | --- | --- |
-| UD-Q4_K_XL, depth 0 | 60.6 | **115.9** | 58.3 | 73.7 |
-| UD-Q4_K_XL, depth 16k | 58.0 | **196.2** | 166.6 | 185.8 |
-| UD-Q8_K_XL, depth 0 | 26.8 | 37.5 | 29.0 | **40.2** |
-| UD-Q8_K_XL, depth 16k | 27.1 | **119.7** | 105.8 | 114.2 |
+| UD-Q4_K_XL, depth 0 | 60.6 | **115.9** | 60.6 | 76.2 |
+| UD-Q4_K_XL, depth 16k | 58.0 | **196.2** | 171.3 | 187.2 |
+| UD-Q8_K_XL, depth 0 | 26.8 | 37.5 | 32.2 | **41.4** |
+| UD-Q8_K_XL, depth 16k | 27.1 | **119.7** | 108.4 | 118.8 |
 
 The bench prompt is synthetic and each mode's greedy text diverges, so MTP's repetitive text inflates the 16k rows;
 the served numbers below use real prompts.
 
 | Served decode, UD-Q4_K_XL, tok/s | plain | MTP | DFlash2 (BF16 draft) | DFlash2 (W4A16 draft) | auto |
 | --- | --- | --- | --- | --- | --- |
-| prose | 59-60 | **66-83** | 57 | 55-56 | 70-80 |
-| code | 59-60 | **77-89** | 64-71 | 65-67 | 83-88 |
+| prose | 60.4 | **78.0** | 60.8 | 59.8 | 75.8 |
+| code | 60.4 | **100.3** | 82.5 | 81.3 | 96.0 |
 
 UD-Q6_K_XL decodes plain at about 50 tok/s warm (its Q6_K experts are converted to Q8_0 at load) and UD-Q8_K_XL at 27,
 against 60 for UD-Q4_K_XL: decode scales with the bytes read, not flat across quantizations.
 `--speculative auto` needs `--mtp-model` and `--dflash-model`; it picks MTP or DFlash2 by measured tokens per second and
-matches MTP-only here, because the Qwen4 DFlash2 drafts accept fewer tokens than the MTP head (about 1.7 against 2.8
-per step on the bench prompt). `scripts/run-gufo.sh` keeps MTP as the default for `qwen4-35b`; `GUFO_SPEC=auto` enables it.
-`tools/qwen-flash/convert_dflash2_gguf.py` converts the RadixArk BF16 and quant-mind W4A16 DFlash2 checkpoints to GGUF.
+trails MTP-only slightly (the MTP row was measured after the fused HC mixer change, the others before it): the Qwen4 DFlash2 drafts accept about as many tokens per step as the MTP head
+(prose 1.58 against 1.55, code 2.29 against 2.35) but a DFlash2 step costs more. `scripts/run-gufo.sh` keeps MTP as the default for `qwen4-35b`; `GUFO_SPEC=auto` enables it.
+`tools/qwen-flash/convert_dflash2_gguf.py` converts the RadixArk BF16 and quant-mind W4A16 DFlash2 checkpoints to GGUF with the residual-stream mean tap.
 
 Details: [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/)
 

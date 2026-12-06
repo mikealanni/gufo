@@ -30,17 +30,25 @@ Draft backends and quantizations (`gufo bench -p 16 -n 256 -r 3`, 2026-12-05, to
 
 | Quantization | Depth | plain | MTP | DFlash2 | auto |
 | --- | --- | --- | --- | --- | --- |
-| UD-Q4_K_XL | 0 | 60.6 | 115.9 | 58.3 | 73.7 |
-| UD-Q4_K_XL | 16k | 58.0 | 196.2 | 166.6 | 185.8 |
-| UD-Q8_K_XL | 0 | 26.8 | 37.5 | 29.0 | 40.2 |
-| UD-Q8_K_XL | 16k | 27.1 | 119.7 | 105.8 | 114.2 |
+| UD-Q4_K_XL | 0 | 60.6 | 115.9 | 60.6 | 76.2 |
+| UD-Q4_K_XL | 16k | 58.0 | 196.2 | 171.3 | 187.2 |
+| UD-Q8_K_XL | 0 | 26.8 | 37.5 | 32.2 | 41.4 |
+| UD-Q8_K_XL | 16k | 27.1 | 119.7 | 108.4 | 118.8 |
 
-Served, real prompts (two requests each, 600 tokens, greedy, UD-Q4_K_XL): plain 59-60; MTP prose 66-83, code 77-89;
-DFlash2 BF16 draft prose 57, code 64-71; W4A16 draft prose 55-56, code 65-67; auto prose 70-80, code 83-88.
-Through `scripts/run-gufo.sh` (disk cache, two jobs): MTP 76.9 prose and 85.7 code, 56.2 + 55.0 with two concurrent
-requests; auto 70.4 and 83.6, 55.3 + 54.8.
+Served, real prompts (six prose and four code prompts, 500 tokens, greedy, UD-Q4_K_XL, 2026-12-06): plain 60.4;
+MTP prose 78.0, code 100.3 (measured after the fused HC mixer; the other rows before it); DFlash2 BF16 draft prose 60.8, code 82.5; W4A16 draft prose 59.8, code 81.3; auto prose 75.8,
+code 96.0. Through `scripts/run-gufo.sh` (disk cache, two jobs, same prompts): MTP 76.5 prose and 98.5 code, 55.4 + 52.6
+with two concurrent requests; auto 76.2 and 94.9, 50.1 + 50.0.
 
-DFlash2 drafts: acceptance is the same for the BF16 and W4A16 checkpoints and for the attention-mixer-input and
-residual-mean taps; zeroing `fc` or tapping layers 15 earlier collapses it, so the features are used. The drafts reach
-about 1.7 accepted tokens per step at width 7 on UD-Q4_K_XL, the MTP head about 2.8.
+MTP draft width on prose (fixed width, greedy): 1.49, 1.73 and 1.77 accepted tokens per step at widths 1, 2 and 4 to 7,
+at 20.0, 22.9 and 27.8 to 36.4 ms per step (a plain step is about 17 ms). The adaptive controller's mean width is about 1
+and lands within 2% of the best fixed width (74.5 at width 1, 75.4 at width 2, 73.8 adaptive), so the draft length is not
+the limit: acceptance beyond the first draft is.
+
+DFlash2 drafts: acceptance is the same for the BF16 and W4A16 checkpoints (code 82.5 and 81.3, prose 60.8 and 59.8). The
+residual-stream mean tap, the converter default since 2026-12-06, beats the attention-mixer-input tap (`--tap-mixed`):
+code 83.2 against 74.5 tok/s and 2.19 against 1.94 accepted tokens per step at a draft limit of 3. Zeroing `fc` or tapping
+layers 15 earlier collapses acceptance, so the features are used. Draft limits 2 to 4 are within 1 tok/s of each other
+and the default of 7 loses 3% to 4% on prose. At the default the drafts accept 1.58 tokens per step on prose and 2.29 on
+code, against 1.55 and 2.35 for the MTP head, but a DFlash2 step costs more, so MTP is faster alone.
 
