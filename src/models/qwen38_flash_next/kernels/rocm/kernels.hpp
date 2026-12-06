@@ -172,8 +172,8 @@ struct HcFusedMix {
 std::size_t HcMixQ8FusedStateBytes();
 /// A decode batch's (1..8 tokens) HcCombineQ8_1, down projection, SiLU
 /// scale, up projection and HcMixEpilogue in one launch, byte for byte their
-/// outputs (the up projection's gate rows are not stored). Only the model's
-/// 4 x 2560 streams and rank 320; false, with nothing launched, otherwise.
+/// outputs (the up projection's gate rows are not stored). Only 4 x 2560 streams with rank 320
+/// or 4 x 2048 with rank 256; false, with nothing launched, otherwise.
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream);
 /// HcCombine writing the normalized output as F16, the width the next

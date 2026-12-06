@@ -7181,28 +7181,24 @@ __global__ void RoutedScatterKernel(const std::int32_t* __restrict__ ids,
 // work, and the last block to exit zeroes every counter for the next
 // launch or graph replay. Each item repeats its kernel's lane mapping,
 // rounded products, FMA operands and reduction order.
-constexpr std::uint32_t kFusedHidden = 2560;
 constexpr std::uint32_t kFusedStreams = 4;
-constexpr std::uint32_t kFusedRank = 320;
-constexpr std::uint32_t kFusedDim = kFusedStreams * kFusedHidden;
-constexpr std::uint32_t kFusedRankBlocks = kFusedRank / 32;
-constexpr std::uint32_t kFusedDimBlocks = kFusedDim / 32;
 constexpr std::uint32_t kFusedWaves = kThreads / 32;
-/// Down tiles of one row per wave, and mix units of one 32-element block of
-/// all four streams (an epilogue wave of one inject part).
-constexpr std::uint32_t kFusedDownTiles = kFusedRank / kFusedWaves;
-constexpr std::uint32_t kFusedUnits = kFusedHidden / 32;
-constexpr std::uint32_t kFusedParts = kFusedHidden / kThreads;
+/// Geometries the launch accepts (hidden, rank): Flash-Next 2560 / 320 and
+/// Qwen4 2048 / 256. The state is sized for the largest of each.
+constexpr std::uint32_t kFusedMaxHidden = 2560;
+constexpr std::uint32_t kFusedMaxRank = 320;
+constexpr std::uint32_t kFusedMaxUnits = kFusedMaxHidden / 32;
+constexpr std::uint32_t kFusedMaxParts = kFusedMaxHidden / kThreads;
 constexpr std::uint32_t kFusedMaxTokens = 8;
 
 struct HcFusedState {
   unsigned taken[3];  ///< items taken: combine rows, down tiles, mix units
   unsigned done[2];   ///< combine rows and down tiles finished
   unsigned exited;    ///< blocks finished
-  unsigned parts[kFusedParts];  ///< mix units finished per inject part
-  float down[kFusedMaxTokens * kFusedRank];  ///< down projection outputs
+  unsigned parts[kFusedMaxParts];  ///< mix units finished per inject part
+  float down[kFusedMaxTokens * kFusedMaxRank];  ///< down projection outputs
   /// Epilogue wave sums [t][o][unit], totalled per part of eight units.
-  float dots[kFusedMaxTokens * kFusedStreams * kFusedUnits];
+  float dots[kFusedMaxTokens * kFusedStreams * kFusedMaxUnits];
 };
 
 /// The next item of a phase, for the whole block.
@@ -7293,9 +7289,15 @@ __device__ __forceinline__ void FusedCodes(const std::int8_t* qs, int i,
   __builtin_memcpy(v, qs + 4 * i, sizeof(v));
 }
 
-template<int kTokens>
+template<int kTokens, std::uint32_t kFusedHidden, std::uint32_t kFusedRank>
 __launch_bounds__(kThreads) __global__
     void HcMixQ8FusedKernel(HcFusedMix a, HcFusedState* st) {
+  constexpr std::uint32_t kFusedDim = kFusedStreams * kFusedHidden;
+  constexpr std::uint32_t kFusedRankBlocks = kFusedRank / 32;
+  constexpr std::uint32_t kFusedDimBlocks = kFusedDim / 32;
+  constexpr std::uint32_t kFusedDownTiles = kFusedRank / kFusedWaves;
+  constexpr std::uint32_t kFusedUnits = kFusedHidden / 32;
+  constexpr std::uint32_t kFusedParts = kFusedHidden / kThreads;
   __shared__ float shared[32];
   __shared__ unsigned item;
   __shared__ unsigned last;
@@ -7429,7 +7431,9 @@ __launch_bounds__(kThreads) __global__
     // Four lanes per Q8 block; lanes 0-7 also take the row's last two.
     const int kb0 = lane / 4;
     const int kqs = (lane % 4) * 2;
-    const bool second = lane < 8;
+    // The reference kernel's second pass covers blocks 8 and up, if any.
+    static_assert(kFusedRankBlocks == 8 || kFusedRankBlocks == 10);
+    const bool second = kFusedRankBlocks > 8 && lane < 8;
     const int kb1 = second ? kb0 + 8 : kb0;
     const unsigned s = wave / 2;
     const unsigned e0 = (wave % 2) * 16;
@@ -7766,31 +7770,37 @@ std::size_t HcMixQ8FusedStateBytes() {
   return sizeof(HcFusedState);
 }
 
-template<int kTokens>
+template<int kTokens, std::uint32_t kHidden, std::uint32_t kRank>
 static void LaunchHcMixQ8Fused(const HcFusedMix& mix, HcFusedState* state,
                                std::uint32_t n_tokens, hipStream_t stream) {
   if (n_tokens == kTokens) {
     // A block per down tile and mix unit, so every unit can load its
     // weights early; the first blocks take the combine rows before units.
-    hipLaunchKernelGGL(HcMixQ8FusedKernel<kTokens>,
-                       dim3(kFusedDownTiles + kFusedUnits), dim3(kThreads), 0,
-                       stream, mix, state);
+    constexpr auto kernel = HcMixQ8FusedKernel<kTokens, kHidden, kRank>;
+    hipLaunchKernelGGL(kernel, dim3(kRank / kFusedWaves + kHidden / 32),
+                       dim3(kThreads), 0, stream, mix, state);
   } else if constexpr (kTokens < static_cast<int>(kFusedMaxTokens)) {
-    LaunchHcMixQ8Fused<kTokens + 1>(mix, state, n_tokens, stream);
+    LaunchHcMixQ8Fused<kTokens + 1, kHidden, kRank>(mix, state, n_tokens,
+                                                    stream);
   }
 }
 
 bool HcMixQ8Fused(void* state, const HcFusedMix& mix, std::uint32_t n_tokens,
                   hipStream_t stream) {
   if (state == nullptr || n_tokens == 0 || n_tokens > kFusedMaxTokens ||
-      mix.hidden != kFusedHidden || mix.streams != kFusedStreams ||
-      mix.rank != kFusedRank || mix.gamma == nullptr ||
-      mix.lo_q8_cols < kFusedRank || mix.lo_q8_cols % 32 != 0 ||
+      !((mix.hidden == 2560 && mix.rank == 320) ||
+        (mix.hidden == 2048 && mix.rank == 256)) ||
+      mix.streams != kFusedStreams || mix.gamma == nullptr ||
+      mix.lo_q8_cols < mix.rank || mix.lo_q8_cols % 32 != 0 ||
       (mix.inject_w != nullptr && mix.inject_out == nullptr)) {
     return false;
   }
-  LaunchHcMixQ8Fused<1>(mix, static_cast<HcFusedState*>(state), n_tokens,
-                        stream);
+  auto* st = static_cast<HcFusedState*>(state);
+  if (mix.hidden == 2560) {
+    LaunchHcMixQ8Fused<1, 2560, 320>(mix, st, n_tokens, stream);
+  } else {
+    LaunchHcMixQ8Fused<1, 2048, 256>(mix, st, n_tokens, stream);
+  }
   return true;
 }
 

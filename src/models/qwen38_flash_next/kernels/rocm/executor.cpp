@@ -3014,12 +3014,13 @@ bool Executor::FusedMixer(const DeviceMixer& m, std::uint32_t n_tokens) const {
   // Model geometry and Q8_0 projections only: a mixer in another format
   // keeps the separate kernels.
   const Config& c = config();
+  const bool geometry = (c.hidden_size == 2560 && c.hc_low_rank == 320) ||
+                        (c.hidden_size == 2048 && c.hc_low_rank == 256);
   return hc_fused_state_ != nullptr && !MatrixRows(n_tokens) &&
-         n_tokens <= kVecBatch && c.hc_count == 4 && c.hidden_size == 2560 &&
-         c.hc_low_rank == 320 && m.down.type == GgmlType::kQ8_0 &&
-         m.down.rows == c.hc_low_rank && m.down.cols == c.HcDim() &&
-         m.up.type == GgmlType::kQ8_0 && m.up.rows == c.HcDim() &&
-         m.up.cols == c.hc_low_rank;
+         n_tokens <= kVecBatch && c.hc_count == 4 && geometry &&
+         m.down.type == GgmlType::kQ8_0 && m.down.rows == c.hc_low_rank &&
+         m.down.cols == c.HcDim() && m.up.type == GgmlType::kQ8_0 &&
+         m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank;
 }
 
 void Executor::Combine(void* res, const float* gamma, std::uint32_t n_tokens,
