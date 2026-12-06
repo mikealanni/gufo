@@ -162,8 +162,8 @@ def main():
     ap.add_argument("dst", type=Path)
     ap.add_argument("--name", default=None)
     ap.add_argument("--tap-shift", type=int, default=TAP_SHIFT)
-    ap.add_argument("--tap-mean", action="store_true",
-                    help="tap the residual-stream mean instead of the attention mixer input")
+    ap.add_argument("--tap-mixed", action="store_true",
+                    help="tap the attention mixer input instead of the residual-stream mean (measured worse on Qwen4)")
     ap.add_argument("--causal", type=int, choices=(0, 1), default=None)
     args = ap.parse_args()
     cfg = json.loads((args.src / "config.json").read_text())
@@ -192,7 +192,7 @@ def main():
     w.add_kv(p + "selector_rank", "u32", dfc["selector_rank"])
     w.add_kv(p + "selector_top_k", "u32", dfc["selector_top_k"])
     w.add_kv(p + "target_layers", "u32[]", [i + args.tap_shift for i in dfc["target_layer_ids"]])
-    if not args.tap_mean:
+    if args.tap_mixed:
         w.add_kv(p + "tap_mixed_input", "bool", True)
     w.add_kv(p + "attention.sliding_window", "u32", cfg.get("sliding_window", 2048))
     w.add_kv(p + "attention.sliding_window_pattern", "bool[]",
