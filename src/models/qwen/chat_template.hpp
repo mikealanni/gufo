@@ -153,7 +153,11 @@ enum class QwenReasoningEffort : std::uint8_t {
   kLow,
   kMedium,
   kXHigh,
+  kHigh,
 };
+
+void SetQwen4EffortTurn(bool enabled) noexcept;
+[[nodiscard]] bool Qwen4EffortTurn() noexcept;
 
 /// Formatting options for rendering a conversation into a text prompt.
 struct ChatTemplateOptions {
@@ -161,6 +165,7 @@ struct ChatTemplateOptions {
   bool enable_thinking{true};
   QwenReasoningEffort reasoning_effort{QwenReasoningEffort::kXHigh};
   bool preserve_thinking{true};
+  bool qwen4_effort_turn{false};
   bool add_vision_id{false};
   bool require_tool_call{false};
   std::size_t max_output_bytes{1024ULL * 1024ULL};  ///< 1 MiB upper bound

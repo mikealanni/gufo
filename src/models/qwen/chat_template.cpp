@@ -4,6 +4,7 @@
 #include <unicode/utf8.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <limits>
@@ -28,6 +29,18 @@ std::size_t RenderedPromptBoundBytes(std::uint32_t context_tokens) noexcept {
                   std::size_t{context_tokens} * kMaxRenderedBytesPerToken);
 }
 
+namespace {
+std::atomic<bool> g_qwen4_effort_turn{false};
+}
+
+void SetQwen4EffortTurn(bool enabled) noexcept {
+  g_qwen4_effort_turn.store(enabled, std::memory_order_relaxed);
+}
+
+bool Qwen4EffortTurn() noexcept {
+  return g_qwen4_effort_turn.load(std::memory_order_relaxed);
+}
+
 ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
                                            bool add_vision_id) {
   ChatTemplateOptions options;
@@ -35,6 +48,24 @@ ChatTemplateOptions ResolveQwenChatOptions(const ReasoningOptions& reasoning,
   options.enable_thinking = reasoning.enabled.value_or(options.enable_thinking);
   options.preserve_thinking =
       reasoning.preserve_thinking.value_or(options.preserve_thinking);
+  if (Qwen4EffortTurn()) {
+    options.qwen4_effort_turn = true;
+    switch (reasoning.effort.value_or(ReasoningEffort::kHigh)) {
+      case ReasoningEffort::kMinimal:
+      case ReasoningEffort::kLow:
+        options.reasoning_effort = QwenReasoningEffort::kLow;
+        break;
+      case ReasoningEffort::kMedium:
+      case ReasoningEffort::kHigh:
+        options.reasoning_effort = QwenReasoningEffort::kHigh;
+        break;
+      case ReasoningEffort::kXHigh:
+      case ReasoningEffort::kMax:
+        options.reasoning_effort = QwenReasoningEffort::kXHigh;
+        break;
+    }
+    return options;
+  }
   switch (reasoning.effort.value_or(ReasoningEffort::kXHigh)) {
     case ReasoningEffort::kMinimal:
     case ReasoningEffort::kLow:
@@ -154,6 +185,8 @@ void AppendReasoningInstruction(std::string& output,
       return;
     case QwenReasoningEffort::kXHigh:
       output.append(kXHighReasoningInstruction);
+      return;
+    case QwenReasoningEffort::kHigh:
       return;
   }
 }
@@ -318,12 +351,59 @@ void AppendToolsPrompt(std::string& output, std::span<const ChatTool> tools,
   }
 }
 
+void AppendQwen4Tools(std::string& output, std::span<const ChatTool> tools) {
+  output.append(
+      "\n\n# Tools\n\nYou may call one or more functions to assist with the "
+      "user query.\n\nYou are provided with function signatures within "
+      "<tools></tools> XML tags:\n<tools>\n");
+  for (const auto& tool : tools) {
+    if (!tool.definition_json.empty()) {
+      output.append(PythonJsonSpacing(tool.definition_json));
+    } else {
+      output.append("{\"type\": \"function\", \"function\": {\"name\": ");
+      AppendJsonString(output, tool.name);
+      output.append(", \"description\": ");
+      AppendJsonString(output, tool.description);
+      output.append(", \"parameters\": ");
+      output.append(tool.parameters_json.empty()
+                        ? "{}"
+                        : PythonJsonSpacing(tool.parameters_json));
+      output.append("}}");
+    }
+    output.push_back('\n');
+  }
+  output.append(
+      "</tools>\n\nIf you choose to call a function, use exactly this "
+      "format:\n<tool_call>\n<function={function-name}>\n<parameter={"
+      "parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</"
+      "tool_call>");
+}
+
+void AppendQwen4EffortTurn(std::string& output,
+                           const ChatTemplateOptions& options,
+                           std::span<const ChatTool> tools) {
+  std::string_view effort = "high";
+  if (!options.enable_thinking) {
+    effort = "off";
+  } else if (options.reasoning_effort == QwenReasoningEffort::kLow) {
+    effort = "low";
+  } else if (options.reasoning_effort == QwenReasoningEffort::kXHigh) {
+    effort = "xhigh";
+  }
+  output.append(kImStart).append("system\nReasoning effort is set to ");
+  output.append(effort).append(".");
+  if (!tools.empty())
+    AppendQwen4Tools(output, tools);
+  output.append(kImEnd).append("\n");
+}
+
 void AppendToolCalls(std::string& output,
                      std::span<const ChatMessage::ToolCall> calls,
-                     std::vector<ContentSpan>* content_spans) {
+                     std::vector<ContentSpan>* content_spans,
+                     bool joined = false) {
   bool first_call = true;
   for (const auto& call : calls) {
-    if (!first_call) {
+    if (!first_call && !joined) {
       output.push_back('\n');
     }
     first_call = false;
@@ -710,8 +790,12 @@ std::optional<std::string> QwenChatTemplate::Render(
 
   std::string system_prefix;
   std::vector<ContentSpan> system_spans;
-  AppendReasoningInstruction(system_prefix, options);
-  AppendToolsPrompt(system_prefix, tools, options.require_tool_call);
+  if (options.qwen4_effort_turn) {
+    AppendQwen4EffortTurn(output, options, tools);
+  } else {
+    AppendReasoningInstruction(system_prefix, options);
+    AppendToolsPrompt(system_prefix, tools, options.require_tool_call);
+  }
   if (!system_prefix.empty() && !system_content.empty()) {
     system_prefix.append("\n\n");
   }
@@ -763,9 +847,17 @@ std::optional<std::string> QwenChatTemplate::Render(
        messages[messages.size() - 2].role == ChatRole::kUser);
   bool seen_assistant = false;
   std::optional<std::size_t> final_user_start;
+  const bool official = options.qwen4_effort_turn;
   for (; message_index < messages.size(); ++message_index) {
     const auto& msg = messages[message_index];
     const bool tool_result = msg.role == ChatRole::kTool;
+    if (tool_result && official) {
+      output.append(kImStart).append("tool\n");
+      AppendMessageContent(output, msg, options, image_count, image_offsets,
+                           content_spans);
+      output.append("\n").append(kImEnd).append("\n");
+      continue;
+    }
     if (tool_result) {
       output.append(kImStart).append("user\n");
       while (message_index < messages.size() &&
@@ -788,7 +880,8 @@ std::optional<std::string> QwenChatTemplate::Render(
     // Current tool-cycle assistants retain their reasoning even when older
     // reasoning is disabled. A new user turn removes it, including empty
     // <think> framing. Keep a checkpoint before the first affected assistant.
-    if (!options.preserve_thinking && msg.role == ChatRole::kAssistant &&
+    if (!official && !options.preserve_thinking &&
+        msg.role == ChatRole::kAssistant &&
         message_index > last_user_index && !mutable_reasoning)
       mutable_reasoning = output.size();
     if (msg.role == ChatRole::kAssistant)
@@ -802,8 +895,12 @@ std::optional<std::string> QwenChatTemplate::Render(
     output.push_back('\n');
 
     const std::string_view thought = Trim(msg.thought);
-    if (msg.role == ChatRole::kAssistant &&
-        (options.preserve_thinking || message_index > last_user_index)) {
+    if (official && msg.role == ChatRole::kAssistant) {
+      output.append("<think>");
+      AppendContent(output, content_spans, thought);
+      output.append("</think>");
+    } else if (msg.role == ChatRole::kAssistant &&
+               (options.preserve_thinking || message_index > last_user_index)) {
       output.append("<think>\n");
       AppendContent(output, content_spans, thought);
       output.append("\n</think>\n\n");
@@ -812,10 +909,10 @@ std::optional<std::string> QwenChatTemplate::Render(
     const bool has_content = AppendMessageContent(
         output, msg, options, image_count, image_offsets, content_spans);
     if (msg.role == ChatRole::kAssistant && !msg.tool_calls.empty()) {
-      if (has_content) {
+      if (has_content && !official) {
         output.append("\n\n");
       }
-      AppendToolCalls(output, msg.tool_calls, content_spans);
+      AppendToolCalls(output, msg.tool_calls, content_spans, official);
     }
     output.append(kImEnd).append("\n");
 
@@ -832,7 +929,14 @@ std::optional<std::string> QwenChatTemplate::Render(
     *stable_prefix_bytes = std::min(mutable_reasoning.value_or(output.size()),
                                     final_user_start.value_or(output.size()));
   if (options.add_generation_prompt)
-    output.append(GenerationPrompt(options.enable_thinking));
+    if (options.qwen4_effort_turn) {
+      output.append(kImStart).append("assistant\n<think>");
+      if (!options.enable_thinking) {
+        output.append("</think>");
+      }
+    } else {
+      output.append(GenerationPrompt(options.enable_thinking));
+    }
 
   if (output.size() > options.max_output_bytes) {
     if (error_msg != nullptr) {
