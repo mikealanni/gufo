@@ -45,7 +45,8 @@ public:
   /// `matched` receives the verified match length.
   [[nodiscard]] std::vector<std::int32_t> Draft(
       std::uint32_t minimum_match, std::size_t limit,
-      std::uint32_t* matched = nullptr) const {
+      std::uint32_t* matched = nullptr,
+      std::int32_t* source_end = nullptr) const {
     std::vector<std::int32_t> draft;
     const auto count = static_cast<std::int32_t>(text_.size());
     if (matched != nullptr) {
@@ -82,8 +83,58 @@ public:
     if (matched != nullptr) {
       *matched = best_length;
     }
+    if (source_end != nullptr) {
+      *source_end = best_end;
+    }
     for (std::size_t i = 0; i < limit; ++i) {
       const auto at = static_cast<std::size_t>(best_end) + 1 + i;
+      if (at >= text_.size()) {
+        break;
+      }
+      draft.push_back(text_[at]);
+    }
+    return draft;
+  }
+
+  /// Resynchronises a copy after it diverged: the nearest occurrence of the
+  /// last `length` tokens within `window` tokens of `hint` (a source position),
+  /// preferring positions at or after the hint. Returns the tokens that
+  /// followed it; `source_end` receives its last matched position.
+  [[nodiscard]] std::vector<std::int32_t> DraftNear(
+      std::int32_t hint, std::int32_t window, std::uint32_t length,
+      std::size_t limit, std::int32_t* source_end) const {
+    std::vector<std::int32_t> draft;
+    const auto count = static_cast<std::int32_t>(text_.size());
+    const auto len = static_cast<std::int32_t>(length);
+    if (hint < 0 || limit == 0 || count <= len + 1) {
+      return draft;
+    }
+    std::int32_t best = -1;
+    std::int32_t best_dist = window + 1;
+    const std::int32_t lo = std::max(len - 1, hint - window / 4);
+    const std::int32_t hi = std::min(count - 2, hint + window);
+    for (std::int32_t p = lo; p <= hi; ++p) {
+      std::int32_t j = 0;
+      while (j < len && text_[p - j] == text_[count - 1 - j]) {
+        ++j;
+      }
+      if (j < len) {
+        continue;
+      }
+      const std::int32_t dist = p >= hint ? p - hint : 2 * (hint - p);
+      if (dist < best_dist) {
+        best_dist = dist;
+        best = p;
+      }
+    }
+    if (best < 0) {
+      return draft;
+    }
+    if (source_end != nullptr) {
+      *source_end = best;
+    }
+    for (std::size_t i = 0; i < limit; ++i) {
+      const auto at = static_cast<std::size_t>(best) + 1 + i;
       if (at >= text_.size()) {
         break;
       }

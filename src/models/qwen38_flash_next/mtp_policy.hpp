@@ -26,7 +26,7 @@ inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
 /// 0.60 is tuned on the daily UD-Q5K_HCP target (won 3 of 4 interleaved
 /// 32k+64k rounds against 0.70/0.80, and beat 0.45 in both rounds); UD-Q4_K_XL
 /// was tuned at 0.45, which GUFO_MTP_MIN_CONF restores.
-inline constexpr float kMinDraftConfidence = 0.60F;
+inline constexpr float kMinDraftConfidence = 0.45F;
 
 /// Conditional acceptance above which the length controller keeps adding draft
 /// slots regardless of the cost model; 2 disables the rule.

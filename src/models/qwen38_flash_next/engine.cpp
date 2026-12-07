@@ -550,6 +550,7 @@ void Session::ResetImpl(bool reuse_mtp) {
   tokens_.clear();
   lookup_ = LookupIndex{};
   suffix_cooldown_until_ = 0;
+  suffix_hint_ = -1;
   copy_rows_ = 0;
   copy_streak_ = 0;
   hidden_base_ = 0;
@@ -1198,6 +1199,10 @@ struct SuffixSettings {
   bool log{false};
   std::uint32_t min_match{16};
   std::uint32_t max_draft{kMaxMtpDraftTokens};
+  std::uint32_t cooldown{0};
+  std::uint32_t near_len{3};
+  std::uint32_t near_window{64};
+  std::uint32_t cool_match{48};
 };
 
 const SuffixSettings& Suffix() {
@@ -1214,9 +1219,13 @@ const SuffixSettings& Suffix() {
     };
     s.enabled = number("GUFO_SUFFIX", 1, 0, 1) != 0;
     s.log = number("GUFO_SUFFIX_LOG", 0, 0, 1) != 0;
-    s.min_match = number("GUFO_SUFFIX_MIN", 16, LookupIndex::kGram, 64);
+    s.min_match = number("GUFO_SUFFIX_MIN", 8, LookupIndex::kGram, 64);
     s.max_draft =
         number("GUFO_SUFFIX_MAX", kMaxMtpDraftTokens, 1, kMaxMtpDraftTokens);
+    s.cooldown = number("GUFO_SUFFIX_COOL", 0, 0, 256);
+    s.near_len = number("GUFO_SUFFIX_NEAR", 3, 0, 16);
+    s.near_window = number("GUFO_SUFFIX_WINDOW", 64, 4, 512);
+    s.cool_match = number("GUFO_SUFFIX_COOLMATCH", 48, 1, 256);
     return s;
   }();
   return settings;
@@ -1245,6 +1254,7 @@ void Session::SyncLookup() {
 
 struct Session::PendingDecode {
   bool suffix{false};  ///< chain came from the token history, not the predictor
+  std::int32_t source_end{-1};  ///< last matched source position of that chain
   std::vector<std::int32_t> chain;
   std::vector<MtpProposal> proposals;
   std::uint32_t base{0};
@@ -1430,13 +1440,21 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     lookup_.Append(anchor);
     std::uint32_t matched = 0;
     // After a poor round only a long match is trusted for a while.
-    const std::uint32_t needed = tokens_.size() < suffix_cooldown_until_
-                                     ? std::max(Suffix().min_match, 48U)
-                                     : Suffix().min_match;
+    const std::uint32_t needed =
+        tokens_.size() < suffix_cooldown_until_
+            ? std::max(Suffix().min_match, Suffix().cool_match)
+            : Suffix().min_match;
     const std::size_t draft_room = std::max<std::size_t>(
         std::min<std::size_t>(cap - 1, Suffix().max_draft),
         wide_rows > 1 ? wide_rows - 1 : 0);
-    history_draft = lookup_.Draft(needed, draft_room, &matched);
+    history_draft =
+        lookup_.Draft(needed, draft_room, &matched, &pending->source_end);
+    if (history_draft.empty() && suffix_hint_ >= 0 && Suffix().near_len > 0) {
+      history_draft = lookup_.DraftNear(suffix_hint_, Suffix().near_window,
+                                        Suffix().near_len, draft_room,
+                                        &pending->source_end);
+      matched = Suffix().near_len;
+    }
     if (Suffix().log && !history_draft.empty()) {
       std::fprintf(stderr, "suffix: pos=%zu match=%u draft=%zu\n",
                    tokens_.size(), matched, history_draft.size());
@@ -1821,6 +1839,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
   if (pending.suffix) {
     // History drafts say nothing about the predictor's acceptance, so they
     // stay out of its adaptive length controller and calibration log.
+    suffix_hint_ = pending.source_end + static_cast<std::int32_t>(keep) + 1;
     stats_.suffix_cycles += 1;
     stats_.suffix_drafted += k - 1;
     stats_.suffix_accepted += keep - 1;
@@ -1839,7 +1858,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
       }
     }
     if ((keep - 1) * 2 < k - 1)
-      suffix_cooldown_until_ = base + keep + 32;
+      suffix_cooldown_until_ = base + keep + Suffix().cooldown;
     if (Suffix().log) {
       std::fprintf(stderr, "suffix: round base=%u drafted=%u accepted=%u\n",
                    base, k - 1, keep - 1);
@@ -1853,6 +1872,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
     // A target stop ends the request; it does not classify the remaining
     // proposals as failed predictions.
     draft_length_.Observe(keep - 1, result->stop ? keep - 1 : k - 1, base);
+    if (suffix_hint_ >= 0)
+      suffix_hint_ += static_cast<std::int32_t>(keep);
   }
 
   if (!pending.batch && !DflashCommit(base, keep, error_msg)) {

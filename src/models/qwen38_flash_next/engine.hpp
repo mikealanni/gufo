@@ -319,6 +319,7 @@ private:
   MtpLengthController draft_length_;
   /// Retrieval drafts over tokens_; extended lazily by SyncLookup.
   LookupIndex lookup_;
+  std::int32_t suffix_hint_{-1};
   std::size_t suffix_cooldown_until_{
       0};  ///< position until which history drafts need a long match
   void SyncLookup();
