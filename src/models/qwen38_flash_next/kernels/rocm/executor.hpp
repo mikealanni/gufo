@@ -105,6 +105,10 @@ public:
   Session& operator=(const Session&) = delete;
 
   [[nodiscard]] bool mtp_enabled() const noexcept { return mtp_enabled_; }
+  /// Which MTP head drafts for this session (0 primary, 1 coding). Only
+  /// changes while the session holds no tokens.
+  [[nodiscard]] std::uint8_t mtp_slot() const noexcept { return mtp_slot_; }
+  bool SetMtpSlot(std::uint8_t slot) noexcept;
   [[nodiscard]] std::uint32_t position() const noexcept { return position_; }
   [[nodiscard]] std::uint32_t max_context() const noexcept {
     return max_context_;
@@ -189,6 +193,7 @@ private:
   /// Speculative session with an MTP predictor loaded; the MTP block state is
   /// only meaningful when this is set.
   bool mtp_head_{false};
+  std::uint8_t mtp_slot_{0};
   std::uint32_t index_capacity_{0};  ///< power-of-two raw indexer ring rows
   std::uint32_t position_{0};
   std::uint32_t dflash_capture_pos_{0};
@@ -414,6 +419,15 @@ public:
       std::span<ArgmaxCandidate> predictions,
       const sampling::SamplerState& sampler,
       std::span<const std::int32_t> drafts, std::string* error_msg) const;
+  /// With GUFO_MTP_LENIENT set: how far draft `row`'s penalized logit sits
+  /// below its row's selected token, from the latest GreedyMtpPredictions
+  /// (NaN when not gathered).
+  [[nodiscard]] float GreedyDraftTopProb(std::size_t row) const noexcept {
+    return row < draft_ptop_.size() ? draft_ptop_[row] : NAN;
+  }
+  [[nodiscard]] float GreedyDraftGap(std::size_t row) const noexcept {
+    return row < draft_gap_.size() ? draft_gap_[row] : NAN;
+  }
   [[nodiscard]] static bool CanCompactMtpVerification(
       const sampling::SamplerState& sampler);
   /// Whether a sampled verification of `rows` rows can stay compact.
@@ -880,6 +894,8 @@ private:
   /// Rows of the pending wide verification, or 0.
   mutable std::uint32_t wide_rows_{0};
   std::uint32_t copy_rows_cap_{kWideRows};
+  mutable std::array<float, 7> draft_gap_{};
+  mutable std::array<float, 7> draft_ptop_{};
   bool EnsureWideSegments(std::uint32_t segments, std::string* error) const;
   [[nodiscard]] std::size_t WideSegmentFloats() const;
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,

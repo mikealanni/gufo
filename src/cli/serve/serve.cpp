@@ -597,6 +597,7 @@ void PrintServeHelp(std::string_view program_name,
     std::string draft_policy;
     std::string dspark_model_path;
     std::string mtp_model_path;
+    std::string mtp_code_model_path;
     std::string vision_model_path;
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
@@ -702,6 +703,10 @@ void PrintServeHelp(std::string_view program_name,
                      "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
                      "mtp-...-shared-*.gguf sidecar)",
                      "Speculative", &mtp_model_path);
+    parser.AddOption("", "--mtp-code-model", "PATH",
+                     "Second MTP draft GGUF used for requests with tools or "
+                     "code; --mtp-model serves the rest",
+                     "Speculative", &mtp_code_model_path);
     parser.AddOption(
         "-d", "--draft-tokens", "N",
         "Maximum speculative draft tokens evaluated per step (default: 7)",
@@ -1170,6 +1175,7 @@ int RunServe(std::span<const char* const> args) {
     std::string draft_policy;
     std::string dspark_model_path;
     std::string mtp_model_path;
+    std::string mtp_code_model_path;
     std::string vision_model_path;
     std::size_t draft_tokens = 7;
     std::size_t min_draft_tokens = 1;
@@ -1270,6 +1276,11 @@ int RunServe(std::span<const char* const> args) {
         "Path to the Qwen MTP draft GGUF (Qwen3.8-Flash-Next: the "
         "mtp-...-shared-*.gguf sidecar)",
         "Speculative", &mtp_model_path);
+    llm_parser.AddOption(
+        "", "--mtp-code-model", "PATH",
+        "Second MTP draft GGUF used for requests with tools or code; "
+        "--mtp-model serves the rest",
+        "Speculative", &mtp_code_model_path);
     llm_parser.AddOption(
         "-d", "--draft-tokens", "N",
         "Maximum speculative draft tokens evaluated per step (default: 7)",
@@ -1466,6 +1477,7 @@ int RunServe(std::span<const char* const> args) {
       return 2;
     }
     speculative_config.secondary_model_path = mtp_model_path;
+    speculative_config.code_model_path = mtp_code_model_path;
     speculative_config.draft_model_path =
         speculative_config.backend == server::TextSpeculativeBackend::kDSpark
             ? dspark_model_path

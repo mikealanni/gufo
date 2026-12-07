@@ -10,7 +10,7 @@
 #   ling32      Ling 3.2 Air Q4_K_M, hybrid KDA/MLA engine, MTP (GUFO_SPEC=off disables), NPU prefill
 #
 # Required: GUFO_MODEL = the GGUF (for flash-next the first shard, ...-00001-of-00003.gguf)
-# Optional: GUFO_MTP (flash-next: shared Q8_0 sidecar; qwen4-35b: its Q8_0 MTP GGUF, or "builtin" for the head inside the checkpoint; 27b: MTP GGUF; 35b: "embedded" by default),
+# Optional: GUFO_MTP_CODE (qwen4-35b: second MTP GGUF for tool/code requests), GUFO_MTP (flash-next: shared Q8_0 sidecar; qwen4-35b: its Q8_0 MTP GGUF, or "builtin" for the head inside the checkpoint; 27b: MTP GGUF; 35b: "embedded" by default),
 #           GUFO_DFLASH (DFlash2 draft GGUF. qwen4-35b: with GUFO_SPEC=auto and the MTP sidecar the server picks per request (default is MTP only), defaulting to ~/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf;
 #                        flash-next uses it alone when set, unless GUFO_FN_SPEC=mtp;
 #                        27b/35b: with an MTP head the server picks per request),
@@ -56,6 +56,7 @@ CONTEXT=${GUFO_CONTEXT:-$DEFAULT_CONTEXT}
 DEFAULT_CHUNK=8192
 [ "$KIND" = qwen4-35b ] && DEFAULT_CHUNK=16384
 MTP=${GUFO_MTP:-}
+MTP_CODE=${GUFO_MTP_CODE:-}
 DFLASH=${GUFO_DFLASH:-}
 
 export LD_LIBRARY_PATH="${ROCM_PATH:-/opt/rocm}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -117,6 +118,7 @@ elif [ "$KIND" = qwen4-35b ]; then
       SPEC=(--speculative auto --mtp-model "$MTP" --dflash-model "$DFLASH")
     else
       SPEC=(--speculative mtp --mtp-model "$MTP")
+      [ -n "$MTP_CODE" ] && [ -f "$MTP_CODE" ] && SPEC+=(--mtp-code-model "$MTP_CODE")
     fi
   else
     echo "WARNING: no MTP sidecar (set GUFO_MTP to the mtp-Qwen4-35B-A3B Q8_0 GGUF): running without speculative decoding." >&2

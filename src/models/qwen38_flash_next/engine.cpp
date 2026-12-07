@@ -27,6 +27,20 @@
 namespace gufo::models::qwen38_flash_next {
 namespace {
 
+template <typename Item, typename Run>
+bool RunBySlot(std::span<const Item> items, Run&& run) {
+  for (std::uint8_t slot = 0; slot < 2; ++slot) {
+    std::vector<Item> group;
+    for (const auto& item : items) {
+      if (item.session->mtp_slot() == slot)
+        group.push_back(item);
+    }
+    if (!group.empty() && !run(std::span<const Item>(group)))
+      return false;
+  }
+  return true;
+}
+
 // UD-IQ4_XS 40k cold prompt, served (-j 1, no MTP or cache), 2 rounds, warm:
 // 4096 gives 1533 tok/s, 8192 1582 (+3.2%) and 16384 1606 (+4.8%): routed
 // experts fill their tiles better over more tokens. 8192 costs about 3 GiB of
@@ -240,9 +254,25 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_weights_ = std::make_unique<MtpWeights>(std::move(*mtp));
   }
-  m->device_ = rocm::DeviceModel::Upload(*m->weights_, *m->reader_,
-                                         m->mtp_weights_.get(),
-                                         m->mtp_reader_.get(), error_msg);
+  if (!options.mtp_code_model_path.empty()) {
+    if (!m->mtp_weights_) {
+      AssignError(error_msg, "the coding MTP head needs the primary MTP head");
+      return nullptr;
+    }
+    m->mtp_code_reader_ =
+        core::GgufReader::OpenFile(options.mtp_code_model_path, error_msg);
+    if (!m->mtp_code_reader_) {
+      return nullptr;
+    }
+    auto code = MtpWeights::Bind(*m->mtp_code_reader_, c, error_msg);
+    if (!code) {
+      return nullptr;
+    }
+    m->mtp_code_weights_ = std::make_unique<MtpWeights>(std::move(*code));
+  }
+  m->device_ = rocm::DeviceModel::Upload(
+      *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
+      error_msg, m->mtp_code_weights_.get(), m->mtp_code_reader_.get());
   if (!m->device_) {
     return nullptr;
   }
@@ -354,6 +384,10 @@ std::uint32_t Model::PrefillThroughCapacity() const noexcept {
 
 bool Model::HasMtp() const noexcept {
   return device_->has_mtp();
+}
+
+bool Model::HasCodeMtp() const noexcept {
+  return device_->has_mtp_alt();
 }
 
 std::string Model::ModelName() const {
@@ -583,6 +617,13 @@ void Session::ConfigureVision(
                             model_->executor_->stream());
   image_prompt_ = std::move(prompt);
   valid_ = was_valid;
+}
+
+void Session::SetMtpHead(bool code) {
+  if (!tokens_.empty() || !model_->HasCodeMtp())
+    return;
+  if (session_->SetMtpSlot(code ? 1 : 0))
+    draft_length_.Reset();
 }
 
 std::span<const std::uint8_t> Session::ImageIdentity(
@@ -894,7 +935,11 @@ bool Session::DraftCatchUpBatch(std::span<const AdvanceRequest> requests,
       continue;
     items.push_back({session.session_.get(), replays[i], hidden_row});
   }
-  return items.empty() || exec.MtpForwardBatch(items, error_msg);
+  return items.empty() ||
+         RunBySlot(std::span<const rocm::Executor::MtpBatchItem>(items),
+                   [&](auto group) {
+                     return exec.MtpForwardBatch(group, error_msg);
+                   });
 }
 
 bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
@@ -1648,7 +1693,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
               pending->chain.size() - 1 < kMaxMtpDraftTokens) {
             pending->slot_confidence[pending->chain.size() - 1] = confidence;
           }
-          const float min_conf = MinDraftConfidence();
+          const float min_conf = MinDraftConfidence(session_->mtp_slot() != 0);
           if (min_conf > 0.0F && confidence < min_conf) {
             break;
           }
@@ -1730,6 +1775,7 @@ bool Session::FinishDecode(const DecodeRequest& request,
       return false;
     }
   }
+  std::uint32_t lenient_run = 0;
   while (keep < k) {
     if (gpu_greedy && !cpu_rows) {
       const auto& prediction = greedy[keep - 1];
@@ -1761,9 +1807,38 @@ bool Session::FinishDecode(const DecodeRequest& request,
                          pending.TopRank(keep, prediction.index), false);
       }
       if (prediction.index != chain[keep]) {
-        break;
+        // Lenient acceptance (lossy, opt-in): a draft whose logit is within
+        // the margin of the target's best is taken as the target's token.
+        static const float margin = [] {
+          const char* v = std::getenv("GUFO_MTP_LENIENT");
+          return v != nullptr ? std::strtof(v, nullptr) : 0.0F;
+        }();
+        static const std::uint32_t max_run = [] {
+          const char* v = std::getenv("GUFO_MTP_LENIENT_RUN");
+          return v != nullptr
+                     ? static_cast<std::uint32_t>(std::strtoul(v, nullptr, 10))
+                     : 1U;
+        }();
+        static const bool look =
+            std::getenv("GUFO_MTP_LENIENT_NOLOOK") == nullptr;
+        static const float ptop_max = [] {
+          const char* v = std::getenv("GUFO_MTP_LENIENT_PTOP");
+          return v != nullptr ? std::strtof(v, nullptr) : 1.0F;
+        }();
+        const float ptop = exec.GreedyDraftTopProb(keep - 1);
+        const float gap = exec.GreedyDraftGap(keep - 1);
+        if (!(margin > 0.0F && k <= 8 && std::isfinite(gap) && gap <= margin &&
+              lenient_run < max_run && !(ptop > ptop_max))) {
+          break;
+        }
+        if (look && !(keep + 1 < k && greedy[keep].index == chain[keep + 1])) {
+          break;
+        }
+        ++lenient_run;
+      } else {
+        lenient_run = 0;
       }
-      sampler.Accept(static_cast<sampling::TokenId>(prediction.index));
+      sampler.Accept(static_cast<sampling::TokenId>(chain[keep]));
       ++keep;
       continue;
     }
@@ -2168,7 +2243,8 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
     }
     if (heads.empty())
       break;
-    if (!exec.MtpHeads(heads, error_msg))
+    if (!RunBySlot(std::span<const rocm::Executor::MtpHeadItem>(heads),
+                   [&](auto group) { return exec.MtpHeads(group, error_msg); }))
       return false;
     for (std::size_t i = 0; i < requests.size(); ++i) {
       auto& p = pending[i];
@@ -2180,7 +2256,9 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
         bodies.push_back({requests[i].session->session_.get(),
                           std::span<const std::int32_t>(&p.draft, 1), -1});
     }
-    if (!bodies.empty() && !exec.MtpForwardBatch(bodies, error_msg))
+    if (!RunBySlot(
+            std::span<const rocm::Executor::MtpBatchItem>(bodies),
+            [&](auto group) { return exec.MtpForwardBatch(group, error_msg); }))
       return false;
   }
   std::vector<rocm::Executor::BatchItem> items;

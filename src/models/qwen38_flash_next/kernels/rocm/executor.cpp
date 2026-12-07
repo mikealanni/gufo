@@ -1300,6 +1300,16 @@ void Session::TrimRollback(std::uint32_t depth) noexcept {
   ngram_snapshots_.resize(depth);
 }
 
+bool Session::SetMtpSlot(std::uint8_t slot) noexcept {
+  if (slot == mtp_slot_)
+    return true;
+  if (position_ != 0 || !mtp_head_)
+    return false;
+  mtp_slot_ = slot;
+  mtp_.residual_valid = false;
+  return true;
+}
+
 void Session::Reset(bool reuse_mtp) {
   // Reset leaves append-only rows intact. Preserve them at the first write
   // that would overwrite them, allowing cancellation to resume by rewind.
@@ -1310,6 +1320,7 @@ void Session::Reset(bool reuse_mtp) {
   if (!reuse_mtp || !mtp_enabled_)
     TrimRollback(0);
   snapshot_lineage_.reset();
+  mtp_slot_ = 0;
   position_ = 0;
   spec_tokens_ = 0;
   dflash_capture_pos_ = 0;
@@ -2678,8 +2689,7 @@ void Executor::ProbeRouter(const char* tag, std::uint32_t n_tokens) const {
   std::fflush(stderr);
 }
 
-bool Executor::DeviceRoute(const DeviceLayer& l,
-                           std::uint32_t n_tokens) const {
+bool Executor::DeviceRoute(const DeviceLayer& l, std::uint32_t n_tokens) const {
   static const bool disabled = std::getenv("GUFO_HOST_ROUTE") != nullptr;
   const Config& c = config();
   return !disabled && ExpertMatrixRows(n_tokens) && WidePrefill(n_tokens) &&
@@ -2742,9 +2752,10 @@ bool Executor::RouteHints(std::uint32_t n_tokens, std::string* error_msg,
       layout.offset[i] = at;
       at += layout.bound[i];
     }
-    if (at > 6 * RoutedTileCapacity(static_cast<std::size_t>(options_.max_batch) *
-                                        c.num_experts_used,
-                                    c)) {
+    if (at >
+        6 * RoutedTileCapacity(static_cast<std::size_t>(options_.max_batch) *
+                                   c.num_experts_used,
+                               c)) {
       AssignError(error_msg, "routed tile map exceeds its buffer");
       return false;
     }
@@ -4030,8 +4041,8 @@ bool Executor::Attention(const DeviceLayer& l, Session::AttentionState& s,
                l.attn_qkv.rows == (2 * c.num_heads + 4) * 256) {
       const std::uint32_t group_tokens = Whole().group_tokens;
       PrepareQueryHeadsStreams(
-          Whole().table, Whole().slices, group_tokens, l.attn_q_norm.f32(), s_.q,
-          s_.attn_gate, n_tokens, c.num_heads, c.num_kv_heads, c.head_dim,
+          Whole().table, Whole().slices, group_tokens, l.attn_q_norm.f32(),
+          s_.q, s_.attn_gate, n_tokens, c.num_heads, c.num_kv_heads, c.head_dim,
           c.rotary_dim, pos, c.rope_theta, c.rms_eps, stream_, s.rope,
           c.num_heads, 0U, d_yarn_inv_, yarn_mscale_);
       prepared = PrepareKvHeads(
@@ -4382,10 +4393,10 @@ bool Executor::Moe(const DeviceLayer& l, const float* x, float* out,
     counts_clean_[route_bank_] = false;
     if (!DeviceRoute(l, n_tokens) &&
         (!Check(
-            GuardedMemcpyAsync(GUFO_SITE, RouteCountsHost(), s_.expert_counts,
-                               c.num_experts * sizeof(std::uint32_t),
-                               hipMemcpyDeviceToHost, stream_),
-            "expert counts download", error_msg) ||
+             GuardedMemcpyAsync(GUFO_SITE, RouteCountsHost(), s_.expert_counts,
+                                c.num_experts * sizeof(std::uint32_t),
+                                hipMemcpyDeviceToHost, stream_),
+             "expert counts download", error_msg) ||
          !Check(hipEventRecord(RouteCountsReady(), stream_),
                 "expert counts event", error_msg))) {
       return false;
@@ -4625,11 +4636,11 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         routed_64_tiles_ * 4 <= routed_n_tiles_ * 3;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    const bool down_128 = (down_type == WeightType::kIQ4_NL ||
-                           down_type == WeightType::kQ8_0 ||
-                           down_type == WeightType::kQ5_K) &&
-                          routed_tile_rows_ == 48 && routed_pair_rows_ == 128 &&
-                          routed_pair_tiles_ != 0;
+    const bool down_128 =
+        (down_type == WeightType::kIQ4_NL || down_type == WeightType::kQ8_0 ||
+         down_type == WeightType::kQ5_K) &&
+        routed_tile_rows_ == 48 && routed_pair_rows_ == 128 &&
+        routed_pair_tiles_ != 0;
     const std::int32_t* down_tiles =
         s_.routed_tiles + (down_128    ? routed_pair_offset_
                            : wide_down ? routed_n_tiles_
@@ -5196,12 +5207,11 @@ bool Executor::ForwardBodyRange(
 
         auto& s = session.linear_[il];
         const std::uint32_t channels = c.SsmConvChannels();
-        bool whole_streams = !speculative && checkpoint == nullptr &&
-                             group_tokens != 0 &&
-                             prepared->groups * group_tokens == n &&
-                             channels % npu->n() == 0 &&
-                             stride == channels + c.SsmValueDim() &&
-                             c.SsmValueDim() % npu->n() == 0;
+        bool whole_streams =
+            !speculative && checkpoint == nullptr && group_tokens != 0 &&
+            prepared->groups * group_tokens == n && channels % npu->n() == 0 &&
+            stride == channels + c.SsmValueDim() &&
+            c.SsmValueDim() % npu->n() == 0;
 
         const std::uint8_t* const* streams = nullptr;
         if (whole_streams) {
@@ -7237,13 +7247,80 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
     GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids, s_.mtp_argmax,
                            static_cast<std::uint32_t>(rows), vocab, stream_);
   }
-  const bool copied = Check(
-      hipMemcpyAsync(predictions.data(), s_.mtp_argmax,
-                     predictions.size_bytes(), hipMemcpyDeviceToHost, stream_),
-      "greedy MTP predictions download", error_msg);
+  // Lenient acceptance reads each draft's own logit; the free tail of the
+  // argmax buffer holds the drafts and their gathered candidates.
+  static const bool lenient = std::getenv("GUFO_MTP_LENIENT") != nullptr;
+  const bool gather_drafts =
+      lenient && Check(hipMemcpyAsync(s_.mtp_argmax + 16, drafts.data(),
+                                      rows * sizeof(std::int32_t),
+                                      hipMemcpyHostToDevice, stream_),
+                       "draft upload", error_msg);
+  std::array<ArgmaxCandidate, 7> draft_candidates{};
+  if (gather_drafts) {
+    GatherArgmaxCandidates(
+        VerificationLogits(),
+        reinterpret_cast<const std::uint32_t*>(s_.mtp_argmax + 16),
+        s_.mtp_argmax + 8, static_cast<std::uint32_t>(rows), vocab, stream_);
+  }
+  draft_gap_.fill(NAN);
+  draft_ptop_.fill(NAN);
+  static const bool entropy = std::getenv("GUFO_MTP_LENIENT_PTOP") != nullptr;
+  std::array<float, 8> row_lse{};
+  const bool gather_lse = gather_drafts && entropy;
+  if (gather_lse) {
+    RowLogSumExp(VerificationLogits(),
+                 reinterpret_cast<float*>(s_.mtp_argmax + 32),
+                 static_cast<std::uint32_t>(rows), vocab, stream_);
+  }
+  const bool copied =
+      Check(hipMemcpyAsync(predictions.data(), s_.mtp_argmax,
+                           predictions.size_bytes(), hipMemcpyDeviceToHost,
+                           stream_),
+            "greedy MTP predictions download", error_msg) &&
+      (!gather_drafts ||
+       Check(hipMemcpyAsync(draft_candidates.data(), s_.mtp_argmax + 8,
+                            rows * sizeof(ArgmaxCandidate),
+                            hipMemcpyDeviceToHost, stream_),
+             "draft logit download", error_msg)) &&
+      (!gather_lse || Check(hipMemcpyAsync(row_lse.data(), s_.mtp_argmax + 32,
+                                           rows * sizeof(float),
+                                           hipMemcpyDeviceToHost, stream_),
+                            "row logsumexp download", error_msg));
   // Drain even after a failed download before releasing the upload source.
   const bool completed = Check(hipStreamSynchronize(stream_),
                                "greedy MTP verification", error_msg);
+  if (gather_drafts && copied && completed) {
+    // Each row's penalties are those of the history before its draft.
+    auto history = sampler.WithoutConstraint();
+    const auto& config = sampler.config();
+    // SamplerState's penalty arithmetic for one token of the history.
+    const auto adjusted = [&](std::int32_t token, float logit) {
+      double value = logit;
+      const auto counts = history.penalties();
+      const auto found = std::ranges::lower_bound(
+          counts, static_cast<sampling::TokenId>(token), {},
+          &sampling::TokenPenalty::token);
+      if (found == counts.end() ||
+          found->token != static_cast<sampling::TokenId>(token))
+        return value;
+      if (found->repeated && config.repeat_penalty != 1.0F)
+        value = value <= 0 ? value * config.repeat_penalty
+                           : value / config.repeat_penalty;
+      value -= static_cast<double>(config.frequency_penalty) *
+               found->generated_count;
+      if (found->generated_count != 0)
+        value -= config.presence_penalty;
+      return value;
+    };
+    for (std::size_t i = 0; i < rows; ++i) {
+      const double best = adjusted(predictions[i].index, predictions[i].value);
+      const double draft = adjusted(drafts[i], draft_candidates[i].value);
+      draft_gap_[i] = static_cast<float>(best - draft);
+      if (gather_lse)
+        draft_ptop_[i] = std::exp(predictions[i].value - row_lse[i]);
+      history.Accept(static_cast<sampling::TokenId>(drafts[i]));
+    }
+  }
   return copied && completed;
 }
 
@@ -7325,7 +7402,8 @@ bool Executor::MtpForward(Session& session,
       (std::uint64_t{output.candidates != nullptr} << 43) |
       (std::uint64_t{sparse} << 44) | (std::uint64_t{output.kv_only} << 45) |
       (std::uint64_t{output.full_vocab} << 46) |
-      (std::uint64_t{output.greedy} << 47);
+      (std::uint64_t{output.greedy} << 47) |
+      (std::uint64_t{session.mtp_slot_} << 48);
   const auto body = [&] {
     return MtpBody(session, n, pos, output.token != nullptr,
                    output.candidates != nullptr, error_msg,
@@ -7364,7 +7442,7 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     ~WarmOff() { flag = previous; }
   } warm_off{warm_off_};
   const Config& c = config();
-  const DeviceLayer& l = model_->mtp();
+  const DeviceLayer& l = model_->mtp(session.mtp_slot_);
   const std::uint32_t hc_dim = c.HcDim();
   const std::size_t final_row = static_cast<std::size_t>(n - 1) * hc_dim;
   const auto copy_trace = [&](const float* source,
@@ -7568,8 +7646,8 @@ bool Executor::MtpBody(Session& session, std::uint32_t n, std::uint32_t pos,
     return false;
   }
   return (!token && !candidates) ||
-         MtpHead(l.nextn_head, last, token, candidates, full_vocab,
-                 greedy, error_msg);
+         MtpHead(l.nextn_head, last, token, candidates, full_vocab, greedy,
+                 error_msg);
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

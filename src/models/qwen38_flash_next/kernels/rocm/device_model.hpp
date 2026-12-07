@@ -92,7 +92,9 @@ public:
   [[nodiscard]] static std::unique_ptr<DeviceModel> Upload(
       const ModelWeights& weights, const core::GgufReader& reader,
       const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-      std::string* error_msg = nullptr);
+      std::string* error_msg = nullptr,
+      const MtpWeights* mtp_alt = nullptr,
+      const core::GgufReader* mtp_alt_reader = nullptr);
 
   const Config& config() const noexcept { return config_; }
   const DeviceTensor& token_embd() const noexcept { return token_embd_; }
@@ -108,7 +110,10 @@ public:
   int NpuProgramFor(std::uint32_t rows,
                     std::uint32_t* run_tokens) const noexcept;
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
-  const DeviceLayer& mtp() const noexcept { return mtp_; }
+  [[nodiscard]] bool has_mtp_alt() const noexcept { return has_mtp_alt_; }
+  const DeviceLayer& mtp(std::uint8_t slot = 0) const noexcept {
+    return slot != 0 && has_mtp_alt_ ? mtp_alt_ : mtp_;
+  }
   [[nodiscard]] std::size_t resident_bytes() const noexcept { return bytes_; }
   /// Widest K among the BF16/F16 matrices (activation staging for hipBLAS).
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
@@ -133,7 +138,9 @@ private:
   DeviceMixer hc_head_;
   std::vector<DeviceLayer> layers_;
   DeviceLayer mtp_;
+  DeviceLayer mtp_alt_;
   bool has_mtp_{false};
+  bool has_mtp_alt_{false};
   std::vector<void*> allocations_;
   std::unique_ptr<NpuGemm> npu_;
   /// Program id per padded group size / 512 (-1 when the runtime-M streams

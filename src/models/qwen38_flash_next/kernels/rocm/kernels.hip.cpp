@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <hipcub/block/block_radix_sort.hpp>
+#include <hipcub/block/block_reduce.hpp>
 #include <mutex>
 #include <stdexcept>
 #include <type_traits>
@@ -12844,6 +12845,35 @@ void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,
                             std::uint32_t vocab, hipStream_t stream) {
   hipLaunchKernelGGL(GatherArgmaxCandidatesKernel, dim3(Blocks(rows)),
                      dim3(kThreads), 0, stream, logits, ids, out, rows, vocab);
+}
+
+__global__ void RowLogSumExpKernel(const float* logits, float* out,
+                                   std::uint32_t vocab) {
+  using Reduce = hipcub::BlockReduce<float, kThreads>;
+  __shared__ Reduce::TempStorage scratch;
+  __shared__ float shared;
+  const float* row = logits + std::size_t(blockIdx.x) * vocab;
+  float best = -INFINITY;
+  for (std::uint32_t i = threadIdx.x; i < vocab; i += kThreads)
+    best = fmaxf(best, row[i]);
+  best = Reduce(scratch).Reduce(best, hipcub::Max());
+  if (threadIdx.x == 0)
+    shared = best;
+  __syncthreads();
+  best = shared;
+  __syncthreads();
+  float sum = 0.0F;
+  for (std::uint32_t i = threadIdx.x; i < vocab; i += kThreads)
+    sum += expf(row[i] - best);
+  sum = Reduce(scratch).Sum(sum);
+  if (threadIdx.x == 0)
+    out[blockIdx.x] = best + logf(sum);
+}
+
+void RowLogSumExp(const float* logits, float* out, std::uint32_t rows,
+                  std::uint32_t vocab, hipStream_t stream) {
+  hipLaunchKernelGGL(RowLogSumExpKernel, dim3(rows), dim3(kThreads), 0, stream,
+                     logits, out, vocab);
 }
 
 void VerificationCandidates(const float* logits, GreedyPenaltyRows penalties,

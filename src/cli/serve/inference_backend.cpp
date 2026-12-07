@@ -99,7 +99,18 @@ void SetError(std::string* error, std::string message) {
 
 struct QwenImageContext final : TextPromptContext {
   std::shared_ptr<const models::qwen::vision::Prompt> prompt;
+  bool code_route{false};
 };
+
+// Tools or code in the conversation select the coding MTP head.
+bool IsCodeRequest(const ChatRequest& request) {
+  if (request.tool_choice != ChatRequest::ToolChoice::kNone &&
+      !request.tools.empty())
+    return true;
+  return std::ranges::any_of(request.messages, [](const auto& m) {
+    return m.content.find("```") != std::string::npos;
+  });
+}
 
 tokenization::ChatTemplateOptions QwenChatOptions(const ChatRequest& request,
                                                   std::uint32_t max_context) {
@@ -158,13 +169,21 @@ TextPreparedPrompt PrepareQwenPrompt(
           encoder && has_images ? encoder->identity() : std::string_view{},
           max_context));
   const auto cache_prefix = prompt->stable_prefix_tokens;
-  if (prompt->images.empty())
-    return {std::move(prompt->tokens), {}, cache_prefix};
+  const bool code_route = IsCodeRequest(request);
+  if (prompt->images.empty()) {
+    std::shared_ptr<QwenImageContext> route;
+    if (code_route) {
+      route = std::make_shared<QwenImageContext>();
+      route->code_route = true;
+    }
+    return {std::move(prompt->tokens), std::move(route), cache_prefix};
+  }
   if (!encoder)
     throw std::invalid_argument(
         "image input requires a matching --mmproj BF16 sidecar");
   auto context = std::make_shared<QwenImageContext>();
   context->cache_identity = prompt->cache_identity;
+  context->code_route = code_route;
   for (const auto& image : prompt->images) {
     const auto identity = prompt->IdentityForPrefix(image.grid.offset);
     context->cache_prefixes.push_back(
@@ -2849,8 +2868,10 @@ public:
   void SetPromptContext(
       TextRunnerState& state,
       std::shared_ptr<const TextPromptContext> context) const override {
-    RequireQwenFlashNextState(state).session().ConfigureVision(
-        QwenPrompt(context));
+    auto& session = RequireQwenFlashNextState(state).session();
+    session.ConfigureVision(QwenPrompt(context));
+    const auto* route = dynamic_cast<const QwenImageContext*>(context.get());
+    session.SetMtpHead(route != nullptr && route->code_route);
   }
 
   [[nodiscard]] TextGenerationBackend::InitialOutputState InitialOutputState(
@@ -7638,6 +7659,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 std::move(resolved_disk_cache_config), ram_cache_config);
   }
   if (reader->GetMetadataString("general.architecture") == "qwen4exp") {
+    tokenization::SetQwen4EffortTurn(true);
     const bool automatic =
         speculative_config.backend == TextSpeculativeBackend::kAuto;
     const bool mtp = speculative_config.backend == TextSpeculativeBackend::kMtp;
@@ -7694,6 +7716,7 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
                 : speculative_config.backend == TextSpeculativeBackend::kMtp
                     ? speculative_config.draft_model_path
                     : std::string{},
+            .mtp_code_model_path = speculative_config.code_model_path,
             .dflash_model_path =
                 automatic || speculative_config.backend ==
                                  TextSpeculativeBackend::kDFlash

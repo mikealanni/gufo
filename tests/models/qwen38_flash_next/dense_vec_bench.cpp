@@ -58,17 +58,19 @@ int main(int argc, char** argv) try {
                             {"Q6_K", 14, 256, 210},
                             {"Q5_K", 13, 256, 176},
                             {"Q5_1", 7, 32, 24},
+                            {"Q4_1", 3, 32, 20},
                             {"Q4_K", 12, 256, 144}};
   struct Shape {
     const char* name;
     int m, k;
   };
-  const Shape shapes[] = {{"head 131072x2560", 131072, 2560},
+  const Shape shapes[] = {{"head 248320x2048", 248320, 2048},
+                          {"head 131072x2560", 131072, 2560},
                           {"ssm in 16384x2560", 16384, 2560},
                           {"attn qkv 13312x2560", 13312, 2560},
                           {"out 2560x6144", 2560, 6144}};
   for (const auto& s : shapes) {
-    for (int n : {1, 3}) {
+    for (int n : {1, 2, 3, 4}) {
       std::printf("%-20s n=%d\n", s.name, n);
       float* x = nullptr;
       float* out = nullptr;

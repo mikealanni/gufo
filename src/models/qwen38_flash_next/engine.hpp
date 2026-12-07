@@ -48,6 +48,9 @@ struct ModelOptions {
   /// Optional MTP draft sidecar (`mtp-...-shared-*.gguf`). Empty leaves
   /// speculative decoding off unless a DFlash drafter is configured.
   std::string mtp_model_path;
+  /// Optional second MTP head used for coding requests (tools or code in the
+  /// prompt). Needs `mtp_model_path`; the first head serves everything else.
+  std::string mtp_code_model_path;
   /// Optional DFlash-2 draft sidecar bound to this trunk's embedding and
   /// output head. Takes precedence over MTP when both are loaded.
   std::string dflash_model_path;
@@ -90,6 +93,7 @@ public:
     return options_.max_context;
   }
   [[nodiscard]] bool HasMtp() const noexcept;
+  [[nodiscard]] bool HasCodeMtp() const noexcept;
   [[nodiscard]] bool HasDflash() const noexcept {
     return dflash_model_ != nullptr;
   }
@@ -122,6 +126,8 @@ private:
   std::shared_ptr<core::GgufReader> mtp_reader_;
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
+  std::shared_ptr<core::GgufReader> mtp_code_reader_;
+  std::unique_ptr<MtpWeights> mtp_code_weights_;
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::unique_ptr<NgramTable> ngram_;
   std::unique_ptr<rocm::DeviceModel> device_;
@@ -214,6 +220,9 @@ public:
   [[nodiscard]] bool IsValid() const noexcept { return valid_; }
   [[nodiscard]] std::size_t AllocatedBytes() const noexcept;
   void ConfigureVision(std::shared_ptr<const qwen::vision::Prompt> prompt);
+  /// Picks the coding head for a session that holds no tokens; otherwise the
+  /// head that built the cached state stays.
+  void SetMtpHead(bool code);
   /// A new request reusing cached context starts its own acceptance history.
   void ResetDraftPolicy();
 

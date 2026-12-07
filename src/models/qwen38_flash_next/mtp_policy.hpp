@@ -27,6 +27,8 @@ inline constexpr std::uint32_t kMaxMtpDraftTokens = 7;
 /// 32k+64k rounds against 0.70/0.80, and beat 0.45 in both rounds); UD-Q4_K_XL
 /// was tuned at 0.45, which GUFO_MTP_MIN_CONF restores.
 inline constexpr float kMinDraftConfidence = 0.45F;
+/// Gate of the coding head (measured best at 0.60 on the new sidecar).
+inline constexpr float kMinCodeDraftConfidence = 0.60F;
 
 /// Conditional acceptance above which the length controller keeps adding draft
 /// slots regardless of the cost model; 2 disables the rule.
@@ -35,15 +37,16 @@ inline constexpr float kChainFloor = 0.40F;
 /// Runtime override of kMinDraftConfidence via GUFO_MTP_MIN_CONF. Comparing
 /// targets at one gate needs no rebuild; 0 disables the gate entirely. An
 /// unparseable or out-of-range value falls back to kMinDraftConfidence.
-[[nodiscard]] inline float MinDraftConfidence() noexcept {
+[[nodiscard]] inline float MinDraftConfidence(bool code = false) noexcept {
+  const float fallback = code ? kMinCodeDraftConfidence : kMinDraftConfidence;
   const char* v = std::getenv("GUFO_MTP_MIN_CONF");
   if (v == nullptr || v[0] == '\0') {
-    return kMinDraftConfidence;
+    return fallback;
   }
   char* end = nullptr;
   const float parsed = std::strtof(v, &end);
   if (end == v || parsed < 0.0F || parsed > 1.0F) {
-    return kMinDraftConfidence;
+    return fallback;
   }
   return parsed;
 }

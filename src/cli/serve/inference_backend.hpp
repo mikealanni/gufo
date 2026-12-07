@@ -64,6 +64,8 @@ struct TextSpeculativeConfig {
   std::string draft_model_path;
   /// With kAuto: the MTP GGUF (or "embedded"); draft_model_path is DFlash2.
   std::string secondary_model_path;
+  /// Optional second MTP GGUF for tool and code requests.
+  std::string code_model_path;
   std::uint32_t max_draft_tokens{7};
   std::uint32_t min_draft_tokens{1};
   speculative::DFlashDraftPolicy dflash_policy{

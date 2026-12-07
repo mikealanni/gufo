@@ -577,7 +577,8 @@ DeviceModel::~DeviceModel() {
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const core::GgufReader& reader,
     const MtpWeights* mtp, const core::GgufReader* mtp_reader,
-    std::string* error_msg) {
+    std::string* error_msg, const MtpWeights* mtp_alt,
+    const core::GgufReader* mtp_alt_reader) {
   // The output head now runs its Q6_K rows through the small GEMV, but the
   // embedding lookup and the routed expert kernels still cannot read it.
   // Reject those before allocating device weights.
@@ -662,6 +663,16 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const auto extra = mtp_reader->GetMappedRegions();
     shards.insert(shards.end(), extra.begin(), extra.end());
   }
+  const auto alt_base = static_cast<std::uint32_t>(shards.size());
+  if (mtp_alt != nullptr) {
+    if (mtp == nullptr || mtp_alt_reader == nullptr) {
+      if (error_msg)
+        *error_msg = "the second MTP head needs the first and its reader";
+      return nullptr;
+    }
+    const auto extra = mtp_alt_reader->GetMappedRegions();
+    shards.insert(shards.end(), extra.begin(), extra.end());
+  }
   auto stager = hip::WeightUpload::Create(shards, error_msg);
   if (!stager) {
     return nullptr;
@@ -689,6 +700,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     up.expand_inject = false;
     m->mtp_ = up.Layer(mtp->block);
     m->has_mtp_ = true;
+  }
+  if (mtp_alt != nullptr) {
+    up.shard_base = alt_base;
+    up.expand_inject = false;
+    m->mtp_alt_ = up.Layer(mtp_alt->block);
+    m->has_mtp_alt_ = true;
   }
   if (!up.ok || !stager->Finish(error_msg)) {
     return nullptr;

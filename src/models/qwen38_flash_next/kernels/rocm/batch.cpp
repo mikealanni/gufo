@@ -194,6 +194,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
     const auto n = item.tokens.size();
     if (item.session == nullptr || item.session->owner_ != this ||
         !item.session->mtp_head_ || n == 0 || n > kDecodeRows ||
+        item.session->mtp_slot_ != items.front().session->mtp_slot_ ||
         (item.hidden_row < 0 &&
          (n != 1 || !item.session->mtp_.residual_valid)) ||
         (item.hidden_row >= 0 &&
@@ -253,7 +254,7 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
               tokens_host_ + offsets[i]);
   }
   const Scratch base = s_;
-  const auto& l = model_->mtp();
+  const auto& l = model_->mtp(items.front().session->mtp_slot_);
   const auto body = [&]() {
     if (!AnyActive(items))
       return true;
@@ -422,6 +423,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     const auto& item = items[i];
     if (item.session == nullptr || item.session->owner_ != this ||
         !item.session->mtp_head_ || item.session->mtp_.position == 0 ||
+        item.session->mtp_slot_ != items.front().session->mtp_slot_ ||
         !item.session->mtp_.residual_valid || item.output.kv_only ||
         item.output.trace != nullptr ||
         (item.output.token == nullptr && item.output.candidates == nullptr)) {
@@ -434,7 +436,7 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
     }
   }
   const auto& output = model_->output();
-  const auto& head = model_->mtp().nextn_head;
+  const auto& head = model_->mtp(items.front().session->mtp_slot_).nextn_head;
   if (!AnyActive(items))
     return true;
   if (items.size() == 1) {
