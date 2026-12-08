@@ -9098,9 +9098,7 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // rotation class, one per token wave, so every dot product keeps the
   // library's order.
   const int bf16_class = kBf16 ? static_cast<int>(blockIdx.x % 4) : 0;
-  // One K order for every token, whatever its row in the call: a library
-  // rotation by tile index made a token's result depend on the chunk width.
-  const int k_rotation = 0;
+  const int k_rotation = kBf16 ? (bf16_class * 4) % num_kb : 0;
   const auto token_of = [&](int local) {
     if constexpr (kBf16) {
       static_assert(BN == 128 && WN == 4 && kRowGroup == 1);
