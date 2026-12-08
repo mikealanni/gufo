@@ -8411,7 +8411,7 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
 bool HcDownF16Gemm(const void* w, const void* x_tiled, __half* out,
                    std::uint32_t n_tokens, std::uint32_t rank, std::uint32_t k,
                    hipStream_t stream) {
-  if (n_tokens < 96 || w == nullptr || x_tiled == nullptr || out == nullptr ||
+  if (n_tokens == 0 || w == nullptr || x_tiled == nullptr || out == nullptr ||
       k % 32 != 0)
     return false;
   const dim3 grid((n_tokens + 127) / 128, rank / 64);
@@ -9098,7 +9098,9 @@ __launch_bounds__(256) __global__ void DenseF16GEMMKernel(
   // rotation class, one per token wave, so every dot product keeps the
   // library's order.
   const int bf16_class = kBf16 ? static_cast<int>(blockIdx.x % 4) : 0;
-  const int k_rotation = kBf16 ? (bf16_class * 4) % num_kb : 0;
+  // One K order for every token, whatever its row in the call: a library
+  // rotation by tile index made a token's result depend on the chunk width.
+  const int k_rotation = 0;
   const auto token_of = [&](int local) {
     if constexpr (kBf16) {
       static_assert(BN == 128 && WN == 4 && kRowGroup == 1);
@@ -9671,7 +9673,7 @@ bool HcMixF16Gemm(const void* up, const __half* low_rank, const __half* xn,
                   void* mixed_q8, float* inject, std::uint32_t n_tokens,
                   std::uint32_t hidden, std::uint32_t rank, hipStream_t stream,
                   bool half_weights) {
-  if (n_tokens < 96 || hidden % 64 != 0 || rank % 64 != 0 || up == nullptr ||
+  if (n_tokens == 0 || hidden % 64 != 0 || rank % 64 != 0 || up == nullptr ||
       low_rank == nullptr || xn == nullptr ||
       (mixed == nullptr && mixed_half == nullptr && mixed_q8 == nullptr) ||
       (inject_w != nullptr && inject == nullptr)) {

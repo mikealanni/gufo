@@ -122,6 +122,10 @@ struct TextRunnerCapabilities {
   /// whose prefill chunks are wider should match them, so a checkpoint lands
   /// on a chunk edge instead of forcing a short pass.
   std::size_t prefill_grid_tokens{2048};
+  /// Prefill passes must start on a multiple of this many tokens for their
+  /// arithmetic to match an uninterrupted prefill; cache stop positions round
+  /// down to it.
+  std::size_t prefill_alignment{1};
 };
 
 /// Model-owned compatibility identity for restart-safe snapshots.

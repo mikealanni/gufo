@@ -19,6 +19,21 @@
 
 namespace gufo::server {
 
+namespace {
+
+/// Rounds a cache stop position down to the runner's prefill alignment, so the
+/// pass that resumes there groups its rows as an uninterrupted prefill does.
+/// Positions that cannot move without reaching the current offset stay put.
+std::size_t AlignedStop(std::size_t position, std::size_t alignment,
+                        std::size_t prompt_size, std::size_t offset) {
+  if (alignment <= 1 || position >= prompt_size || position <= offset)
+    return position;
+  const std::size_t aligned = position - position % alignment;
+  return aligned > offset ? aligned : position;
+}
+
+}  // namespace
+
 std::optional<ChatRequest> ConstrainChatRequest(
     const ChatRequest& request, const TextModelRunner& runner,
     sampling::SamplingConfig* sampling,
@@ -813,11 +828,15 @@ struct TextRunnerPool::Request::Impl {
       // frontier pins every later turn to the same early position and the
       // re-prefilled tail grows for the rest of the conversation.
       if (prefill_offset < count)
-        stable_prefix_position = count;
+        stable_prefix_position = AlignedStop(
+            count, runner->Descriptor().capabilities.prefill_alignment,
+            prompt.size(), prefill_offset);
       count = prefill_offset;
     }
     if (lease.restored_from_disk() && prefill_offset == prompt.size())
       count = prompt.size();
+    count = AlignedStop(count, runner->Descriptor().capabilities.prefill_alignment,
+                        prompt.size(), prefill_offset);
     snapshot_tokens.reserve(prompt.size());
     snapshot_tokens.assign(prompt.begin(), prompt.begin() + count);
     // A live continuation can already be beyond the desired snapshot point.
@@ -1347,8 +1366,10 @@ std::size_t TextRunnerPool::Request::ShareCheckpoint(
     return 0;
   // The complete prompt is retained only after decoding starts; share the
   // last prefill position instead so peers can start sooner.
-  const auto target = std::min(common_tokens, impl_->prompt.size() - 1);
   const auto offset = impl_->prefill_offset;
+  const auto target = AlignedStop(
+      std::min(common_tokens, impl_->prompt.size() - 1),
+      capabilities.prefill_alignment, impl_->prompt.size(), offset);
   if (target <= offset)
     return 0;
   // Prefill already publishes the fallback, this turn's stable boundary and
@@ -2103,6 +2124,14 @@ TextRunnerPool::Request TextRunnerPool::Acquire(
     } catch (...) {
       boundaries.clear();
     }
+    const auto alignment =
+        impl_->validated.runner->Descriptor().capabilities.prefill_alignment;
+    for (auto& boundary : boundaries)
+      boundary = AlignedStop(boundary, alignment, prompt.size(),
+                             lease.cached_tokens());
+    std::ranges::sort(boundaries);
+    const auto duplicates = std::ranges::unique(boundaries);
+    boundaries.erase(duplicates.begin(), duplicates.end());
     std::erase_if(boundaries, [&lease](std::size_t boundary) {
       return boundary <= lease.cached_tokens();
     });

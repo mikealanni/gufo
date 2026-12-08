@@ -242,6 +242,8 @@ constexpr std::array<std::uint8_t, 8> kQwenPersistentSnapshotMagic = {
 constexpr std::uint32_t kQwenPersistentPayloadVersion = 3;
 constexpr std::size_t kQwenMaxResumeTokens = 9;
 constexpr std::size_t kFlashNextGridTokens = 8192;
+// Sparse attention groups four queries from the start of a pass.
+constexpr std::size_t kFlashNextPrefillAlignment = 4;
 // A step that keeps more rows than an ordinary verification (a wide copy)
 // leaves the draft caught up and cannot rewind (FinishSpeculativeDecode).
 static_assert(kQwenMaxResumeTokens ==
@@ -2778,6 +2780,7 @@ public:
                 .in_pass_checkpoint = true,
                 .prefill_grid_tokens = std::min<std::size_t>(
                     model_->PrefillCapacity(), kFlashNextGridTokens),
+                .prefill_alignment = kFlashNextPrefillAlignment,
             },
         .persistence = persistence_,
     };

@@ -166,7 +166,7 @@ constexpr std::uint32_t kVecBatch = 8;
 constexpr std::size_t kWarmOutputBytes = std::size_t{12} << 20;
 constexpr std::size_t kWarmMixerBytes = std::size_t{4} << 20;
 constexpr std::uint32_t kWarmBlocks = 40;
-constexpr std::uint32_t kWidePrefillRows = 256;
+constexpr std::uint32_t kWidePrefillRows = 8;
 constexpr std::uint32_t kRoutedWideTokens =
     3072;  ///< per-expert wide gate/up and down tiles from here
 constexpr std::uint32_t kRoutedGateWideMin =
@@ -3014,7 +3014,7 @@ bool Executor::InjectFusable(const DeviceMixer& m,
                       c.hidden_size <= model_->max_half_cols();
   const bool half_mixer =
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
-  return n_tokens >= 96 && extras && c.hc_count == 4 &&
+  return (prefill_phase || n_tokens >= 96) && extras && c.hc_count == 4 &&
          c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
          (m.up.type == GgmlType::kQ8_0 || half_mixer) &&
          m.up.rows == c.HcDim() && m.up.cols == c.hc_low_rank &&
@@ -3172,7 +3172,7 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   const bool half_mixer =
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
   const bool fused_projection =
-      xn_half_ && n_tokens >= 96 && extras && c.hc_count == 4 &&
+      xn_half_ && (prefill_phase || n_tokens >= 96) && extras && c.hc_count == 4 &&
       c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
       (m.up.type == GgmlType::kQ8_0 || half_mixer) && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
