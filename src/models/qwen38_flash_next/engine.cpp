@@ -1262,7 +1262,7 @@ const SuffixSettings& Suffix() {
           static_cast<std::uint32_t>(std::strtoul(raw, nullptr, 10)), low,
           high);
     };
-    s.enabled = number("GUFO_SUFFIX", 1, 0, 1) != 0;
+    s.enabled = number("GUFO_SUFFIX", 0, 0, 1) != 0;
     s.log = number("GUFO_SUFFIX_LOG", 0, 0, 1) != 0;
     s.min_match = number("GUFO_SUFFIX_MIN", 8, LookupIndex::kGram, 64);
     s.max_draft =

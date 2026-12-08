@@ -6,6 +6,8 @@
 #   27b         Qwen3.8-27B, DFlash2 and/or MTP
 #   35b         Qwen3.6-35B-A3B, embedded MTP head and/or DFlash2
 #   qwen4-35b   Qwen4-35B-A3B UD-Q4_K_XL, MTP sidecar or built-in head (GUFO_MTP), two-bank NPU prefill, card sampling
+#               GUFO_MODEL: UD-Q4_K_XL shard 1 paired with the Q8_0 n-gram table shard (UD-Q8_K_XL ...-00002-of-00002.gguf renamed to the Q4_K_XL shard 2);
+#               the default MTP head is the Q8_0 sidecar at ~/models/qwen4-mtp/mtp-Qwen4-35B-A3B-Q8_0.gguf
 #   glm         GLM-5.3-Flash AJ-IQ2_XXS, DFlash2 draft, two-bank NPU prefill
 #   ling32      Ling 3.2 Air Q4_K_M, hybrid KDA/MLA engine, MTP (GUFO_SPEC=off disables), NPU prefill
 #
@@ -111,6 +113,7 @@ elif [ "$KIND" = ling32 ]; then
   # (LING_MTP_DRAFTS changes the count; sampled requests decode normally).
   [ "${GUFO_SPEC:-}" != off ] && SPEC=(--speculative mtp --mtp-model embedded)
 elif [ "$KIND" = qwen4-35b ]; then
+  [ -z "$MTP" ] && MTP=$HOME/models/qwen4-mtp/mtp-Qwen4-35B-A3B-Q8_0.gguf
   [ "$MTP" = builtin ] && MTP=$GUFO_MODEL
   [ -z "$DFLASH" ] && [ -f "$HOME/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" ] && DFLASH=$HOME/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf
   if [ -n "$MTP" ] && [ -f "$MTP" ]; then
