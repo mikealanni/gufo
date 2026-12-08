@@ -414,6 +414,9 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   if (const auto pre = reader.GetMetadataString("tokenizer.ggml.pre")) {
     if (*pre == "qwen35") {
       tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
+    } else if (*pre == "qwen4") {
+      // The Qwen3.5 split without Unicode normalization.
+      tokenizer->pre_tokenizer_ = PreTokenizer::kQwen4;
     } else if (*pre == "glm4" || *pre == "glm5") {
       tokenizer->pre_tokenizer_ = PreTokenizer::kGlm4;
     } else if (*pre == "laguna") {
@@ -800,14 +803,16 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   if (pre_tokenizer_ == PreTokenizer::kInkling2) {
     return Inkling2EncodeText(text);
   }
-  if (pre_tokenizer_ != PreTokenizer::kQwen35) {
+  if (pre_tokenizer_ != PreTokenizer::kQwen35 &&
+      pre_tokenizer_ != PreTokenizer::kQwen4) {
     return BpeMergeChunk(text);
   }
 
   // Qwen's tokenizer.json normalizes each non-special span before applying
   // its Unicode split regex. ASCII needs neither conversion nor allocation.
   std::string normalized;
-  if (std::ranges::any_of(text,
+  if (pre_tokenizer_ == PreTokenizer::kQwen35 &&
+      std::ranges::any_of(text,
                           [](unsigned char byte) { return byte >= 0x80; })) {
     UErrorCode status = U_ZERO_ERROR;
     const auto* nfc = icu::Normalizer2::getNFCInstance(status);

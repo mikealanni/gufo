@@ -98,6 +98,7 @@ private:
   enum class PreTokenizer : std::uint8_t {
     kNone,
     kQwen35,
+    kQwen4,
     kGlm4,
     kLaguna,
     kInkling2,
