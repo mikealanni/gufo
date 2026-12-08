@@ -423,6 +423,8 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
       tokenizer->pre_tokenizer_ = PreTokenizer::kLaguna;
     } else if (*pre == "inkling2") {
       tokenizer->pre_tokenizer_ = PreTokenizer::kInkling2;
+    } else if (*pre == "raon") {
+      tokenizer->pre_tokenizer_ = PreTokenizer::kRaon;
     } else if (*pre == "bailingmoe" || *pre == "bailingmoe2" ||
                *pre == "llada-moe") {
       tokenizer->pre_tokenizer_ = PreTokenizer::kQwen35;
@@ -726,6 +728,29 @@ std::vector<TokenId> QwenTokenizer::Inkling2EncodeText(
   return RegexEncodeText(text, kPattern, false);
 }
 
+std::vector<TokenId> QwenTokenizer::RaonEncodeText(
+    std::string_view text) const {
+  // `raon` tokenizer.json: NFC, then its Split regex (CJK runs isolated,
+  // letter words joined across single spaces, digits grouped by three from
+  // the right).
+  static constexpr char kPattern[] =
+      R"( ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+| ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+)*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  std::string normalized;
+  if (std::ranges::any_of(text,
+                          [](unsigned char byte) { return byte >= 0x80; })) {
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
+    if (U_FAILURE(status))
+      throw std::runtime_error("could not initialize Raon NFC normalization");
+    icu::StringByteSink<std::string> sink(&normalized);
+    nfc->normalizeUTF8(0, icu::StringPiece(text), sink, nullptr, status);
+    if (U_FAILURE(status))
+      throw std::runtime_error("Raon NFC normalization failed");
+    text = normalized;
+  }
+  return RegexEncodeText(text, kPattern, false);
+}
+
 std::vector<TokenId> QwenTokenizer::RegexEncodeText(std::string_view text,
                                                     const char* pattern,
                                                     bool ignore_merges) const {
@@ -802,6 +827,9 @@ std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
   }
   if (pre_tokenizer_ == PreTokenizer::kInkling2) {
     return Inkling2EncodeText(text);
+  }
+  if (pre_tokenizer_ == PreTokenizer::kRaon) {
+    return RaonEncodeText(text);
   }
   if (pre_tokenizer_ != PreTokenizer::kQwen35 &&
       pre_tokenizer_ != PreTokenizer::kQwen4) {
