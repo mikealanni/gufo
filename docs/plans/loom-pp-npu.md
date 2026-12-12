@@ -86,7 +86,7 @@ Each task: read the named `.loom` kernel, write the HIP version in the named pla
 
 1. Loom decode vs ours at depth 32k and 128k, same prompt, same sampling (decides decode ownership). Not yet measured.
 2. Loom `wide_stage` and token-count limits for chunks above 8,192 (for 32k-256k prompts).
-3. Which other models have a Loom package (Flash-Next, Inkling, GLM, Laguna, Ling, Raon): list them and their pp numbers on Loom.
+3. Which other models have a Loom package (Flash-Next, Inkling, GLM, Laguna, Ling): list them and their pp numbers on Loom.
 
 ### Phase 1: Qwen4 to 5k with the NPU, route A (port Loom kernels into our HIP engine)
 
@@ -121,7 +121,6 @@ Apply the same loop with the `port-model` skill. Per model: measure Loom speed i
 
 - Worktree `~/gufo-q4pp`, branch `port/qwen4-upstream-pp`, all uncommitted: Loom importer (`Executor::BuildLoomPayload`, `Session::ImportLoomImage`), sidecar hook (`GUFO_LOOM_SIDECAR`, off by default), `HcCombineLoom`, probes and benches, temporary `GUFO_DUP` switches.
 - Production server port 8901 stays down until the user says. NPU only through `gufo*`-named binaries. Never `pkill -f`.
-- Raon commit 0dec9ac59 push awaits approval.
 
 ## Route B status (2026-12-10)
 
