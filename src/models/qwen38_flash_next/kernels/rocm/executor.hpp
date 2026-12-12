@@ -473,6 +473,13 @@ public:
                                           std::size_t prefix,
                                           std::uint64_t* payload_bytes,
                                           std::string* error_msg) const;
+  /// Whether a Loom image for `tokens` ends with the last residual row.
+  [[nodiscard]] static bool LoomImageHasRow(std::size_t image_bytes,
+                                            std::size_t tokens);
+  /// Final-norm and vocabulary logits for one Loom residual row (bf16).
+  [[nodiscard]] bool LoomHeadLogits(std::span<const std::uint8_t> row,
+                                    float* logits,
+                                    std::string* error_msg) const;
   void ClearLoomGpuImport() const { loom_gpu_image_ = nullptr; }
   /// Reuse at most the rollback rows needed by the restored operation;
   /// restoration never grows scratch. Callers derive this bound from the

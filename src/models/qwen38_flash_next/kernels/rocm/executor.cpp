@@ -6576,6 +6576,7 @@ constexpr std::uint64_t kLoomLinearStride = 2146304;
 constexpr std::uint64_t kLoomConvOffset = 2097152;
 constexpr std::uint64_t kLoomRawTailBase = 64536832;
 constexpr std::uint64_t kLoomRawTailStride = 768;
+constexpr std::uint64_t kLoomResidualRowBytes = 16384;
 
 float LoomBf16(const std::uint8_t* p) {
   std::uint16_t v;
@@ -6586,6 +6587,43 @@ std::uint16_t LoomHalfBits(float f) {
   return std::bit_cast<std::uint16_t>(static_cast<_Float16>(f));
 }
 }  // namespace
+
+bool Executor::LoomImageHasRow(std::size_t image_bytes, std::size_t tokens) {
+  const std::uint64_t pages = (tokens + kLoomPageTokens - 1) / kLoomPageTokens;
+  return image_bytes ==
+         kLoomFixedBytes + pages * kLoomPageBytes + kLoomResidualRowBytes;
+}
+
+bool Executor::LoomHeadLogits(std::span<const std::uint8_t> row, float* logits,
+                              std::string* error_msg) const {
+  const Config& c = config();
+  if (row.size() != kLoomResidualRowBytes ||
+      row.size() != std::size_t{c.HcDim()} * 2) {
+    AssignError(error_msg, "loom residual row has an unexpected size");
+    return false;
+  }
+  std::vector<float> res(c.HcDim());
+  for (std::size_t i = 0; i < res.size(); ++i)
+    res[i] = LoomBf16(row.data() + i * 2);
+  selected_logits_ = nullptr;
+  wide_rows_ = 0;
+  DropReadyQ8();
+  PrefillPhase head_phase(false);
+  if (!Check(hipMemcpyAsync(s_.res, res.data(), res.size() * sizeof(float),
+                            hipMemcpyHostToDevice, stream_),
+             "loom residual upload", error_msg) ||
+      !Check(hipStreamSynchronize(stream_), "loom residual sync", error_msg))
+    return false;
+  if (!HcMix(model_->hc_head(), s_.res, false, s_.mixed, nullptr, 1,
+             error_msg) ||
+      !Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))
+    return false;
+  return Check(hipMemcpyAsync(logits, s_.logits,
+                              std::size_t{c.vocab_size} * sizeof(float),
+                              hipMemcpyDeviceToHost, stream_),
+               "loom logits download", error_msg) &&
+         Check(hipStreamSynchronize(stream_), "loom logits sync", error_msg);
+}
 
 bool Executor::BuildLoomPayload(const Session& session,
                                 std::span<const std::uint8_t> image,
@@ -6600,7 +6638,9 @@ bool Executor::BuildLoomPayload(const Session& session,
   }
   const std::uint64_t pages =
       (position + kLoomPageTokens - 1) / kLoomPageTokens;
-  if (image.size() != kLoomFixedBytes + pages * kLoomPageBytes) {
+  const std::uint64_t base_bytes = kLoomFixedBytes + pages * kLoomPageBytes;
+  if (image.size() != base_bytes &&
+      image.size() != base_bytes + kLoomResidualRowBytes) {
     AssignError(error_msg, "loom image size does not match its position");
     return false;
   }
@@ -6731,7 +6771,9 @@ bool Executor::PrepareLoomGpuImport(const Session& session,
   }
   const std::uint64_t pages =
       (position + kLoomPageTokens - 1) / kLoomPageTokens;
-  if (image.size() != kLoomFixedBytes + pages * kLoomPageBytes) {
+  const std::uint64_t base_bytes = kLoomFixedBytes + pages * kLoomPageBytes;
+  if (image.size() != base_bytes &&
+      image.size() != base_bytes + kLoomResidualRowBytes) {
     AssignError(error_msg, "loom image size does not match its position");
     return false;
   }

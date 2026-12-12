@@ -745,7 +745,9 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> payload,
 
 bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
                               std::span<const std::int32_t> tokens,
-                              std::string* error_msg) {
+                              std::string* error_msg, bool* has_logits) {
+  if (has_logits)
+    *has_logits = false;
   const auto token_count = static_cast<std::uint32_t>(tokens.size());
   const auto prefix = static_cast<std::size_t>(
       SessionSnapshotHostBytes(token_count, model_->VocabSize(), 0));
@@ -774,6 +776,17 @@ bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
   std::memcpy(out, &header, sizeof(header));
   out += sizeof(header);
   std::memcpy(out, tokens.data(), tokens.size_bytes());
+  out += tokens.size_bytes();
+  constexpr std::size_t kLoomResidualRowBytes = 16384;
+  if (rocm::Executor::LoomImageHasRow(image.size(), tokens.size())) {
+    std::vector<float> logits(model_->VocabSize());
+    if (!model_->executor_->LoomHeadLogits(image.last(kLoomResidualRowBytes),
+                                           logits.data(), error_msg))
+      return false;
+    std::memcpy(out, logits.data(), logits.size() * sizeof(float));
+    if (has_logits)
+      *has_logits = true;
+  }
   if (gpu_import)
     return RestoreSnapshotImpl(
         std::span<const std::uint8_t>(loom_payload_.data(), prefix + gpu_bytes),
@@ -1169,6 +1182,7 @@ private:
       for (int fd = 3; fd < kMaxInheritedFd; ++fd)
         close(fd);
       setenv("LOOM_SHM", image_path_.c_str(), 1);
+      setenv("LOOM_RESROW", "1", 1);
       execl(helper_.c_str(), helper_.c_str(), lib_.c_str(), package_.c_str(),
             "serve", static_cast<char*>(nullptr));
       _exit(127);
@@ -1283,21 +1297,36 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
   constexpr std::size_t kLoomPlainTail = 1;
   const std::size_t kLoomMinTail =
       MtpEnabled() ? kLoomDraftTail : kLoomPlainTail;
+  const bool loom_whole = !MtpEnabled() && !(dflash_ && dflash_->executor);
   constexpr std::size_t kLoomMaxPrompt = 24576;
   constexpr std::size_t kLoomMinPrompt = 4096;
   if (common == 0 && tokens_.empty() && prompt.size() >= kLoomMinPrompt &&
       prompt.size() <= kLoomMaxPrompt && LoomSidecar::Get().Enabled()) {
-    const std::size_t prefix = prompt.size() - kLoomMinTail;
+    const std::size_t prefix =
+        loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
     const auto loom_start = std::chrono::steady_clock::now();
     const auto image = LoomSidecar::Get().Prefill(prompt.first(prefix));
     const auto loom_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - loom_start)
                              .count();
     std::string import_error;
-    if (!image.empty() &&
-        ImportLoomImage(image, prompt.first(prefix), &import_error)) {
+    bool whole_logits = false;
+    if (!image.empty() && ImportLoomImage(image, prompt.first(prefix),
+                                          &import_error, &whole_logits)) {
+      if (prefix == prompt.size() && !whole_logits) {
+        std::fprintf(stderr,
+                     "[loom] image carries no final row, using the engine\n");
+        Reset();
+        goto loom_done;
+      }
       common = prefix;
       loom_tail = true;
+      if (whole_logits && prefix == prompt.size()) {
+        std::fprintf(stderr,
+                     "[loom] prefilled %zu tokens in %.1f ms, imported\n",
+                     prefix, loom_ms);
+        return true;
+      }
       std::fprintf(stderr, "[loom] prefilled %zu tokens in %.1f ms, imported\n",
                    prefix, loom_ms);
     } else {
@@ -1307,6 +1336,7 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
       Reset();
     }
   }
+loom_done:
   valid_ = false;
   const bool decode_tail =
       loom_tail &&

@@ -116,7 +116,9 @@ elif [ "$KIND" = qwen4-35b ]; then
   [ -z "$MTP" ] && MTP=$HOME/models/qwen4-mtp/mtp-Qwen4-35B-A3B-Q8_0.gguf
   [ "$MTP" = builtin ] && MTP=$GUFO_MODEL
   [ -z "$DFLASH" ] && [ -f "$HOME/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf" ] && DFLASH=$HOME/models/qwen4-dflash2-bf16/Qwen4-35B-A3B-DFlash2-Q8_0.gguf
-  if [ -n "$MTP" ] && [ -f "$MTP" ]; then
+  if [ "${GUFO_SPEC:-}" = off ]; then
+    :
+  elif [ -n "$MTP" ] && [ -f "$MTP" ]; then
     if [ "${GUFO_SPEC:-mtp}" = dflash2 ] && [ -n "$DFLASH" ] && [ -f "$DFLASH" ]; then
       SPEC=(--speculative dflash2 --dflash-model "$DFLASH")
     elif [ "${GUFO_SPEC:-mtp}" = auto ] && [ -n "$DFLASH" ] && [ -f "$DFLASH" ]; then
