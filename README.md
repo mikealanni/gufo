@@ -146,6 +146,8 @@ With MTP on, 64 tail tokens run in the engine and 8192 measures about 4,790.
 
 MTP uses 4 draft tokens, the default.
 
+HumanEval on UD-Q4_K_XL with the Loom sidecar on: 155/164 with reasoning effort high (12k budget), 154/164 with effort none.
+
 `tools/qwen-flash/convert_dflash2_gguf.py` converts the RadixArk BF16 and quant-mind W4A16 DFlash2 checkpoints to GGUF with the residual-stream mean tap.
 
 Details: [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/)
