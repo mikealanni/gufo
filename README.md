@@ -161,12 +161,6 @@ decode 15-35% lower because the synthetic text drafts better.
 
 MTP at depth 0 uses 7 draft tokens and at 16k and deeper 4, the default.
 
-| Decode by quantization, tok/s (`gufo bench`, 256 tokens) | plain | MTP | DFlash2 | auto |
-| --- | --- | --- | --- | --- |
-| UD-Q4_K_XL, depth 0 | 60.6 | **128.9** | 60.6 | 76.2 |
-| UD-Q8_K_XL, depth 0 | 26.8 | 37.5 | 32.2 | **41.4** |
-| UD-Q8_K_XL, depth 16k | 27.1 | **119.7** | 108.4 | 118.8 |
-
 The bench prompt is synthetic and each mode's greedy text diverges, so MTP's repetitive text inflates the 16k rows;
 the served table above uses real prompts.
 
