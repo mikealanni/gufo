@@ -124,7 +124,7 @@ elif [ "$KIND" = qwen4-35b ]; then
     elif [ "${GUFO_SPEC:-mtp}" = auto ] && [ -n "$DFLASH" ] && [ -f "$DFLASH" ]; then
       SPEC=(--speculative auto --mtp-model "$MTP" --dflash-model "$DFLASH")
     else
-      SPEC=(--speculative mtp --mtp-model "$MTP")
+      SPEC=(--speculative mtp --mtp-model "$MTP" --draft-tokens "${GUFO_DRAFT_TOKENS:-4}")
       [ -n "$MTP_CODE" ] && [ -f "$MTP_CODE" ] && SPEC+=(--mtp-code-model "$MTP_CODE")
     fi
   else

@@ -135,11 +135,15 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 | 8192 after 128k | not measured | **3,175** |
 | 8192 after 256k | not measured | **2,728** |
 
-| Decode, tok/s | plain | MTP |
-| --- | --- | --- |
-| code | 58 | **94.3** |
-| prose | 58 | **78.1** |
-| JSON | 58 | **101.1** |
+| Decode, tok/s (served, greedy, 256 tokens, real prompts) | plain | MTP, 7 drafts | MTP, 4 drafts | DFlash2 |
+| --- | --- | --- | --- | --- |
+| code | 62.2 | 105.6 | **110.0** | 88.9 |
+| JSON | 62.4 | 128.9 | **133.9** | 102.6 |
+| prose | 62.0 | 88.1 | **92.3** | 65.1 |
+| code, 19k-token source prompt | not measured | 92.9 | **95.9** | not measured |
+
+`gufo bench` (synthetic text, `--speculative mtp`) reports 128.9 tok/s at depth 0 and 147.9 at depth 4k; real prompts
+decode 15-35% lower because the synthetic text drafts better.
 
 | Decode by quantization, tok/s (`gufo bench`, 256 tokens) | plain | MTP | DFlash2 | auto |
 | --- | --- | --- | --- | --- |
