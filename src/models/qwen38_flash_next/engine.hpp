@@ -272,6 +272,10 @@ public:
   [[nodiscard]] bool ImportLoomImage(std::span<const std::uint8_t> image,
                                      std::span<const std::int32_t> tokens,
                                      std::string* error_msg = nullptr);
+  /// Whether the Loom prefill sidecar is configured.
+  [[nodiscard]] static bool LoomConfigured();
+  /// Routes long prompts through the Loom sidecar (default) or the engine.
+  static void SetLoomRouting(bool enabled);
 
 private:
   friend class Model;

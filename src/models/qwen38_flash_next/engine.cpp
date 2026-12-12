@@ -1088,7 +1088,13 @@ public:
     static LoomSidecar instance;
     return instance;
   }
-  [[nodiscard]] bool Enabled() const { return enabled_; }
+  [[nodiscard]] bool Enabled() const {
+    return enabled_ && routing_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool Configured() const { return enabled_; }
+  void SetRouting(bool enabled) {
+    routing_.store(enabled, std::memory_order_relaxed);
+  }
   [[nodiscard]] std::span<const std::uint8_t> Prefill(
       std::span<const std::int32_t> tokens) {
     std::scoped_lock lock(mutex_);
@@ -1171,6 +1177,7 @@ private:
   }
   std::mutex mutex_;
   bool enabled_{false};
+  std::atomic<bool> routing_{true};
   bool started_{false};
   std::string helper_, lib_, package_;
   std::string shm_dir_{"/dev/shm/"};
@@ -1182,6 +1189,14 @@ private:
 };
 
 }  // namespace
+
+bool Session::LoomConfigured() {
+  return LoomSidecar::Get().Configured();
+}
+
+void Session::SetLoomRouting(bool enabled) {
+  LoomSidecar::Get().SetRouting(enabled);
+}
 
 bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg,
                    std::span<const std::int32_t> next) {

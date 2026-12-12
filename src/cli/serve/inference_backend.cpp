@@ -2712,6 +2712,15 @@ public:
     const char* disabled = std::getenv("GUFO_WARMUP");
     if (disabled != nullptr && disabled[0] == '0')
       return;
+    if (QwenFlashNextSession::LoomConfigured()) {
+      QwenFlashNextSession::SetLoomRouting(false);
+      WarmupOnce();
+      QwenFlashNextSession::SetLoomRouting(true);
+    }
+    WarmupOnce();
+  }
+
+  void WarmupOnce() const {
     try {
       constexpr std::size_t kTail = 4096;
       const std::size_t room = max_context_ > 128 ? max_context_ - 128 : 0;
