@@ -149,26 +149,17 @@ With MTP on, 64 tail tokens run in the engine and 8192 measures about 4,750.
 
 On a 19k-token source prompt, code decodes at 92.9 tok/s with 7 MTP drafts and 95.9 with 4.
 
-`gufo bench` (synthetic text, `--speculative mtp`) reports 128.9 tok/s at depth 0 and 147.9 at depth 4k; real prompts
-decode 15-35% lower because the synthetic text drafts better.
-
 | Decode by depth, UD-Q4_K_XL, tok/s (`gufo bench`, 256 tokens) | plain | MTP |
 | --- | --- | --- |
-| depth 0 | 60.6 | **128.9** |
 | depth 16k | 59.5 | **146.1** |
 | depth 32k | 59.4 | **151.6** |
 | depth 64k | 58.7 | **148.2** |
 
-MTP at depth 0 uses 7 draft tokens and at 16k and deeper 4, the default.
+MTP uses 4 draft tokens, the default.
 
 The bench prompt is synthetic and each mode's greedy text diverges, so MTP's repetitive text inflates the 16k rows;
 the served table above uses real prompts.
 
-UD-Q6_K_XL decodes plain at about 50 tok/s warm (its Q6_K experts are converted to Q8_0 at load) and UD-Q8_K_XL at 27,
-against 60 for UD-Q4_K_XL: decode scales with the bytes read, not flat across quantizations.
-`--speculative auto` needs `--mtp-model` and `--dflash-model`; it picks MTP or DFlash2 by measured tokens per second and
-trails MTP-only slightly (the MTP row was measured after the fused HC mixer change, the others before it): the Qwen4 DFlash2 drafts accept about as many tokens per step as the MTP head
-(prose 1.58 against 1.55, code 2.29 against 2.35) but a DFlash2 step costs more. `scripts/run-gufo.sh` keeps MTP as the default for `qwen4-35b`; `GUFO_SPEC=auto` enables it.
 `tools/qwen-flash/convert_dflash2_gguf.py` converts the RadixArk BF16 and quant-mind W4A16 DFlash2 checkpoints to GGUF with the residual-stream mean tap.
 
 Details: [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/)
