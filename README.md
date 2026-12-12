@@ -126,14 +126,19 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 ### Qwen4-35B-A3B
 
-| Prefill, tok/s | GPU only | GPU + NPU (two-bank) |
-| --- | --- | --- |
-| `-p 4096` | 3,173 | **3,416** (+7.7%) |
-| `-p 8192` | 2,958 | **4,011** (+35.6%) |
-| `-p 16384` | not measured | **3,799** |
-| 8192 after 64k | not measured | **3,417** |
-| 8192 after 128k | not measured | **3,175** |
-| 8192 after 256k | not measured | **2,728** |
+| Prefill, tok/s | GPU only | GPU + NPU (two-bank) | GPU + NPU + Loom sidecar |
+| --- | --- | --- | --- |
+| `-p 4096` | 3,173 | **3,416** (+7.7%) | not measured |
+| `-p 8192` | 2,958 | 4,011 (+35.6%) | **4,955** (+23.5% over GPU + NPU) |
+| `-p 16384` | not measured | **3,799** | not measured |
+| 8192 after 64k | not measured | **3,417** | not measured |
+| 8192 after 128k | not measured | **3,175** | not measured |
+| 8192 after 256k | not measured | **2,728** | not measured |
+
+The Loom sidecar prefills the prompt with the compiled Loom kernels and hands the state to the engine, which decodes.
+It is on by default for `qwen4-35b` when the package is installed, holds a second copy of the weights (about 33 GB of
+host memory) and takes prompts of 4,096 to 24,576 tokens; shorter and longer prompts use the engine path.
+With MTP on, 64 tail tokens run in the engine and 8192 measures about 4,750.
 
 | Decode, tok/s (served, greedy, 256 tokens, real prompts) | plain | MTP, 7 drafts | MTP, 4 drafts | DFlash2 |
 | --- | --- | --- | --- | --- |
