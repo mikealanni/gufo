@@ -129,9 +129,9 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 | Prefill, tok/s | GPU only | GPU + NPU (two-bank) | GPU + NPU + Loom sidecar |
 | --- | --- | --- | --- |
 | `-p 8192` | 2,958 | 4,011 (+35.6%) | **5,070** (+26.4% over GPU + NPU) |
-| `-p 16384` | not measured | **3,799** | not measured |
-| 8192 after 64k | not measured | **3,417** | not measured |
-| 8192 after 128k | not measured | **3,175** | not measured |
+| `-p 16384` | not measured | 3,799 | **4,850** |
+| 8192 after 64k | not measured | **3,417** | 3,398 |
+| 8192 after 128k | not measured | **3,175** | 3,122 |
 | 8192 after 256k | not measured | **2,728** | not measured |
 
 The Loom sidecar prefills the prompt with the compiled Loom kernels and hands the state to the engine, which decodes.
