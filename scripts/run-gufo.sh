@@ -165,6 +165,12 @@ fi
 
 LOOM_ENV=()
 LOOM_DIR=${GUFO_LOOM_DIR:-$HOME/.local/share/gufo/loom/qwen4}
+LOOM_MIN_RAM_MB=${GUFO_LOOM_MIN_RAM_MB:-100000}
+LOOM_RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
+if [ "$KIND" = qwen4-35b ] && [ "${GUFO_LOOM:-}" = "" ] && [ "$LOOM_RAM_MB" -lt "$LOOM_MIN_RAM_MB" ]; then
+  echo "Loom prefill off: it holds a second ~33 GB copy of the weights and needs ${LOOM_MIN_RAM_MB} MB of RAM (this machine has ${LOOM_RAM_MB} MB). GUFO_LOOM=1 forces it." >&2
+  GUFO_LOOM=0
+fi
 if [ "$KIND" = qwen4-35b ] && [ "${GUFO_LOOM:-1}" != 0 ] && [ -x "$LOOM_DIR/gufo-loom-helper" ] && [ -d "$LOOM_DIR/package" ]; then
   # Loom prefill sidecar: about +15% prefill, state carries ~1.6% higher NLL than the engine path. GUFO_LOOM=0 disables.
   LOOM_ENV=(GUFO_LOOM_SIDECAR="$LOOM_DIR/gufo-loom-helper" GUFO_LOOM_LIB="$LOOM_DIR/libloom_text_embed.so"
