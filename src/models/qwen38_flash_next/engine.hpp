@@ -267,12 +267,18 @@ public:
                                      std::string* error_msg = nullptr);
   [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> payload,
                                      std::string* error_msg = nullptr);
+  /// Replaces this session's context with the state a Loom prefill exported
+  /// for `tokens` (a whole number of 64-token pages).
+  [[nodiscard]] bool ImportLoomImage(std::span<const std::uint8_t> image,
+                                     std::span<const std::int32_t> tokens,
+                                     std::string* error_msg = nullptr);
 
 private:
   friend class Model;
   friend class ContinuationAdapter;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
   void ResetImpl(bool reuse_mtp);
+  std::vector<std::uint8_t> loom_payload_;
 
   bool Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
             bool prefill = false, std::uint32_t boundary = 0,

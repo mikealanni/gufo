@@ -1035,6 +1035,21 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
 
+void LoomImportConv(const void* src, float* dst, std::uint64_t n,
+                    hipStream_t stream);
+void LoomImportCopy(const void* src, void* dst, std::uint64_t bytes,
+                    hipStream_t stream);
+void LoomImportKv(const void* img, void* o, std::uint32_t kv_row,
+                  std::uint64_t positions, std::uint64_t fixed,
+                  std::uint64_t page_bytes, std::uint64_t plane_bytes,
+                  std::uint32_t ord, bool is_key, hipStream_t stream);
+void LoomImportIndexer(const void* src, float* dst, std::uint64_t n,
+                       hipStream_t stream);
+void LoomImportPooled(const void* img, void* o, std::uint32_t width,
+                      std::uint64_t blocks, std::uint64_t fixed,
+                      std::uint64_t page_bytes, std::uint64_t base,
+                      std::uint64_t plane, hipStream_t stream);
+
 }  // namespace gufo::models::qwen38_flash_next::rocm
 
 #endif  // GUFO_MODELS_QWEN38_FLASH_NEXT_KERNELS_ROCM_KERNELS_HPP_

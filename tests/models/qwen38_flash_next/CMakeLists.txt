@@ -38,6 +38,8 @@ if (ENGINE_ENABLE_HIP)
   target_link_libraries(qwen38_flash_next_session_test PRIVATE gufo_logging
     gufo_qwen38_flash_next gufo_deepseek_v4_flash gufo_flint
     gufo_glm53_flash_engine hip::host)
+  add_executable(qwen38_flash_next_loom_import_probe EXCLUDE_FROM_ALL loom_import_probe.cpp)
+  target_link_libraries(qwen38_flash_next_loom_import_probe PRIVATE gufo_qwen38_flash_next)
   add_executable(qwen38_flash_next_snapshot_test EXCLUDE_FROM_ALL snapshot_test.cpp)
   target_link_libraries(qwen38_flash_next_snapshot_test PRIVATE
     gufo_qwen38_flash_next)

@@ -1,5 +1,9 @@
 #include "src/models/qwen38_flash_next/engine.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -8,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -735,6 +740,44 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> payload,
   return RestoreSnapshotImpl(payload, nullptr, error_msg);
 }
 
+bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
+                              std::span<const std::int32_t> tokens,
+                              std::string* error_msg) {
+  const auto token_count = static_cast<std::uint32_t>(tokens.size());
+  const auto prefix = static_cast<std::size_t>(
+      SessionSnapshotHostBytes(token_count, model_->VocabSize(), 0));
+  std::uint64_t gpu_bytes = 0;
+  const bool gpu_import = true;
+  if (gpu_import) {
+    if (!model_->executor_->PrepareLoomGpuImport(*session_, image, tokens,
+                                                 &loom_payload_, prefix,
+                                                 &gpu_bytes, error_msg))
+      return false;
+  } else if (!model_->executor_->BuildLoomPayload(
+                 *session_, image, tokens, &loom_payload_, prefix, error_msg))
+    return false;
+  const SessionSnapshotHeader header{
+      .magic = kSessionSnapshotMagic,
+      .version = kSnapshotPayloadVersion,
+      .vocab_size = model_->VocabSize(),
+      .token_count = token_count,
+      .hidden_rows = 0,
+      .executor_bytes = gpu_import ? gpu_bytes : loom_payload_.size() - prefix,
+      .draft_policy = draft_length_.State(),
+      .image_identity_bytes = 0,
+      .policy_concurrency = model_->DecodeConcurrency(),
+  };
+  std::uint8_t* out = loom_payload_.data();
+  std::memcpy(out, &header, sizeof(header));
+  out += sizeof(header);
+  std::memcpy(out, tokens.data(), tokens.size_bytes());
+  if (gpu_import)
+    return RestoreSnapshotImpl(
+        std::span<const std::uint8_t>(loom_payload_.data(), prefix + gpu_bytes),
+        nullptr, error_msg);
+  return RestoreSnapshotImpl(loom_payload_, nullptr, error_msg);
+}
+
 bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
                                   const rocm::SnapshotState* deferred,
                                   std::string* error_msg) {
@@ -1034,6 +1077,112 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
   return true;
 }
 
+namespace {
+
+/// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
+/// process owns Loom's device context and exports prompt state through a
+/// persistent shared-memory image.
+class LoomSidecar {
+public:
+  static LoomSidecar& Get() {
+    static LoomSidecar instance;
+    return instance;
+  }
+  [[nodiscard]] bool Enabled() const { return enabled_; }
+  [[nodiscard]] std::span<const std::uint8_t> Prefill(
+      std::span<const std::int32_t> tokens) {
+    std::scoped_lock lock(mutex_);
+    if (!Start())
+      return {};
+    const std::string tokens_path = shm_dir_ + "gufo_loom_tokens";
+    {
+      std::ofstream out(tokens_path, std::ios::binary | std::ios::trunc);
+      out.write(reinterpret_cast<const char*>(tokens.data()),
+                static_cast<std::streamsize>(tokens.size_bytes()));
+    }
+    std::fprintf(to_child_, "PREFILL %s %zu %s\n", tokens_path.c_str(),
+                 tokens.size(), image_path_.c_str());
+    std::fflush(to_child_);
+    char line[512];
+    int rc = 1;
+    std::size_t bytes = 0;
+    if (!std::fgets(line, sizeof line, from_child_) ||
+        std::sscanf(line, "OK %d %*f %*f %zu", &rc, &bytes) != 2 || rc != 0 ||
+        bytes > capacity_) {
+      return {};
+    }
+    return {static_cast<const std::uint8_t*>(map_), bytes};
+  }
+
+private:
+  LoomSidecar() {
+    const char* helper = std::getenv("GUFO_LOOM_SIDECAR");
+    enabled_ = helper != nullptr && *helper != 0;
+    if (enabled_)
+      helper_ = helper;
+    if (const char* v = std::getenv("GUFO_LOOM_LIB"))
+      lib_ = v;
+    if (const char* v = std::getenv("GUFO_LOOM_PACKAGE"))
+      package_ = v;
+    if (const char* v = std::getenv("GUFO_LOOM_SHM_DIR"))
+      shm_dir_ = v;
+    image_path_ = shm_dir_ + "gufo_loom_image";
+  }
+  bool Start() {
+    if (started_)
+      return map_ != nullptr;
+    started_ = true;
+    int to_child[2];
+    int from_child[2];
+    if (pipe(to_child) != 0 || pipe(from_child) != 0)
+      return false;
+    const pid_t pid = fork();
+    if (pid < 0)
+      return false;
+    if (pid == 0) {
+      dup2(to_child[0], 0);
+      dup2(from_child[1], 1);
+      constexpr int kMaxInheritedFd = 4096;
+      for (int fd = 3; fd < kMaxInheritedFd; ++fd)
+        close(fd);
+      setenv("LOOM_SHM", image_path_.c_str(), 1);
+      execl(helper_.c_str(), helper_.c_str(), lib_.c_str(), package_.c_str(),
+            "serve", static_cast<char*>(nullptr));
+      _exit(127);
+    }
+    close(to_child[0]);
+    close(from_child[1]);
+    to_child_ = fdopen(to_child[1], "w");
+    from_child_ = fdopen(from_child[0], "r");
+    char line[512];
+    if (!to_child_ || !from_child_ ||
+        !std::fgets(line, sizeof line, from_child_) ||
+        std::sscanf(line, "READY %zu", &capacity_) != 1)
+      return false;
+    const int fd = open(image_path_.c_str(), O_RDONLY);
+    if (fd < 0)
+      return false;
+    map_ =
+        mmap(nullptr, capacity_, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
+    close(fd);
+    if (map_ == MAP_FAILED)
+      map_ = nullptr;
+    return map_ != nullptr;
+  }
+  std::mutex mutex_;
+  bool enabled_{false};
+  bool started_{false};
+  std::string helper_, lib_, package_;
+  std::string shm_dir_{"/dev/shm/"};
+  std::string image_path_;
+  FILE* to_child_{nullptr};
+  FILE* from_child_{nullptr};
+  void* map_{nullptr};
+  std::size_t capacity_{0};
+};
+
+}  // namespace
+
 bool Session::Sync(std::span<const std::int32_t> prompt, std::string* error_msg,
                    std::span<const std::int32_t> next) {
   if (continuation_hooks_)
@@ -1092,9 +1241,36 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     Reset();
     common = 0;
   }
+  bool loom_tail = false;
+  constexpr std::size_t kLoomMinTail = 1;
+  constexpr std::size_t kLoomMinPrompt = 4096;
+  if (common == 0 && tokens_.empty() && prompt.size() >= kLoomMinPrompt &&
+      LoomSidecar::Get().Enabled()) {
+    const std::size_t prefix = prompt.size() - kLoomMinTail;
+    const auto loom_start = std::chrono::steady_clock::now();
+    const auto image = LoomSidecar::Get().Prefill(prompt.first(prefix));
+    const auto loom_ms = std::chrono::duration<double, std::milli>(
+                             std::chrono::steady_clock::now() - loom_start)
+                             .count();
+    std::string import_error;
+    if (!image.empty() &&
+        ImportLoomImage(image, prompt.first(prefix), &import_error)) {
+      common = prefix;
+      loom_tail = true;
+      std::fprintf(stderr, "[loom] prefilled %zu tokens in %.1f ms, imported\n",
+                   prefix, loom_ms);
+    } else {
+      std::fprintf(stderr,
+                   "[loom] sidecar prefill failed (%s), using the engine\n",
+                   import_error.c_str());
+      Reset();
+    }
+  }
   valid_ = false;
-  const bool ok = Feed(prompt.subspan(common), error_msg, true, boundary,
-                       checkpoint, capture_ms, next, materialize);
+  const bool decode_tail =
+      loom_tail && prompt.size() - common <= model_->executor_->max_batch();
+  const bool ok = Feed(prompt.subspan(common), error_msg, !decode_tail,
+                       boundary, checkpoint, capture_ms, next, materialize);
   valid_ = ok;
   return ok;
 }

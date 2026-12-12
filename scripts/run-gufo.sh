@@ -159,7 +159,19 @@ if [ "$KIND" = qwen4-35b ]; then
             --min-p "${GUFO_MIN_P:-0.0}" --presence-penalty "${GUFO_PRESENCE:-0.5}")
 fi
 
-env "${NPU_ENV[@]}" "${SPARSE_ENV[@]}" "$GUFO_BIN" serve llm \
+LOOM_ENV=()
+LOOM_DIR=${GUFO_LOOM_DIR:-$HOME/.local/share/gufo/loom/qwen4}
+if [ "$KIND" = qwen4-35b ] && [ "${GUFO_LOOM:-1}" != 0 ] && [ -x "$LOOM_DIR/gufo-loom-helper" ] && [ -d "$LOOM_DIR/package" ]; then
+  # Loom prefill sidecar: about +15% prefill, state carries ~1.6% higher NLL than the engine path. GUFO_LOOM=0 disables.
+  LOOM_ENV=(GUFO_LOOM_SIDECAR="$LOOM_DIR/gufo-loom-helper" GUFO_LOOM_LIB="$LOOM_DIR/libloom_text_embed.so"
+    GUFO_LOOM_PACKAGE="$LOOM_DIR/package" LOOM_NOELASTIC=1 LOOM_DIRECTEXPORT=1)
+  if [ "${#NPU_ENV[@]}" -gt 0 ]; then
+    LOOM_ENV+=(LOOM_WITH_XDNA=1 LOOM_ARENA_NODE0=1 LOOM_NPU_ELF="$LOOM_DIR/g.elf" LOOM_NPU_ELF2="$LOOM_DIR/g.elf"
+      LOOM_NPU_W="$LOOM_DIR/all2_bfp.bin" LOOM_NPU_WS="$LOOM_DIR/shexp_bfp.bin")
+  fi
+fi
+
+env "${NPU_ENV[@]}" "${LOOM_ENV[@]}" "${SPARSE_ENV[@]}" "$GUFO_BIN" serve llm \
   -m "$GUFO_MODEL" \
   --served-model-name "$SERVED_NAME" \
   --port "$PORT" \

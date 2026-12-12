@@ -56,6 +56,7 @@ if (ENGINE_ENABLE_HIP)
   set(QFN_HIP_SOURCES
     continuation_adapter.cpp
     ${QFN_ROCM_DIR}/kernels.hip.cpp
+    ${QFN_ROCM_DIR}/loom_import.hip.cpp
     ${QFN_ROCM_DIR}/w8a8_wave64.hip
     ${QFN_ROCM_DIR}/blaslt.cpp
     ${QFN_ROCM_DIR}/qwen35moe_prefill.cpp
@@ -66,7 +67,7 @@ if (ENGINE_ENABLE_HIP)
     ${CMAKE_CURRENT_SOURCE_DIR}/jev_npu.hip.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/d1_npu.hip.cpp)
   target_sources(gufo_qwen38_flash_next PRIVATE ${QFN_HIP_SOURCES})
-  set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(${QFN_ROCM_DIR}/kernels.hip.cpp ${QFN_ROCM_DIR}/loom_import.hip.cpp PROPERTIES LANGUAGE HIP)
   set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/jev_npu.hip.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/d1_npu.hip.cpp
     PROPERTIES LANGUAGE HIP)

@@ -458,6 +458,22 @@ public:
       std::span<std::uint8_t> payload, std::string* error_msg,
       std::shared_ptr<SnapshotState>* deferred = nullptr,
       std::shared_ptr<void> storage = {}) const;
+  /// Builds a snapshot payload from a Loom state image of whole pages.
+  [[nodiscard]] bool BuildLoomPayload(const Session& session,
+                                      std::span<const std::uint8_t> image,
+                                      std::span<const std::int32_t> tokens,
+                                      std::vector<std::uint8_t>* out,
+                                      std::size_t prefix,
+                                      std::string* error_msg) const;
+  /// Header-only payload for a GPU import of a registered Loom image.
+  [[nodiscard]] bool PrepareLoomGpuImport(const Session& session,
+                                          std::span<const std::uint8_t> image,
+                                          std::span<const std::int32_t> tokens,
+                                          std::vector<std::uint8_t>* out,
+                                          std::size_t prefix,
+                                          std::uint64_t* payload_bytes,
+                                          std::string* error_msg) const;
+  void ClearLoomGpuImport() const { loom_gpu_image_ = nullptr; }
   /// Reuse at most the rollback rows needed by the restored operation;
   /// restoration never grows scratch. Callers derive this bound from the
   /// restored policy (or the concrete verifier width in a diagnostic).
@@ -507,6 +523,9 @@ public:
   [[nodiscard]] float yarn_mscale() const noexcept { return yarn_mscale_; }
 
 private:
+  mutable const std::uint8_t* loom_gpu_image_ = nullptr;
+  mutable const std::uint8_t* loom_reg_ptr_ = nullptr;
+  mutable std::size_t loom_reg_len_ = 0;
   Executor() = default;
 
   /// Visits every device region of a snapshot in payload order with
