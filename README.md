@@ -151,21 +151,16 @@ decode 15-35% lower because the synthetic text drafts better.
 
 | Decode by quantization, tok/s (`gufo bench`, 256 tokens) | plain | MTP | DFlash2 | auto |
 | --- | --- | --- | --- | --- |
-| UD-Q4_K_XL, depth 0 | 60.6 | **115.9** | 60.6 | 76.2 |
+| UD-Q4_K_XL, depth 0 | 60.6 | **128.9** | 60.6 | 76.2 |
 | UD-Q4_K_XL, depth 16k | 59.5 | **146.1** | not measured | not measured |
 | UD-Q4_K_XL, depth 32k | 59.4 | **151.6** | not measured | not measured |
 | UD-Q4_K_XL, depth 64k | 58.7 | **148.2** | not measured | not measured |
 | UD-Q8_K_XL, depth 0 | 26.8 | 37.5 | 32.2 | **41.4** |
 | UD-Q8_K_XL, depth 16k | 27.1 | **119.7** | 108.4 | 118.8 |
 
-MTP at 16k and deeper uses 4 draft tokens, the default.
+MTP at depth 0 uses 7 draft tokens and at 16k and deeper 4, the default.
 The bench prompt is synthetic and each mode's greedy text diverges, so MTP's repetitive text inflates the 16k rows;
-the served numbers below use real prompts.
-
-| Served decode, UD-Q4_K_XL, tok/s | plain | MTP | DFlash2 (BF16 draft) | DFlash2 (W4A16 draft) | auto |
-| --- | --- | --- | --- | --- | --- |
-| prose | 60.4 | **78.0** | 60.8 | 59.8 | 75.8 |
-| code | 60.4 | **100.3** | 82.5 | 81.3 | 96.0 |
+the served table above uses real prompts.
 
 UD-Q6_K_XL decodes plain at about 50 tok/s warm (its Q6_K experts are converted to Q8_0 at load) and UD-Q8_K_XL at 27,
 against 60 for UD-Q4_K_XL: decode scales with the bytes read, not flat across quantizations.
