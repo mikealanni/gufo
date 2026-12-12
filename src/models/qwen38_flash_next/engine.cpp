@@ -32,7 +32,7 @@
 namespace gufo::models::qwen38_flash_next {
 namespace {
 
-template <typename Item, typename Run>
+template<typename Item, typename Run>
 bool RunBySlot(std::span<const Item> items, Run&& run) {
   for (std::uint8_t slot = 0; slot < 2; ++slot) {
     std::vector<Item> group;
@@ -163,6 +163,8 @@ MtpProposal MakeDflashProposal(std::span<const sampling::TokenId> ids,
 }
 
 }  // namespace
+
+void WarmLoomSidecar();
 
 Model::~Model() = default;
 
@@ -326,6 +328,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   if (!m->executor_) {
     return nullptr;
   }
+  WarmLoomSidecar();
   return m;
 }
 
@@ -906,7 +909,11 @@ bool Session::DraftReplay(std::int32_t next_token,
     return true;
   }
   if (mp < hidden_base_) {
-    AssignError(error_msg, "draft block fell behind the kept hidden rows");
+    AssignError(error_msg,
+                "draft block fell behind the kept hidden rows (mtp " +
+                    std::to_string(mp) + ", base " +
+                    std::to_string(hidden_base_) + ", size " +
+                    std::to_string(size) + ")");
     return false;
   }
   replay->assign(tokens_.begin() + mp + 1, tokens_.end());
@@ -1120,6 +1127,16 @@ public:
     return {static_cast<const std::uint8_t*>(map_), bytes};
   }
 
+  void Warm() {
+    constexpr std::size_t kWarmTokens = 4096;
+    constexpr std::int32_t kWarmBase = 1000;
+    constexpr std::int32_t kWarmSpan = 1000;
+    std::vector<std::int32_t> tokens(kWarmTokens);
+    for (std::size_t i = 0; i < tokens.size(); ++i)
+      tokens[i] = kWarmBase + static_cast<std::int32_t>(i % kWarmSpan);
+    (void)Prefill(tokens);
+  }
+
 private:
   LoomSidecar() {
     const char* helper = std::getenv("GUFO_LOOM_SIDECAR");
@@ -1190,6 +1207,11 @@ private:
 
 }  // namespace
 
+void WarmLoomSidecar() {
+  if (LoomSidecar::Get().Configured())
+    LoomSidecar::Get().Warm();
+}
+
 bool Session::LoomConfigured() {
   return LoomSidecar::Get().Configured();
 }
@@ -1257,10 +1279,14 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     common = 0;
   }
   bool loom_tail = false;
-  constexpr std::size_t kLoomMinTail = 1;
+  constexpr std::size_t kLoomDraftTail = 64;
+  constexpr std::size_t kLoomPlainTail = 1;
+  const std::size_t kLoomMinTail =
+      MtpEnabled() ? kLoomDraftTail : kLoomPlainTail;
+  constexpr std::size_t kLoomMaxPrompt = 24576;
   constexpr std::size_t kLoomMinPrompt = 4096;
   if (common == 0 && tokens_.empty() && prompt.size() >= kLoomMinPrompt &&
-      LoomSidecar::Get().Enabled()) {
+      prompt.size() <= kLoomMaxPrompt && LoomSidecar::Get().Enabled()) {
     const std::size_t prefix = prompt.size() - kLoomMinTail;
     const auto loom_start = std::chrono::steady_clock::now();
     const auto image = LoomSidecar::Get().Prefill(prompt.first(prefix));
@@ -1283,7 +1309,8 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
   }
   valid_ = false;
   const bool decode_tail =
-      loom_tail && prompt.size() - common <= model_->executor_->max_batch();
+      loom_tail &&
+      prompt.size() - common <= model_->executor_->max_speculative();
   const bool ok = Feed(prompt.subspan(common), error_msg, !decode_tail,
                        boundary, checkpoint, capture_ms, next, materialize);
   valid_ = ok;

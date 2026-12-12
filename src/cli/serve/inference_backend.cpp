@@ -2947,8 +2947,12 @@ public:
     const std::size_t capacity = remaining <= model_->PrefillThroughCapacity()
                                      ? model_->PrefillThroughCapacity()
                                      : model_->PrefillCapacity();
-    const std::size_t consumed =
+    constexpr std::size_t kLoomWholePrompt = 24576;
+    std::size_t consumed =
         StepTokens(offset, max_input_tokens, remaining, capacity);
+    if (offset == 0 && QwenFlashNextSession::LoomConfigured() &&
+        remaining <= max_input_tokens && remaining <= kLoomWholePrompt)
+      consumed = remaining;
     const std::size_t next_position = offset + consumed;
     const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));
     // The next step most likely takes the same budget; its n-gram rows are
