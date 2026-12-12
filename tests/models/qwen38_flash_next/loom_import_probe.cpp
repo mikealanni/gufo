@@ -37,6 +37,7 @@ int main(int argc, char** argv) {
   std::string model_path, tokens_path, snap_path, mode, sidecar, loom_lib,
       loom_pkg;
   std::size_t prefix = 0, total = 0, decode = 32, repeat = 1, nll_tokens = 0;
+  std::string dump_path;
   for (int i = 1; i + 1 < argc; i += 2) {
     const std::string k = argv[i];
     const std::string v = argv[i + 1];
@@ -64,6 +65,8 @@ int main(int argc, char** argv) {
       repeat = std::stoul(v);
     else if (k == "--nll")
       nll_tokens = std::stoul(v);
+    else if (k == "--dump")
+      dump_path = v;
   }
   try {
     std::string error;
@@ -263,11 +266,17 @@ int main(int argc, char** argv) {
     }
     std::printf("sync to %zu: %.1f ms\n", total, Millis(t1));
     if (nll_tokens > 0) {
+      std::ofstream dump;
+      if (!dump_path.empty())
+        dump.open(dump_path, std::ios::binary | std::ios::trunc);
       double sum = 0.0;
       const auto tev = std::chrono::steady_clock::now();
       for (std::size_t t = total; t < total + nll_tokens && t < tokens.size();
            ++t) {
         const auto logits = session->Logits();
+        if (dump.is_open())
+          dump.write(reinterpret_cast<const char*>(logits.data()),
+                     static_cast<std::streamsize>(logits.size_bytes()));
         double mx = logits[0];
         for (float v : logits)
           mx = std::max<double>(mx, v);
