@@ -128,7 +128,6 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 | Prefill, tok/s | GPU only | GPU + NPU (two-bank) | GPU + NPU + Loom sidecar |
 | --- | --- | --- | --- |
-| `-p 4096` | 3,173 | **3,416** (+7.7%) | not measured |
 | `-p 8192` | 2,958 | 4,011 (+35.6%) | **5,070** (+26.4% over GPU + NPU) |
 | `-p 16384` | not measured | **3,799** | not measured |
 | 8192 after 64k | not measured | **3,417** | not measured |
