@@ -152,10 +152,13 @@ decode 15-35% lower because the synthetic text drafts better.
 | Decode by quantization, tok/s (`gufo bench`, 256 tokens) | plain | MTP | DFlash2 | auto |
 | --- | --- | --- | --- | --- |
 | UD-Q4_K_XL, depth 0 | 60.6 | **115.9** | 60.6 | 76.2 |
-| UD-Q4_K_XL, depth 16k | 58.0 | **196.2** | 171.3 | 187.2 |
+| UD-Q4_K_XL, depth 16k | 59.5 | **146.1** | not measured | not measured |
+| UD-Q4_K_XL, depth 32k | 59.4 | **151.6** | not measured | not measured |
+| UD-Q4_K_XL, depth 64k | 58.7 | **148.2** | not measured | not measured |
 | UD-Q8_K_XL, depth 0 | 26.8 | 37.5 | 32.2 | **41.4** |
 | UD-Q8_K_XL, depth 16k | 27.1 | **119.7** | 108.4 | 118.8 |
 
+MTP at 16k and deeper uses 4 draft tokens, the default.
 The bench prompt is synthetic and each mode's greedy text diverges, so MTP's repetitive text inflates the 16k rows;
 the served numbers below use real prompts.
 
