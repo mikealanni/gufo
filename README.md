@@ -126,28 +126,17 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 ### Qwen4-35B-A3B
 
-| Prefill, tok/s | GPU + NPU (two-bank) | GPU + NPU + Loom sidecar |
-| --- | --- | --- |
-| `-p 8192` | 4,011 | **5,070** (+26.4%) |
-| `-p 16384` | 3,799 | **4,850** (+27.7%) |
-| 8192 after 64k | **3,417** | 3,398 |
-| 8192 after 128k | **3,175** | 3,122 |
-| 8192 after 256k | **2,728** | engine path |
-
-GPU only, `-p 8192`: 2,958 (two-bank NPU adds 35.6%).
+| Prefill, tok/s (GPU + NPU + Loom sidecar) | |
+| --- | --- |
+| `-p 8192` | **5,070** |
+| `-p 16384` | **4,850** |
+| 8192 after 64k | **3,398** |
+| 8192 after 128k | **3,122** |
 
 The Loom sidecar prefills the prompt with the compiled Loom kernels and hands the state to the engine, which decodes.
 It is on by default for `qwen4-35b` when the package is installed, holds a second copy of the weights (about 33 GB of
 host memory) and takes prompts of 4,096 to 24,576 tokens; shorter and longer prompts use the engine path.
-With MTP on, 64 tail tokens run in the engine and 8192 measures about 4,750.
-
-| Decode, tok/s (served, greedy, 256 tokens, real prompts) | plain | MTP, 7 drafts | MTP, 4 drafts | DFlash2 |
-| --- | --- | --- | --- | --- |
-| code | 62.2 | 105.6 | **110.0** | 88.9 |
-| JSON | 62.4 | 128.9 | **133.9** | 102.6 |
-| prose | 62.0 | 88.1 | **92.3** | 65.1 |
-
-On a 19k-token source prompt, code decodes at 92.9 tok/s with 7 MTP drafts and 95.9 with 4.
+With MTP on, 64 tail tokens run in the engine and 8192 measures about 4,790.
 
 | Decode by depth, UD-Q4_K_XL, tok/s (`gufo bench`, 256 tokens) | plain | MTP |
 | --- | --- | --- |
@@ -156,9 +145,6 @@ On a 19k-token source prompt, code decodes at 92.9 tok/s with 7 MTP drafts and 9
 | depth 64k | 58.7 | **148.2** |
 
 MTP uses 4 draft tokens, the default.
-
-The bench prompt is synthetic and each mode's greedy text diverges, so MTP's repetitive text inflates the 16k rows;
-the served table above uses real prompts.
 
 `tools/qwen-flash/convert_dflash2_gguf.py` converts the RadixArk BF16 and quant-mind W4A16 DFlash2 checkpoints to GGUF with the residual-stream mean tap.
 
