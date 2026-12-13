@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -724,6 +725,10 @@ private:
   bool Run(Session& session, std::uint64_t key, bool graph,
            const std::function<bool()>& body, std::string* error_msg,
            bool synchronize = true, const char* label = "trunk") const;
+  /// Waits for the main stream; fails the pass instead of hanging when the
+  /// device does not finish within kStallSeconds.
+  bool WaitStream(const char* label, std::string* error_msg) const;
+  mutable std::atomic<bool> gpu_stalled_{false};
 
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};
