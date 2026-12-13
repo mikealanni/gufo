@@ -1111,7 +1111,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
 
 namespace {
 
-constexpr const char* kLoomPreset = "vision-mtp-256k";
+constexpr const char* kLoomPreset = "vision-mtp-256k-pf8k";
 constexpr const char* kLoomContext = "262144";
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
