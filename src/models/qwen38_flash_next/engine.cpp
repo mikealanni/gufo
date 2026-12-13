@@ -169,6 +169,11 @@ MtpProposal MakeDflashProposal(std::span<const sampling::TokenId> ids,
 void WarmLoomSidecar();
 void ShareLoomWeights();
 
+bool LoomShareEnabled() {
+  const char* share = std::getenv("GUFO_LOOM_SHARE");
+  return share == nullptr || *share != '0';
+}
+
 Model::~Model() = default;
 
 std::shared_ptr<Model> Model::Load(const std::string& model_path,
@@ -280,8 +285,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_code_weights_ = std::make_unique<MtpWeights>(std::move(*code));
   }
-  if (const char* share = std::getenv("GUFO_LOOM_SHARE");
-      share != nullptr && *share == '1') {
+  if (LoomShareEnabled()) {
     WarmLoomSidecar();
     ShareLoomWeights();
   }
@@ -1249,8 +1253,7 @@ private:
     int from_child[2];
     if (pipe(to_child) != 0 || pipe(from_child) != 0)
       return false;
-    const char* share_env = std::getenv("GUFO_LOOM_SHARE");
-    const bool share = share_env != nullptr && *share_env == '1';
+    const bool share = LoomShareEnabled();
     int share_pair[2] = {-1, -1};
     if (share && socketpair(AF_UNIX, SOCK_STREAM, 0, share_pair) != 0)
       return false;
