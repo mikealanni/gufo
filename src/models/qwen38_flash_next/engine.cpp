@@ -1,8 +1,10 @@
 #include "src/models/qwen38_flash_next/engine.hpp"
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -10,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -1113,6 +1116,11 @@ namespace {
 
 constexpr const char* kLoomPreset = "vision-mtp-256k-pf8k";
 constexpr const char* kLoomContext = "262144";
+constexpr std::size_t kLoomContextTokens = 262144;
+constexpr double kLoomStartSeconds = 180.0;
+constexpr double kLoomPrefillBaseSeconds = 60.0;
+constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
+constexpr int kLoomExitWaitMs = 5000;
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
 /// process owns Loom's device context and exports prompt state through a
@@ -1127,13 +1135,18 @@ public:
     return enabled_ && routing_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] bool Configured() const { return enabled_; }
+  [[nodiscard]] std::size_t WholePromptTokens() const {
+    return Enabled() && usable_.load(std::memory_order_relaxed)
+               ? kLoomContextTokens
+               : 0;
+  }
   void SetRouting(bool enabled) {
     routing_.store(enabled, std::memory_order_relaxed);
   }
   [[nodiscard]] std::span<const std::uint8_t> Prefill(
       std::span<const std::int32_t> tokens) {
     std::scoped_lock lock(mutex_);
-    if (!Start())
+    if (!Start() || !usable_.load(std::memory_order_relaxed))
       return {};
     const std::string tokens_path = shm_dir_ + "gufo_loom_tokens";
     {
@@ -1147,8 +1160,14 @@ public:
     char line[512];
     int rc = 1;
     std::size_t bytes = 0;
-    if (!std::fgets(line, sizeof line, from_child_) ||
-        std::sscanf(line, "OK %d %*f %*f %zu", &rc, &bytes) != 2 || rc != 0 ||
+    const double timeout =
+        kLoomPrefillBaseSeconds +
+        static_cast<double>(tokens.size()) / kLoomPrefillFloorTokensPerSecond;
+    if (!ReadLine(line, sizeof line, timeout)) {
+      Abort("prefill did not answer");
+      return {};
+    }
+    if (std::sscanf(line, "OK %d %*f %*f %zu", &rc, &bytes) != 2 || rc != 0 ||
         bytes > capacity_) {
       return {};
     }
@@ -1235,6 +1254,48 @@ public:
   }
 
 private:
+  bool ReadLine(char* line, std::size_t size, double timeout_seconds) {
+    if (from_child_ == nullptr)
+      return false;
+    pollfd waiting{fileno(from_child_), POLLIN, 0};
+    const int ready =
+        poll(&waiting, 1, static_cast<int>(timeout_seconds * 1000));
+    if (ready <= 0)
+      return false;
+    return std::fgets(line, static_cast<int>(size), from_child_) != nullptr;
+  }
+
+  void Abort(const char* reason) {
+    std::fprintf(stderr,
+                 "[loom] %s; stopping the helper and using the engine\n",
+                 reason);
+    usable_.store(false, std::memory_order_relaxed);
+    enabled_.store(false, std::memory_order_relaxed);
+    if (child_ > 0) {
+      kill(child_, SIGTERM);
+      bool exited = false;
+      for (int waited = 0; waited < kLoomExitWaitMs && !exited; waited += 50) {
+        exited = waitpid(child_, nullptr, WNOHANG) == child_;
+        if (!exited)
+          usleep(50 * 1000);
+      }
+      if (!exited) {
+        kill(child_, SIGKILL);
+        waitpid(child_, nullptr, 0);
+      }
+      child_ = -1;
+    }
+    if (to_child_ != nullptr)
+      std::fclose(to_child_);
+    if (from_child_ != nullptr)
+      std::fclose(from_child_);
+    to_child_ = nullptr;
+    from_child_ = nullptr;
+    if (share_socket_ >= 0)
+      close(share_socket_);
+    share_socket_ = -1;
+  }
+
   LoomSidecar() {
     const char* helper = std::getenv("GUFO_LOOM_SIDECAR");
     enabled_ = helper != nullptr && *helper != 0;
@@ -1263,6 +1324,7 @@ private:
     const pid_t pid = fork();
     if (pid < 0)
       return false;
+    child_ = pid;
     if (pid == 0) {
       dup2(to_child[0], 0);
       dup2(from_child[1], 1);
@@ -1291,26 +1353,33 @@ private:
     from_child_ = fdopen(from_child[0], "r");
     char line[512];
     if (!to_child_ || !from_child_ ||
-        !std::fgets(line, sizeof line, from_child_) ||
-        std::sscanf(line, "READY %zu", &capacity_) != 1)
+        !ReadLine(line, sizeof line, kLoomStartSeconds) ||
+        std::sscanf(line, "READY %zu", &capacity_) != 1) {
+      Abort("helper did not start");
       return false;
+    }
     const int fd = open(image_path_.c_str(), O_RDONLY);
-    if (fd < 0)
+    if (fd < 0) {
+      Abort("image is missing");
       return false;
+    }
     map_ =
         mmap(nullptr, capacity_, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
     close(fd);
     if (map_ == MAP_FAILED)
       map_ = nullptr;
+    usable_.store(map_ != nullptr, std::memory_order_relaxed);
     return map_ != nullptr;
   }
   std::mutex mutex_;
-  bool enabled_{false};
+  std::atomic<bool> enabled_{false};
+  std::atomic<bool> usable_{false};
   std::atomic<bool> routing_{true};
   bool started_{false};
   std::string helper_, lib_, package_;
   std::string shm_dir_{"/dev/shm/"};
   std::string image_path_;
+  pid_t child_{-1};
   FILE* to_child_{nullptr};
   FILE* from_child_{nullptr};
   void* map_{nullptr};
@@ -1332,6 +1401,10 @@ void ShareLoomWeights() {
 
 bool Session::LoomConfigured() {
   return LoomSidecar::Get().Configured();
+}
+
+std::size_t Session::LoomWholePromptTokens() {
+  return LoomSidecar::Get().WholePromptTokens();
 }
 
 void Session::SetLoomRouting(bool enabled) {
