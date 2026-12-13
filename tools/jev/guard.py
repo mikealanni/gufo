@@ -1085,7 +1085,7 @@ class Guard:
             excerpt = ""
             if verdict == "unknown":
                 reason, excerpt = inspect_scripts(cmd)
-                if reason:
+                if reason and self.judge is None:
                     log(f"script inspection: {reason}")
                     verdict = "heavy"
             if verdict == "unknown" and self.judge is not None:
