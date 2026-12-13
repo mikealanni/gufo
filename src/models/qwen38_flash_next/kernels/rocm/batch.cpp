@@ -574,6 +574,10 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
     }
     return true;
   }
+  if (w.tiled4) {
+    DeviceTensor view;
+    return Untile(w, &view, error) && DenseBatch(view, x, out, rows, error);
+  }
   if (w.type != core::GgmlType::kQ8_0) {
     // SmallGemm reads only the types EmbeddingType maps. A K-quant dense
     // weight (the HCP trunk) is not one of them, so asking for its type threw

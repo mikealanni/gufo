@@ -457,6 +457,11 @@ bool Executor::AllocateScratch(std::size_t T, Scratch* out, const Scratch* base,
   if (s.x_half == nullptr)
     return false;
   s.half_capacity = T * model_->max_half_cols();
+  if (model_->max_tiled_bytes() != 0) {
+    s.untiled = Alloc<std::uint8_t>(a, model_->max_tiled_bytes(), error_msg);
+    if (s.untiled == nullptr)
+      return false;
+  }
 
   if (const std::size_t n =
           std::min(model_->max_dequant_elems(), kDequantHalfMaxElems);
@@ -2160,7 +2165,26 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
     }
     return true;
   }
-  if (w.decode_data != nullptr && q.x != nullptr && q.n <= kVecBatch) {
+  const bool decode_fast =
+      w.decode_data != nullptr && q.x != nullptr && q.n <= kVecBatch;
+  if (w.tiled4 && !decode_fast) {
+    if (q.data != nullptr && q.n <= kVecBatch) {
+      if (w.cols != q.k) {
+        AssignError(error_msg, "quantized input width mismatch");
+        return false;
+      }
+      if (qfn_mmq_q8_0_dense_vec_preq_tiled(
+              w.data, q.data, out, static_cast<int>(w.rows),
+              static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
+        AssignError(error_msg, "tiled Q8_0 GEMV failed");
+        return false;
+      }
+      return true;
+    }
+    DeviceTensor view;
+    return Untile(w, &view, error_msg) && Dense(view, q, out, error_msg);
+  }
+  if (decode_fast) {
     if (w.cols != q.k) {
       AssignError(error_msg, "quantized input width mismatch");
       return false;
@@ -2286,7 +2310,24 @@ bool Executor::Expandable(const DeviceTensor& w) const {
          w.cols <= model_->max_half_cols();
 }
 
+bool Executor::Untile(const DeviceTensor& w, DeviceTensor* view,
+                      std::string* error_msg) const {
+  if (s_.untiled == nullptr ||
+      !DetileQ8_0(w.data, s_.untiled, w.rows, w.cols, stream_)) {
+    AssignError(error_msg, "Loom Q8_0 tile rewrite failed");
+    return false;
+  }
+  *view = w;
+  view->data = s_.untiled;
+  view->tiled4 = false;
+  return true;
+}
+
 const __half* Executor::ExpandHalf(const DeviceTensor& w) const {
+  if (w.tiled4) {
+    DeviceTensor view;
+    return Untile(w, &view, nullptr) ? ExpandHalf(view) : nullptr;
+  }
   auto* half = static_cast<__half*>(s_.w_half);
   return Expandable(w) &&
                  DequantizeHalf(w.data, w.type, half,
@@ -2309,6 +2350,11 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
 
 bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
                      std::uint32_t n_tokens, std::string* error_msg) const {
+  if (w.tiled4 && MatrixRows(n_tokens)) {
+    DeviceTensor view;
+    return Untile(w, &view, error_msg) &&
+           Dense(view, x, out, n_tokens, error_msg);
+  }
   if (w.type == GgmlType::kQ8_0) {
     if (!MatrixRows(n_tokens)) {
       Q8Input q;
@@ -2700,6 +2746,7 @@ bool Executor::DeviceRoute(const DeviceLayer& l, std::uint32_t n_tokens) const {
           l.ffn_gate_exps.type == GgmlType::kQ5_K) &&
          l.ffn_up_exps.type == l.ffn_gate_exps.type &&
          (l.ffn_down_exps.type == GgmlType::kQ5_K ||
+          l.ffn_down_exps.type == GgmlType::kQ6_K ||
           l.ffn_down_exps.type == GgmlType::kQ8_0 ||
           l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
          c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
@@ -2921,6 +2968,9 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
         break;
       case GgmlType::kQ5_1:
         rc = qfn_mmq_q5_1_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
+        break;
+      case GgmlType::kQ6_K:
+        rc = qfn_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
         break;
       case GgmlType::kQ8_0:
         rc = qfn_mmq_q8_0_moe_raw(w.data, x, ids, out, M, K, T, E, U, stream_);
@@ -3173,8 +3223,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
   const bool half_mixer =
       m.up.type != GgmlType::kQ8_0 && Expandable(m.up) && Expandable(m.down);
   const bool fused_projection =
-      xn_half_ && (prefill_phase || n_tokens >= 96) && extras && c.hc_count == 4 &&
-      c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
+      xn_half_ && (prefill_phase || n_tokens >= 96) && extras &&
+      c.hc_count == 4 && c.hidden_size % 128 == 0 && c.hc_low_rank % 64 == 0 &&
       (m.up.type == GgmlType::kQ8_0 || half_mixer) && m.up.rows == c.HcDim() &&
       m.up.cols == c.hc_low_rank;
   if (fused_projection && half_mixer) {
@@ -3663,6 +3713,10 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     if (!projections_ready && !speculative && WidePrefill(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.ssm_in, n_tokens)) {
       PrepareHalfInput(x, n_tokens, l.ssm_in.cols);
+      DeviceTensor ssm_in_view = l.ssm_in;
+      if (l.ssm_in.tiled4 && !Untile(l.ssm_in, &ssm_in_view, error_msg)) {
+        return false;
+      }
       NpuGemm* npu = model_->npu();
       NpuGroupPlan plan;
       if (npu != nullptr && npu->Healthy() && !NpuA().empty() &&
@@ -3693,7 +3747,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
               static_cast<int>(l.npu_z.size()), plan.Program(g));
         }
         convolved = DenseF16SsmGemm(
-            l.ssm_in.data, static_cast<const __half*>(s_.x_half),
+            ssm_in_view.data, static_cast<const __half*>(s_.x_half),
             l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch,
             n_tokens, l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel,
             stream_, checkpoint.tokens, false, gpu_rows);
@@ -3733,7 +3787,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
         }
       } else {
         convolved = DenseF16SsmGemm(
-            l.ssm_in.data, static_cast<const __half*>(s_.x_half),
+            ssm_in_view.data, static_cast<const __half*>(s_.x_half),
             l.ssm_conv1d.f32(), s.conv_state, s_.qkvz, s_.conv_scratch,
             n_tokens, l.ssm_in.rows, l.ssm_in.cols, channels, c.ssm_conv_kernel,
             stream_, checkpoint.tokens);
@@ -3875,9 +3929,14 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
     }
     return true;
   }
+  DeviceTensor ssm_out_view = l.ssm_out;
+  if (l.ssm_out.tiled4 && (half_output || tiled) &&
+      !Untile(l.ssm_out, &ssm_out_view, error_msg)) {
+    return false;
+  }
   if (half_output) {
-    if (!DenseF16Gemm(l.ssm_out.data, out_half, out, n_tokens, l.ssm_out.rows,
-                      l.ssm_out.cols, stream_, half_stride)) {
+    if (!DenseF16Gemm(ssm_out_view.data, out_half, out, n_tokens,
+                      l.ssm_out.rows, l.ssm_out.cols, stream_, half_stride)) {
       AssignError(error_msg, "SSM output F16 GEMM failed");
       return false;
     }
@@ -3885,7 +3944,7 @@ bool Executor::LinearAttention(const DeviceLayer& l, Session::LinearState& s,
   }
   if (tiled) {
     q8t_src_ = nullptr;
-    if (!W8A8Gemm(l.ssm_out.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
+    if (!W8A8Gemm(ssm_out_view.data, s_.x_q8t, out, n_tokens, l.ssm_out.rows,
                   l.ssm_out.cols, stream_)) {
       AssignError(error_msg, "W8A8 GEMM failed");
       return false;
@@ -4530,6 +4589,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                             l.ffn_up_exps.type == l.ffn_gate_exps.type &&
                             (l.ffn_down_exps.type == GgmlType::kQ5_1 ||
                              l.ffn_down_exps.type == GgmlType::kQ5_K ||
+                             l.ffn_down_exps.type == GgmlType::kQ6_K ||
                              l.ffn_down_exps.type == GgmlType::kQ8_0 ||
                              l.ffn_down_exps.type == GgmlType::kIQ4_NL) &&
                             c.hidden_size % 256 == 0 && c.expert_ff % 64 == 0;
@@ -4627,6 +4687,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
         l.ffn_down_exps.type == GgmlType::kQ8_0     ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kIQ4_NL ? WeightType::kIQ4_NL
         : l.ffn_down_exps.type == GgmlType::kQ5_K   ? WeightType::kQ5_K
+        : l.ffn_down_exps.type == GgmlType::kQ6_K   ? WeightType::kQ6_K
                                                     : WeightType::kQ5_1;
     // Larger down tiles amortize weight decoding. Reuse the 64-token map
     // when it has no more padded rows than the 48-token map.
@@ -4639,7 +4700,7 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // bytes of the largest routed intermediate.
     const bool down_128 =
         (down_type == WeightType::kIQ4_NL || down_type == WeightType::kQ8_0 ||
-         down_type == WeightType::kQ5_K) &&
+         down_type == WeightType::kQ5_K || down_type == WeightType::kQ6_K) &&
         routed_tile_rows_ == 48 && routed_pair_rows_ == 128 &&
         routed_pair_tiles_ != 0;
     const std::int32_t* down_tiles =

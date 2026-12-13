@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "src/core/gguf_reader.hpp"
@@ -12,6 +13,23 @@
 #include "src/models/qwen38_flash_next/weights.hpp"
 
 namespace gufo::models::qwen38_flash_next::rocm {
+
+struct ExternalWeightRange {
+  std::uint64_t offset{0};
+  std::uint64_t length{0};
+};
+
+/// Maps one exported weight image into this process; routed-expert tensors
+/// named in `ranges` then bind to it instead of being uploaded.
+bool SetExternalWeights(
+    int dmabuf_fd, std::uint64_t total_bytes,
+    std::unordered_map<std::string, ExternalWeightRange> ranges,
+    std::string* error);
+
+/// Maps Loom's embedding root, which keeps `token_embd.weight` and layer 0
+/// in their GGUF encoding; matching tensors bind to it by content.
+bool SetExternalSecondRoot(int dmabuf_fd, std::uint64_t total_bytes,
+                           std::string* error);
 
 /// One weight resident in device memory, still in its GGUF encoding.
 struct DeviceTensor {
@@ -25,6 +43,9 @@ struct DeviceTensor {
   void* decode_data{nullptr};
   /// Type of `decode_data`: Q4_1, or Q5_1 for GUFO_DECODE_COPY=q5.
   core::GgmlType decode_type{core::GgmlType::kQ5_1};
+  /// `data` is Loom's 4-row-grouped Q8_0 layout, bound from its weight image;
+  /// readers rewrite it to GGUF rows first (Executor::Untiled).
+  bool tiled4{false};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
@@ -120,6 +141,11 @@ public:
     return max_half_cols_;
   }
   /// Widest K among the Q8_0 matrices (decode activation quantization).
+  /// Largest Loom-tiled Q8_0 tensor bound by sharing; sizes the rewrite
+  /// scratch.
+  [[nodiscard]] std::size_t max_tiled_bytes() const noexcept {
+    return max_tiled_bytes_;
+  }
   [[nodiscard]] std::size_t max_q8_cols() const noexcept {
     return max_q8_cols_;
   }
@@ -150,6 +176,7 @@ private:
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
+  std::size_t max_tiled_bytes_{0};
   std::size_t max_dequant_elems_{0};
 };
 

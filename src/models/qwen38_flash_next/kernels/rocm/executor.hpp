@@ -585,6 +585,10 @@ private:
                         std::uint32_t cols) const;
   /// Whether a dense Q4_K/Q5_K/Q5_1 matrix fits the F16 weight scratch.
   bool Expandable(const DeviceTensor& w) const;
+  /// Rewrites a Loom-tiled Q8_0 tensor into s_.untiled (stream-ordered) and
+  /// returns a GGUF-layout view of it.
+  bool Untile(const DeviceTensor& w, DeviceTensor* view,
+              std::string* error_msg) const;
   /// Expands w into s_.w_half (stream-ordered); nullptr if it cannot.
   const __half* ExpandHalf(const DeviceTensor& w) const;
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
@@ -744,6 +748,7 @@ private:
     std::int32_t* tokens;
     void* x_half;  ///< activations narrowed to the weight's 16-bit type
     std::size_t half_capacity{0};  ///< element capacity of x_half
+    void* untiled{nullptr};  ///< GGUF-row rewrite of one Loom-tiled Q8_0 matrix
     void* w_half;  ///< F16 copy of one dense K-quant/Q5_1 matrix (wide batches)
     std::size_t w_half_capacity{0};  ///< element capacity of w_half
     void* x_q8[2];  ///< Q8_1 activations of a decode batch, alternating

@@ -14,7 +14,7 @@ namespace qfn_mmq {
 // `scatter` reduces the inputs' sums together and stores them from one lane
 // each (same bits as reducing each sum on every lane and storing from lane 0).
 template<int ncols_dst, bool has_gate, int token_waves = 1, bool ragged = false,
-         int row_waves = 1, bool scatter = false>
+         int row_waves = 1, bool scatter = false, bool tiled = false>
 __launch_bounds__(32 * token_waves * row_waves, 1) static __global__
     void mul_mat_vec_q8(const void* __restrict__ weights,
                         const void* __restrict__ gate,
@@ -50,9 +50,15 @@ __launch_bounds__(32 * token_waves * row_waves, 1) static __global__
       // columns reuse a valid row; their results are never stored.
       const int token =
           ragged ? min(first_token + j, int(valid_tokens) - 1) : first_token + j;
-      sum[j] += vec_dot_q8_0_q8_1(
-          weights, input + token * stride_col_y + kbx,
-          row_offset + kbx, kqs);
+      if constexpr (tiled) {
+        static_assert(!has_gate);
+        sum[j] +=
+            vec_dot_q8_0_q8_1_tiled(weights, input + token * stride_col_y + kbx,
+                                    row, kbx, kqs, blocks_per_row);
+      } else {
+        sum[j] += vec_dot_q8_0_q8_1(weights, input + token * stride_col_y + kbx,
+                                    row_offset + kbx, kqs);
+      }
       if constexpr (has_gate) {
         gate_sum[j] += vec_dot_q8_0_q8_1(gate, input + j * stride_col_y + kbx,
                                          row_offset + kbx, kqs);
@@ -871,6 +877,23 @@ static void launch_q8(const void* weights, const void* gate, const block_q8_1* i
     }
 }
 
+template<int tokens, int row_waves>
+static void launch_q8_tiled(const void* weights, const block_q8_1* input,
+                            float* output, int k, int rows, int input_stride,
+                            hipStream_t stream) {
+  const dim3 grid((rows + row_waves - 1) / row_waves);
+  const dim3 block(32 * row_waves);
+  if (tokens > 1) {
+    mul_mat_vec_q8<tokens, false, 1, false, 1, true, true>
+        <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                  input_stride);
+  } else {
+    mul_mat_vec_q8<tokens, false, 1, false, row_waves, false, true>
+        <<<grid, block, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                     input_stride);
+  }
+}
+
 template<int waves>
 static void launch_q8_batch(const void* weights, const block_q8_1* input,
                             float* output, int k, int rows, int tokens,
@@ -969,6 +992,38 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
 #undef Q8_LAUNCH
     default:
       GGML_ABORT("invalid vector batch width");
+  }
+}
+
+// mul_mat_vec_q8_dispatch's one-to-eight-token path over Loom's 4-row-grouped
+// Q8_0 layout (rows and K/64 whole).
+void mul_mat_vec_q8_tiled_dispatch(const void* weights, const block_q8_1* input,
+                                   float* output, int k, int rows, int tokens,
+                                   int input_stride, hipStream_t stream) {
+  GGML_ASSERT(k % 64 == 0 && rows % 4 == 0 && rows > 0);
+  const int row_waves = q8_row_waves(k, rows);
+#define Q8_TILED_LAUNCH(N)                                                 \
+  case N:                                                                  \
+    if (row_waves == 8) {                                                  \
+      launch_q8_tiled<N, 8>(weights, input, output, k, rows, input_stride, \
+                            stream);                                       \
+    } else {                                                               \
+      launch_q8_tiled<N, 1>(weights, input, output, k, rows, input_stride, \
+                            stream);                                       \
+    }                                                                      \
+    break;
+  switch (tokens) {
+    Q8_TILED_LAUNCH(1)
+    Q8_TILED_LAUNCH(2)
+    Q8_TILED_LAUNCH(3)
+    Q8_TILED_LAUNCH(4)
+    Q8_TILED_LAUNCH(5)
+    Q8_TILED_LAUNCH(6)
+    Q8_TILED_LAUNCH(7)
+    Q8_TILED_LAUNCH(8)
+#undef Q8_TILED_LAUNCH
+    default:
+      GGML_ABORT("invalid tiled vector batch width");
   }
 }
 
