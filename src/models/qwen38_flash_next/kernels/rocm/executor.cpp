@@ -5034,8 +5034,40 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     session.warmed_.insert(key);
     g_graph_log.Count(label, false);
   }
-  return !synchronize ||
-         Check(hipStreamSynchronize(stream_), "forward", error_msg);
+  return !synchronize || WaitStream(label, error_msg);
+}
+
+bool Executor::WaitStream(const char* label, std::string* error_msg) const {
+  constexpr double kStallSeconds = 120.0;
+  if (gpu_stalled_.load(std::memory_order_relaxed)) {
+    AssignError(error_msg,
+                "GPU stalled earlier; restart gufo to reset the device");
+    return false;
+  }
+  const auto start = std::chrono::steady_clock::now();
+  for (;;) {
+    const hipError_t err = hipStreamQuery(stream_);
+    if (err == hipSuccess) {
+      return true;
+    }
+    if (err != hipErrorNotReady) {
+      return Check(err, "forward", error_msg);
+    }
+    const double waited =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
+            .count();
+    if (waited > kStallSeconds) {
+      gpu_stalled_.store(true, std::memory_order_relaxed);
+      std::fprintf(stderr,
+                   "[gpu-stall] %s pass did not finish in %.0f s; failing the "
+                   "request. The device stays wedged until gufo restarts.\n",
+                   label, waited);
+      AssignError(error_msg, std::string("GPU stall in the ") + label +
+                                 " pass; restart gufo to reset the device");
+      return false;
+    }
+    std::this_thread::yield();
+  }
 }
 
 void Executor::SaveCache(BankCache* cache) const {
