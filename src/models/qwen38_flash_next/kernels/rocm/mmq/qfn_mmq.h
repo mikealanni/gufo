@@ -110,6 +110,12 @@ int qfn_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
                                 int K, hipStream_t stream);
 
+/// The one-to-eight-token Q8_0 GEMV over Loom's 4-row-grouped layout; same
+/// arithmetic and reduction order as qfn_mmq_q8_0_dense_vec_preq.
+int qfn_mmq_q8_0_dense_vec_preq_tiled(const void* W_tiled, const void* X_q8,
+                                      float* out_f32, int M, int N, int K,
+                                      hipStream_t stream);
+
 // Shared-expert gate/up pair from Q4_1 weights: out = silu(gate) * up.
 int qfn_mmq_q4_1_gated_vec_preq(const void* W_up, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
@@ -143,6 +149,10 @@ int qfn_mmq_q5_K_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,
     int M, int K, int n_tokens, int n_experts, int n_expert_used,
     hipStream_t stream);
+
+int qfn_mmq_q6_K_moe_raw(const void* W, const float* X_f32, const int32_t* ids,
+                         float* out, int M, int K, int n_tokens, int n_experts,
+                         int n_expert_used, hipStream_t stream);
 
 int qfn_mmq_iq3_s_moe_raw(
     const void * W, const float * X_f32, const int32_t * ids, float * out,

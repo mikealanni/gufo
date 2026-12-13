@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <type_traits>
+#include <unordered_map>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
@@ -165,6 +167,7 @@ MtpProposal MakeDflashProposal(std::span<const sampling::TokenId> ids,
 }  // namespace
 
 void WarmLoomSidecar();
+void ShareLoomWeights();
 
 Model::~Model() = default;
 
@@ -276,6 +279,11 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
       return nullptr;
     }
     m->mtp_code_weights_ = std::make_unique<MtpWeights>(std::move(*code));
+  }
+  if (const char* share = std::getenv("GUFO_LOOM_SHARE");
+      share != nullptr && *share == '1') {
+    WarmLoomSidecar();
+    ShareLoomWeights();
   }
   m->device_ = rocm::DeviceModel::Upload(
       *m->weights_, *m->reader_, m->mtp_weights_.get(), m->mtp_reader_.get(),
@@ -1140,6 +1148,75 @@ public:
     return {static_cast<const std::uint8_t*>(map_), bytes};
   }
 
+  struct ExportedRoot {
+    int fd{-1};
+    unsigned long long offset{0};
+    unsigned long long total{0};
+    std::unordered_map<std::string, rocm::ExternalWeightRange> ranges;
+  };
+
+  bool ExportRoot(int index, ExportedRoot& out) {
+    std::fprintf(to_child_, "EXPORT %d\n", index);
+    std::fflush(to_child_);
+    char line[1024];
+    int rc = 1;
+    unsigned long long length = 0;
+    if (!std::fgets(line, sizeof line, from_child_) ||
+        std::sscanf(line, "EXPORT %d %llu %llu %llu", &rc, &out.offset, &length,
+                    &out.total) != 4 ||
+        rc != 0) {
+      return false;
+    }
+    char byte = 0;
+    iovec io{&byte, 1};
+    char control[CMSG_SPACE(sizeof(int))] = {};
+    msghdr message{};
+    message.msg_iov = &io;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof control;
+    if (recvmsg(share_socket_, &message, 0) >= 0) {
+      if (const cmsghdr* header = CMSG_FIRSTHDR(&message))
+        std::memcpy(&out.fd, CMSG_DATA(header), sizeof out.fd);
+    }
+    while (std::fgets(line, sizeof line, from_child_)) {
+      if (!std::strncmp(line, "ENDMAP", 6))
+        break;
+      unsigned long long tensor_offset = 0, tensor_length = 0;
+      char name[512];
+      if (std::sscanf(line, "T %llu %llu %511s", &tensor_offset, &tensor_length,
+                      name) == 3)
+        out.ranges[name] = {out.offset + tensor_offset, tensor_length};
+    }
+    return out.fd >= 0;
+  }
+
+  void ShareWeights() {
+    std::scoped_lock lock(mutex_);
+    if (!started_ || share_socket_ < 0)
+      return;
+    constexpr int kFirstRoot = 0;
+    constexpr int kEmbeddingRoot = 4;
+    ExportedRoot main_root;
+    if (!ExportRoot(kFirstRoot, main_root)) {
+      std::fprintf(stderr, "[loom-share] export failed\n");
+      return;
+    }
+    std::string error;
+    if (!rocm::SetExternalWeights(main_root.fd, main_root.total,
+                                  std::move(main_root.ranges), &error)) {
+      std::fprintf(stderr, "[loom-share] import failed: %s\n", error.c_str());
+      return;
+    }
+    ExportedRoot embedding_root;
+    if (ExportRoot(kEmbeddingRoot, embedding_root) &&
+        !rocm::SetExternalSecondRoot(embedding_root.fd, embedding_root.total,
+                                     &error)) {
+      std::fprintf(stderr, "[loom-share] second root import failed: %s\n",
+                   error.c_str());
+    }
+  }
+
   void Warm() {
     constexpr std::size_t kWarmTokens = 4096;
     constexpr std::int32_t kWarmBase = 1000;
@@ -1172,14 +1249,23 @@ private:
     int from_child[2];
     if (pipe(to_child) != 0 || pipe(from_child) != 0)
       return false;
+    const char* share_env = std::getenv("GUFO_LOOM_SHARE");
+    const bool share = share_env != nullptr && *share_env == '1';
+    int share_pair[2] = {-1, -1};
+    if (share && socketpair(AF_UNIX, SOCK_STREAM, 0, share_pair) != 0)
+      return false;
     const pid_t pid = fork();
     if (pid < 0)
       return false;
     if (pid == 0) {
       dup2(to_child[0], 0);
       dup2(from_child[1], 1);
+      if (share) {
+        dup2(share_pair[1], 3);
+        setenv("LOOM_EXPORT_WEIGHTS", "1", 1);
+      }
       constexpr int kMaxInheritedFd = 4096;
-      for (int fd = 3; fd < kMaxInheritedFd; ++fd)
+      for (int fd = share ? 4 : 3; fd < kMaxInheritedFd; ++fd)
         close(fd);
       setenv("LOOM_SHM", image_path_.c_str(), 1);
       setenv("LOOM_RESROW", "1", 1);
@@ -1189,6 +1275,10 @@ private:
     }
     close(to_child[0]);
     close(from_child[1]);
+    if (share) {
+      close(share_pair[1]);
+      share_socket_ = share_pair[0];
+    }
     to_child_ = fdopen(to_child[1], "w");
     from_child_ = fdopen(from_child[0], "r");
     char line[512];
@@ -1216,6 +1306,7 @@ private:
   FILE* to_child_{nullptr};
   FILE* from_child_{nullptr};
   void* map_{nullptr};
+  int share_socket_{-1};
   std::size_t capacity_{0};
 };
 
@@ -1224,6 +1315,11 @@ private:
 void WarmLoomSidecar() {
   if (LoomSidecar::Get().Configured())
     LoomSidecar::Get().Warm();
+}
+
+void ShareLoomWeights() {
+  if (LoomSidecar::Get().Configured())
+    LoomSidecar::Get().ShareWeights();
 }
 
 bool Session::LoomConfigured() {

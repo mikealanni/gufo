@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "src/core/hip/weight_upload.hpp"
@@ -19,6 +20,20 @@
 
 namespace gufo::models::qwen38_flash_next::rocm {
 namespace {
+
+struct ExternalState {
+  std::uint8_t* base{nullptr};
+  std::unordered_map<std::string, ExternalWeightRange> ranges;
+  std::size_t tensors{0};
+  std::size_t bytes{0};
+  std::uint8_t* second_base{nullptr};
+  std::uint64_t second_total{0};
+};
+
+ExternalState& External() {
+  static ExternalState state;
+  return state;
+}
 
 /// The quantized GEMM tier reads whole 256-element k-iterations, so a row
 /// whose length is only a multiple of 32 over-reads into the next row and,
@@ -73,6 +88,25 @@ bool WholeNpuEnabled() {
   return enabled;
 }
 
+/// GGUF rows of a Loom-tiled Q8_0 tensor for a load-time reader. The rewrite
+/// is stream-ordered on the default stream; the caller frees `temps` after its
+/// next synchronize.
+const void* UntiledForNpu(const DeviceTensor& t, std::vector<void*>& temps) {
+  if (!t.tiled4) {
+    return t.data;
+  }
+  void* temp = nullptr;
+  const std::size_t bytes = std::size_t{t.rows} * (t.cols / 32) * 34;
+  if (hipMalloc(&temp, bytes) != hipSuccess ||
+      !DetileQ8_0(t.data, temp, t.rows, t.cols, nullptr)) {
+    std::fprintf(stderr, "Loom Q8_0 tile rewrite failed for NPU staging\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  temps.push_back(temp);
+  return temp;
+}
+
 struct Uploader {
   hip::WeightUpload& stager;
   std::vector<Conversion>& conversions;
@@ -81,6 +115,7 @@ struct Uploader {
   std::size_t& max_half_cols;
   std::size_t& max_q8_cols;
   std::size_t& max_dequant_elems;
+  std::size_t& max_tiled_bytes;
   std::string* error;
   bool ok{true};
   std::uint32_t shard_base{0};
@@ -142,12 +177,208 @@ struct Uploader {
     }
   }
 
+  /// Binds a routed-expert tensor to the shared weight image when the image
+  /// holds the same bytes as the GGUF (checked on 16 sampled 4 KiB ranges).
+  bool TryExternal(const TensorRef& t, DeviceTensor& d) {
+    const std::size_t size = t.SizeBytes();
+    constexpr std::size_t kMinSharedBytes = 256 * 1024;
+    const bool experts = t.name.find("_exps.") != std::string_view::npos;
+    if (shard_base == 0 && External().base != nullptr &&
+        (experts || size >= kMinSharedBytes)) {
+      const auto it = External().ranges.find(std::string(t.name));
+      bool identical = it != External().ranges.end() &&
+                       it->second.length == size && t.data != nullptr;
+      if (identical) {
+        constexpr std::size_t kProbeBytes = 4096;
+        constexpr std::size_t kProbes = 16;
+        constexpr std::size_t kFullChunkBytes = 16 * 1024 * 1024;
+        std::vector<std::uint8_t> probe(experts ? kProbeBytes
+                                                : kFullChunkBytes);
+        for (std::size_t at = 0; !experts && at < size && identical;
+             at += kFullChunkBytes) {
+          const std::size_t n = std::min(kFullChunkBytes, size - at);
+          identical =
+              hipMemcpy(probe.data(), External().base + it->second.offset + at,
+                        n, hipMemcpyDeviceToHost) == hipSuccess &&
+              std::memcmp(probe.data(),
+                          static_cast<const std::uint8_t*>(t.data) + at,
+                          n) == 0;
+        }
+        for (std::size_t i = 0; experts && i < kProbes && identical; ++i) {
+          const std::size_t at = size <= kProbeBytes
+                                     ? 0
+                                     : (size - kProbeBytes) * i / (kProbes - 1);
+          const std::size_t n = std::min(kProbeBytes, size);
+          identical =
+              hipMemcpy(probe.data(), External().base + it->second.offset + at,
+                        n, hipMemcpyDeviceToHost) == hipSuccess &&
+              std::memcmp(probe.data(),
+                          static_cast<const std::uint8_t*>(t.data) + at,
+                          n) == 0;
+        }
+      }
+      if (identical) {
+        d.data = External().base + it->second.offset;
+        d.type = t.type;
+        d.cols = static_cast<std::uint32_t>(t.cols);
+        d.rows = static_cast<std::uint32_t>(t.rows);
+        d.experts = static_cast<std::uint32_t>(t.experts);
+        External().tensors += 1;
+        External().bytes += size;
+        CheckExtent(d, t.name, size, t.type);
+        return true;
+      }
+    }
+    return TrySecond(t, d) || TryTiled(t, d);
+  }
+
+  static void TileGroup(const std::uint8_t* rows4, std::size_t kblocks,
+                        std::uint8_t* out) {
+    constexpr std::size_t kBlockBytes = 34;
+    constexpr std::size_t kScaleBytes = 2;
+    constexpr std::size_t kCodeBytes = 32;
+    constexpr std::size_t kGroupRows = 4;
+    const std::size_t codes = kGroupRows * kScaleBytes * kblocks;
+    for (std::size_t r = 0; r < kGroupRows; ++r) {
+      const std::uint8_t* row = rows4 + r * kblocks * kBlockBytes;
+      for (std::size_t kb = 0; kb < kblocks; ++kb) {
+        const std::size_t lane = kb * kGroupRows + r;
+        std::memcpy(out + lane * kScaleBytes, row + kb * kBlockBytes,
+                    kScaleBytes);
+        std::memcpy(out + codes + lane * kCodeBytes,
+                    row + kb * kBlockBytes + kScaleBytes, kCodeBytes);
+      }
+    }
+  }
+
+  /// Binds a Q8_0 projection to Loom's 4-row-grouped copy of it, checked
+  /// against the GGUF rows group by group.
+  bool TryTiled(const TensorRef& t, DeviceTensor& d) {
+    constexpr std::size_t kBlockBytes = 34;
+    constexpr std::size_t kGroupRows = 4;
+    constexpr std::size_t kAlign = 16;
+    constexpr std::size_t kChunkBytes = 16 * 1024 * 1024;
+    constexpr std::string_view kSuffixes[] = {"ssm_out.weight",
+                                              "attn_qkv_gate.weight"};
+    const std::size_t size = t.SizeBytes();
+    if (shard_base != 0 || External().base == nullptr || t.empty() ||
+        t.type != core::GgmlType::kQ8_0 || t.experts != 1 ||
+        t.data == nullptr || t.rows % kGroupRows != 0 || t.cols % 64 != 0) {
+      return false;
+    }
+    const bool wanted = std::any_of(
+        std::begin(kSuffixes), std::end(kSuffixes), [&](std::string_view s) {
+          return t.name.size() >= s.size() &&
+                 t.name.substr(t.name.size() - s.size()) == s;
+        });
+    if (!wanted) {
+      return false;
+    }
+    const auto it = External().ranges.find(std::string(t.name));
+    if (it == External().ranges.end() || it->second.length != size ||
+        it->second.offset % kAlign != 0) {
+      return false;
+    }
+    const std::size_t kblocks = t.cols / 32;
+    const std::size_t group_bytes = kGroupRows * kblocks * kBlockBytes;
+    const std::size_t groups = t.rows / kGroupRows;
+    const std::size_t per_chunk =
+        std::max<std::size_t>(1, kChunkBytes / group_bytes);
+    const auto* host = static_cast<const std::uint8_t*>(t.data);
+    std::vector<std::uint8_t> device(per_chunk * group_bytes);
+    std::vector<std::uint8_t> expected(group_bytes);
+    for (std::size_t g0 = 0; g0 < groups; g0 += per_chunk) {
+      const std::size_t n = std::min(per_chunk, groups - g0);
+      if (hipMemcpy(device.data(),
+                    External().base + it->second.offset + g0 * group_bytes,
+                    n * group_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+        return false;
+      }
+      for (std::size_t g = 0; g < n; ++g) {
+        TileGroup(host + (g0 + g) * group_bytes, kblocks, expected.data());
+        if (std::memcmp(device.data() + g * group_bytes, expected.data(),
+                        group_bytes) != 0) {
+          return false;
+        }
+      }
+    }
+    d.data = External().base + it->second.offset;
+    d.type = t.type;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = 1;
+    d.tiled4 = true;
+    External().tensors += 1;
+    External().bytes += size;
+    max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    max_tiled_bytes = std::max<std::size_t>(max_tiled_bytes, size);
+    return true;
+  }
+
+  /// Binds a tensor that Loom keeps untouched in its separate embedding root:
+  /// located by its first bytes, then verified over its whole length.
+  bool TrySecond(const TensorRef& t, DeviceTensor& d) {
+    constexpr std::size_t kMinSharedBytes = 256 * 1024;
+    constexpr std::size_t kPrefixBytes = 64;
+    constexpr std::size_t kChunkBytes = 64 * 1024 * 1024;
+    const std::size_t size = t.SizeBytes();
+    const bool eligible =
+        t.name == "token_embd.weight" || t.name.substr(0, 6) == "blk.0.";
+    if (shard_base != 0 || External().second_base == nullptr || !eligible ||
+        size < kMinSharedBytes || t.data == nullptr) {
+      return false;
+    }
+    const auto* host = static_cast<const std::uint8_t*>(t.data);
+    const std::uint64_t total = External().second_total;
+    std::vector<std::uint8_t> chunk(kChunkBytes + kPrefixBytes);
+    std::uint64_t found = total;
+    for (std::uint64_t at = 0; at < total && found == total;
+         at += kChunkBytes) {
+      const std::size_t n = static_cast<std::size_t>(
+          std::min<std::uint64_t>(kChunkBytes + kPrefixBytes, total - at));
+      if (n < kPrefixBytes ||
+          hipMemcpy(chunk.data(), External().second_base + at, n,
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        break;
+      }
+      const void* hit = memmem(chunk.data(), n, host, kPrefixBytes);
+      if (hit != nullptr) {
+        found = at + static_cast<std::uint64_t>(
+                         static_cast<const std::uint8_t*>(hit) - chunk.data());
+      }
+    }
+    if (found == total || found + size > total) {
+      return false;
+    }
+    std::vector<std::uint8_t> probe(16 * 1024 * 1024);
+    for (std::size_t at = 0; at < size; at += probe.size()) {
+      const std::size_t n = std::min(probe.size(), size - at);
+      if (hipMemcpy(probe.data(), External().second_base + found + at, n,
+                    hipMemcpyDeviceToHost) != hipSuccess ||
+          std::memcmp(probe.data(), host + at, n) != 0) {
+        return false;
+      }
+    }
+    d.data = External().second_base + found;
+    d.type = t.type;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    External().tensors += 1;
+    External().bytes += size;
+    CheckExtent(d, t.name, size, t.type);
+    return true;
+  }
+
   DeviceTensor Copy(const TensorRef& t) {
     DeviceTensor d;
     if (t.empty() || !ok) {
       return d;
     }
     const std::size_t size = t.SizeBytes();
+    if (TryExternal(t, d)) {
+      return d;
+    }
     void* ptr = nullptr;
     if (hipMalloc(&ptr, size + kTailMargin) != hipSuccess) {
       Fail("hipMalloc failed for " + std::string(t.name) + " (" +
@@ -235,6 +466,9 @@ struct Uploader {
       return Copy(t);
     }
     DeviceTensor d;
+    if (TryExternal(t, d)) {
+      return d;
+    }
     const std::size_t src_size = t.SizeBytes();
     const std::size_t elements = t.cols * t.rows * t.experts;
     const std::size_t dst_size = elements / 32 * 34;
@@ -265,8 +499,9 @@ struct Uploader {
       return d;
     }
     (void)hipFree(src);
-    (void)GuardedMemsetAsync(GUFO_SITE, static_cast<std::uint8_t*>(dst) + dst_size,
-                             0, kTailMargin, nullptr);
+    (void)GuardedMemsetAsync(GUFO_SITE,
+                             static_cast<std::uint8_t*>(dst) + dst_size, 0,
+                             kTailMargin, nullptr);
     d.data = dst;
     d.type = core::GgmlType::kQ8_0;
     d.cols = static_cast<std::uint32_t>(t.cols);
@@ -342,6 +577,22 @@ struct Uploader {
     DeviceTensor d;
     if (!ok) {
       return d;
+    }
+    // Row views of one fused tensor that are adjacent in the file stack to
+    // the whole tensor, which Loom keeps as one tiled matrix.
+    if (parts.size() == 2 && (*parts.begin())->type == core::GgmlType::kQ8_0) {
+      const TensorRef& first = **parts.begin();
+      const TensorRef& second = **(parts.begin() + 1);
+      if (!first.empty() && !second.empty() && first.name == second.name &&
+          first.type == second.type && first.cols == second.cols &&
+          static_cast<const std::uint8_t*>(first.data) + first.SizeBytes() ==
+              second.data) {
+        TensorRef whole = first;
+        whole.rows = first.rows + second.rows;
+        if (TryTiled(whole, d)) {
+          return d;
+        }
+      }
     }
     std::size_t rows = 0;
     std::size_t size = 0;
@@ -678,9 +929,15 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     return nullptr;
   }
   std::vector<Conversion> conversions;
-  Uploader up{
-      *stager,           conversions,     m->allocations_,       m->bytes_,
-      m->max_half_cols_, m->max_q8_cols_, m->max_dequant_elems_, error_msg};
+  Uploader up{*stager,
+              conversions,
+              m->allocations_,
+              m->bytes_,
+              m->max_half_cols_,
+              m->max_q8_cols_,
+              m->max_dequant_elems_,
+              m->max_tiled_bytes_,
+              error_msg};
   m->token_embd_ = up.Copy(w.token_embd);
   m->output_ =
       w.output.data == w.token_embd.data ? m->token_embd_ : up.Copy(w.output);
@@ -745,6 +1002,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const auto dec_type = q4_on ? core::GgmlType::kQ4_1 : core::GgmlType::kQ5_1;
     constexpr std::size_t kMinElements = std::size_t{2560} * 6144;
     std::size_t copied = 0;
+    std::vector<void*> untiled_temps;
     const auto add = [&](DeviceTensor& t, std::size_t min_elements) {
       if (t.type != core::GgmlType::kQ8_0 || t.data == nullptr ||
           t.cols % 32 != 0 || std::size_t{t.rows} * t.cols < min_elements) {
@@ -760,9 +1018,21 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
                        blocks * blk_bytes + kTailMargin);
       m->bytes_ += blocks * blk_bytes + kTailMargin;
       copied += blocks * blk_bytes;
+      const void* source = t.data;
+      if (t.tiled4) {
+        void* temp = nullptr;
+        if (hipMalloc(&temp, blocks * 34) != hipSuccess) {
+          return;
+        }
+        untiled_temps.push_back(temp);
+        if (!DetileQ8_0(t.data, temp, t.rows, t.cols, nullptr)) {
+          return;
+        }
+        source = temp;
+      }
       const bool done = q4_on
-                            ? RequantQ8_0ToQ4_1(t.data, copy, blocks, nullptr)
-                            : RequantQ8_0ToQ5_1(t.data, copy, blocks, nullptr);
+                            ? RequantQ8_0ToQ4_1(source, copy, blocks, nullptr)
+                            : RequantQ8_0ToQ5_1(source, copy, blocks, nullptr);
       if (done) {
         t.decode_data = copy;
         t.decode_type = dec_type;
@@ -803,7 +1073,11 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         }
       }
     }
-    if (hipDeviceSynchronize() != hipSuccess) {
+    const hipError_t decode_status = hipDeviceSynchronize();
+    for (void* temp : untiled_temps) {
+      (void)hipFree(temp);
+    }
+    if (decode_status != hipSuccess) {
       if (error_msg != nullptr) {
         *error_msg = "decode weight conversion failed";
       }
@@ -812,6 +1086,12 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
     std::fprintf(stderr, "decode %s copies: %.2f GiB\n",
                  q4_on ? "Q4_1" : "Q5_1",
                  static_cast<double>(copied) / (1024.0 * 1024.0 * 1024.0));
+  }
+  if (External().base != nullptr) {
+    std::fprintf(
+        stderr, "[loom-share] %zu tensors, %.2f GiB shared\n",
+        External().tensors,
+        static_cast<double>(External().bytes) / (1024.0 * 1024.0 * 1024.0));
   }
 #ifdef GUFO_NPU
   // GUFO_NPU_DIR names a directory holding the NPU kernel pair
@@ -849,12 +1129,14 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
           continue;
         }
         std::vector<int> ids;
+        std::vector<void*> untiled_temps;
+        const void* ssm_in_rows = UntiledForNpu(l.ssm_in, untiled_temps);
         for (std::uint32_t i = 0; i < kSlices; ++i) {
           const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
           if (id < 0) {
             break;
           }
-          NpuEncodeWeights(l.ssm_in.data, l.ssm_in.cols, kZRow0 + i * npu->n(),
+          NpuEncodeWeights(ssm_in_rows, l.ssm_in.cols, kZRow0 + i * npu->n(),
                            npu->n(), npu->k(), 0, npu->k(), npu->Device(id),
                            nullptr);
           ids.push_back(id);
@@ -862,6 +1144,9 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
         }
         if (hipDeviceSynchronize() != hipSuccess) {
           ids.clear();
+        }
+        for (void* temp : untiled_temps) {
+          (void)hipFree(temp);
         }
         for (int id : ids) {
           npu->FinalizeWeights(id);
@@ -967,11 +1252,13 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
               l.ssm_in.cols == npu->k()) {
             const std::uint32_t slices = l.ssm_in.rows / npu->n();
             std::vector<int> ids;
+            std::vector<void*> untiled_temps;
+            const void* ssm_in_rows = UntiledForNpu(l.ssm_in, untiled_temps);
             for (std::uint32_t i = 0; i < slices; ++i) {
               const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
               if (id < 0)
                 break;
-              NpuEncodeWeights(l.ssm_in.data, l.ssm_in.cols,
+              NpuEncodeWeights(ssm_in_rows, l.ssm_in.cols,
                                static_cast<std::uint32_t>(i) * npu->n(),
                                npu->n(), npu->k(), 0, npu->k(), npu->Device(id),
                                nullptr);
@@ -980,6 +1267,8 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
             }
             if (hipDeviceSynchronize() != hipSuccess)
               ids.clear();
+            for (void* temp : untiled_temps)
+              (void)hipFree(temp);
             for (int id : ids)
               npu->FinalizeWeights(id);
             if (ids.size() == slices) {
@@ -1034,6 +1323,62 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(
   }
 #endif
   return m;
+}
+
+bool SetExternalWeights(
+    int dmabuf_fd, std::uint64_t total_bytes,
+    std::unordered_map<std::string, ExternalWeightRange> ranges,
+    std::string* error) {
+  hipExternalMemoryHandleDesc handle{};
+  handle.type = hipExternalMemoryHandleTypeOpaqueFd;
+  handle.handle.fd = dmabuf_fd;
+  handle.size = total_bytes;
+  hipExternalMemory_t memory{};
+  hipError_t status = hipImportExternalMemory(&memory, &handle);
+  void* mapped = nullptr;
+  if (status == hipSuccess) {
+    hipExternalMemoryBufferDesc buffer{};
+    buffer.offset = 0;
+    buffer.size = total_bytes;
+    status = hipExternalMemoryGetMappedBuffer(&mapped, memory, &buffer);
+  }
+  if (status != hipSuccess) {
+    if (error != nullptr) {
+      *error = std::string("external weight import failed: ") +
+               hipGetErrorString(status);
+    }
+    return false;
+  }
+  External().base = static_cast<std::uint8_t*>(mapped);
+  External().ranges = std::move(ranges);
+  return true;
+}
+
+bool SetExternalSecondRoot(int dmabuf_fd, std::uint64_t total_bytes,
+                           std::string* error) {
+  hipExternalMemoryHandleDesc handle{};
+  handle.type = hipExternalMemoryHandleTypeOpaqueFd;
+  handle.handle.fd = dmabuf_fd;
+  handle.size = total_bytes;
+  hipExternalMemory_t memory{};
+  hipError_t status = hipImportExternalMemory(&memory, &handle);
+  void* mapped = nullptr;
+  if (status == hipSuccess) {
+    hipExternalMemoryBufferDesc buffer{};
+    buffer.offset = 0;
+    buffer.size = total_bytes;
+    status = hipExternalMemoryGetMappedBuffer(&mapped, memory, &buffer);
+  }
+  if (status != hipSuccess) {
+    if (error != nullptr) {
+      *error = std::string("second root import failed: ") +
+               hipGetErrorString(status);
+    }
+    return false;
+  }
+  External().second_base = static_cast<std::uint8_t*>(mapped);
+  External().second_total = total_bytes;
+  return true;
 }
 
 }  // namespace gufo::models::qwen38_flash_next::rocm

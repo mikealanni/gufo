@@ -501,6 +501,10 @@ bool RequantQ8_0ToQ5_1(const void* src, void* dst, std::size_t blocks,
 /// Re-encodes `blocks` Q8_0 blocks as Q4_1 (20 bytes each) for the decode GEMV.
 bool RequantQ8_0ToQ4_1(const void* src, void* dst, std::size_t blocks,
                        hipStream_t stream);
+/// Rewrites Loom's 4-row-grouped Q8_0 layout (per group: all F16 scales
+/// k-major, then all codes) as GGUF Q8_0 rows. `rows` is a multiple of 4.
+bool DetileQ8_0(const void* tiled, void* dst, std::uint32_t rows,
+                std::uint32_t cols, hipStream_t stream);
 /// BF16 weight rows [m][k] times BF16 activation rows [batch][k] with one
 /// F32 K16 chain per output. Token t's chain starts ((t / 32) % 4) * 128
 /// elements into K and wraps: hipBLASLt's MT32x32x64 order (BlasLt::Gemm).

@@ -22,6 +22,9 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                             const block_q8_1* input, float* output,
                             int k, int rows, int tokens, int input_stride,
                             hipStream_t stream);
+void mul_mat_vec_q8_tiled_dispatch(const void* weights, const block_q8_1* input,
+                                   float* output, int k, int rows, int tokens,
+                                   int input_stride, hipStream_t stream);
 // Shared-expert gate/up pair from Q4_1 weights (defined in mmvq.hip.cpp).
 void mul_mat_vec_q4_1_gated_dispatch(const void* weights, const void* gate,
                                      const block_q8_1* input, float* output,

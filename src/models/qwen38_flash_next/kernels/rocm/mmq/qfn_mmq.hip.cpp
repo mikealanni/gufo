@@ -736,6 +736,15 @@ extern "C" int qfn_mmq_q5_K_moe_raw(
                                              nullptr, nullptr);
 }
 
+extern "C" int qfn_mmq_q6_K_moe_raw(const void* W, const float* X,
+                                    const int32_t* ids, float* out, int M,
+                                    int K, int n_tokens, int n_experts,
+                                    int n_expert_used, hipStream_t stream) {
+  return qfn_mmq_moe_impl<GGML_TYPE_Q6_K>(
+      "qfn_mmq_q6_K_moe_raw", W, X, ids, out, M, K, n_tokens, n_experts,
+      n_expert_used, stream, nullptr, nullptr);
+}
+
 extern "C" int qfn_mmq_iq3_s_moe_raw(
         const void * W, const float * X, const int32_t * ids, float * out,
         int M, int K, int n_tokens, int n_experts, int n_expert_used,
@@ -1007,6 +1016,23 @@ extern "C" int qfn_mmq_q8_0_dense_vec_preq(const void* W, const void* W_gate,
                           out_f32, K, M, N, input_stride, stream);
   return hipGetLastError() == hipSuccess ? 0 : -3;
 }
+extern "C" int qfn_mmq_q8_0_dense_vec_preq_tiled(const void* W,
+                                                 const void* X_q8,
+                                                 float* out_f32, int M, int N,
+                                                 int K, hipStream_t stream) {
+  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 8 || K <= 0 ||
+      K % 64 != 0 || M % 4 != 0) {
+    fprintf(stderr,
+            "qfn_mmq_q8_0_dense_vec_preq_tiled: bad arguments M=%d N=%d K=%d\n",
+            M, N, K);
+    return -1;
+  }
+  const int input_stride = GGML_PAD(K, MATRIX_ROW_PADDING) / QK8_1;
+  mul_mat_vec_q8_tiled_dispatch(W, static_cast<const block_q8_1*>(X_q8),
+                                out_f32, K, M, N, input_stride, stream);
+  return hipGetLastError() == hipSuccess ? 0 : -3;
+}
+
 namespace {
 
 template <ggml_type type>
