@@ -6893,8 +6893,10 @@ bool Executor::PrepareLoomGpuImport(const Session& session,
   h.position = position;
   h.blocks = position / h.compress_ratio;
   h.ngram_prev = {tokens[position - 1], tokens[position - 2]};
-  if (session.mtp_head_)
+  if (session.mtp_head_) {
     h.mtp_position = position;
+    h.mtp_blocks = h.blocks;
+  }
   const auto bytes =
       WalkSnapshot(h, nullptr,
                    [](void*, std::uint64_t, std::uint64_t, const char*,

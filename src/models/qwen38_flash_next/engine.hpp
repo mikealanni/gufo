@@ -275,6 +275,7 @@ public:
                                      bool* has_logits = nullptr);
   /// Whether the Loom prefill sidecar is configured.
   [[nodiscard]] static bool LoomConfigured();
+  [[nodiscard]] static std::size_t LoomWholePromptTokens();
   /// Routes long prompts through the Loom sidecar (default) or the engine.
   static void SetLoomRouting(bool enabled);
 

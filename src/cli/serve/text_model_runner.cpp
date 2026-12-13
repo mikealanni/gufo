@@ -1426,6 +1426,12 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
         "text runner prefill budget must be at least one token");
   }
 
+  const bool whole_prompt =
+      impl_->prefill_offset == 0 &&
+      impl_->prompt.size() <= impl_->runner->WholePromptPrefillTokens();
+  if (whole_prompt)
+    max_input_tokens = impl_->prompt.size();
+
   // Stop exactly on the next shared-prefix boundary so it can be persisted.
   // Direct callers join any capture before mutating its borrowed state.
   impl_->CapturePromptSnapshot();
@@ -1434,20 +1440,20 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
          impl_->boundaries.front() <= impl_->prefill_offset) {
     impl_->boundaries.erase(impl_->boundaries.begin());
   }
-  if (!impl_->boundaries.empty()) {
+  if (!whole_prompt && !impl_->boundaries.empty()) {
     max_input_tokens = std::min(
         max_input_tokens, impl_->boundaries.front() - impl_->prefill_offset);
   }
   while (!impl_->checkpoints.empty() &&
          impl_->checkpoints.front() <= impl_->prefill_offset)
     impl_->checkpoints.erase(impl_->checkpoints.begin());
-  if (!impl_->checkpoints.empty())
+  if (!whole_prompt && !impl_->checkpoints.empty())
     max_input_tokens = std::min(
         max_input_tokens, impl_->checkpoints.front() - impl_->prefill_offset);
 
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease.state());
   bool in_pass = false;
-  if (!impl_->prompt_snapshot_attempted &&
+  if (!whole_prompt && !impl_->prompt_snapshot_attempted &&
       impl_->prefill_offset < snapshot_position &&
       snapshot_position < impl_->prompt.size() &&
       impl_->runner->Descriptor().capabilities.in_pass_checkpoint) {
@@ -1468,7 +1474,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
       }
     }
   }
-  if (!in_pass && impl_->prefill_offset < snapshot_position)
+  if (!whole_prompt && !in_pass && impl_->prefill_offset < snapshot_position)
     max_input_tokens =
         std::min(max_input_tokens, snapshot_position - impl_->prefill_offset);
 
@@ -1476,12 +1482,13 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   impl_->state_reusable = false;
   // Complete the model frontier at the cache boundary, including logits and
   // draft catch-up. Its snapshot can then be restored independently.
-  auto frontier = !in_pass && impl_->prefill_offset < snapshot_position
-                      ? snapshot_position
-                      : impl_->prompt.size();
-  if (!impl_->checkpoints.empty())
+  auto frontier =
+      !whole_prompt && !in_pass && impl_->prefill_offset < snapshot_position
+          ? snapshot_position
+          : impl_->prompt.size();
+  if (!whole_prompt && !impl_->checkpoints.empty())
     frontier = std::min(frontier, impl_->checkpoints.front());
-  if (!impl_->boundaries.empty())
+  if (!whole_prompt && !impl_->boundaries.empty())
     frontier = std::min(frontier, impl_->boundaries.front());
   const auto model_prompt =
       std::span<const TextRunnerToken>(impl_->prompt).first(frontier);
