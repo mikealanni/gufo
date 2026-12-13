@@ -1111,6 +1111,9 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
 
 namespace {
 
+constexpr const char* kLoomPreset = "vision-mtp-256k";
+constexpr const char* kLoomContext = "262144";
+
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
 /// process owns Loom's device context and exports prompt state through a
 /// persistent shared-memory image.
@@ -1272,6 +1275,8 @@ private:
         close(fd);
       setenv("LOOM_SHM", image_path_.c_str(), 1);
       setenv("LOOM_RESROW", "1", 1);
+      setenv("LOOM_PRESET", kLoomPreset, 0);
+      setenv("LOOM_CTX", kLoomContext, 0);
       execl(helper_.c_str(), helper_.c_str(), lib_.c_str(), package_.c_str(),
             "serve", static_cast<char*>(nullptr));
       _exit(127);
@@ -1397,10 +1402,8 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
   const std::size_t kLoomMinTail =
       MtpEnabled() ? kLoomDraftTail : kLoomPlainTail;
   const bool loom_whole = !MtpEnabled() && !(dflash_ && dflash_->executor);
-  constexpr std::size_t kLoomMaxPrompt = 24576;
-  constexpr std::size_t kLoomMinPrompt = 4096;
-  if (common == 0 && tokens_.empty() && prompt.size() >= kLoomMinPrompt &&
-      prompt.size() <= kLoomMaxPrompt && LoomSidecar::Get().Enabled()) {
+  if (common == 0 && tokens_.empty() && prompt.size() > kLoomMinTail &&
+      LoomSidecar::Get().Enabled()) {
     const std::size_t prefix =
         loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
     const auto loom_start = std::chrono::steady_clock::now();
