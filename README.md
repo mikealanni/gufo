@@ -126,25 +126,35 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 ### Qwen4-35B-A3B
 
-| Prefill, tok/s (GPU + NPU + Loom sidecar) | |
+| Prefill, tok/s (GPU + NPU + Loom sidecar, best of repeated runs) | |
 | --- | --- |
-| `-p 8192` | **5,070** |
-| `-p 16384` | **4,850** |
-| 8192 after 64k | **3,398** |
-| 8192 after 128k | **3,122** |
+| `-p 4096` | **4,464** |
+| `-p 8192` | **5,027** |
+| `-p 16384` | **4,753** |
+| 8192 after 64k | **3,407** |
+| 8192 after 128k | **3,167** |
+
+| Cold prompt through the server, tok/s | |
+| --- | --- |
+| 64k | **4,509** |
+| 128k | **4,455** |
+| 250k | **4,376** |
+| 500k | **4,172** |
 
 The Loom sidecar prefills the prompt with the compiled Loom kernels and hands the state to the engine, which decodes.
 It is on by default for `qwen4-35b` when the package is installed, holds a second copy of the weights (about 33 GB of
-host memory) and takes prompts of 4,096 to 24,576 tokens; shorter and longer prompts use the engine path.
-With MTP on, 64 tail tokens run in the engine and 8192 measures about 4,790.
+host memory) and takes whole prompts up to 524,288 tokens; cache-hit tails of 16,384 tokens or more continue on Loom,
+shorter tails and prompts under 4,096 tokens use the engine path. With speculative decoding on, the image also carries
+the draft head's state, which costs about 4% of prefill and keeps decode at full speed after a Loom prefill.
 
-| Decode by depth, UD-Q4_K_XL, tok/s (`gufo bench`, 256 tokens) | plain | MTP |
+| Decode by depth, UD-Q4_K_XL, tok/s (`gufo bench`, 256 tokens, greedy) | plain | MTP |
 | --- | --- | --- |
-| depth 16k | 59.5 | **146.1** |
-| depth 32k | 59.4 | **151.6** |
-| depth 64k | 58.7 | **148.2** |
+| depth 0 | 62.5 | **171.2** |
+| depth 16k | 60.5 | **154.8** |
+| depth 32k | 60.3 | **155.0** |
+| depth 64k | 59.6 | **150.9** |
 
-MTP uses 4 draft tokens, the default.
+MTP uses 4 draft tokens, the default. Served decode after a Loom prefill reaches 142.8 tok/s at 91.7% acceptance.
 
 HumanEval on UD-Q4_K_XL with the Loom sidecar on: 155/164 with reasoning effort high (12k budget), 154/164 with effort none.
 

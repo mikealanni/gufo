@@ -52,3 +52,9 @@ layers 15 earlier collapses acceptance, so the features are used. Draft limits 2
 and the default of 7 loses 3% to 4% on prose. At the default the drafts accept 1.58 tokens per step on prose and 2.29 on
 code, against 1.55 and 2.35 for the MTP head, but a DFlash2 step costs more, so MTP is faster alone.
 
+
+Loom sidecar (2026-12-14, `gufo bench -n 0`, speculation off, best of repeated single runs): `-p 4096` 4,464, `-p 8192` 5,027,
+`-p 16384` 4,753, 8192 after 64k 3,407, 8192 after 128k 3,167. Cold prompts through the server (whole prompt on Loom):
+8k 4,556, 16k 4,719, 32k 4,522, 64k 4,509, 128k 4,455, 250k 4,376, 500k 4,172.
+Greedy `gufo bench -p 16 -n 256` with MTP, best of repeated runs: depth 0 171.2, 16k 154.8, 32k 155.0, 64k 150.9 tok/s;
+plain 62.5, 60.5, 60.3, 59.6.
