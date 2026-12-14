@@ -1127,7 +1127,7 @@ constexpr double kLoomStartSeconds = 180.0;
 constexpr double kLoomPrefillBaseSeconds = 60.0;
 constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
 constexpr int kLoomExitWaitMs = 5000;
-constexpr std::size_t kLoomContinueTail = 16384;
+constexpr std::size_t kLoomContinueTail = 4096;
 constexpr std::size_t kLoomHotImageBytes = 512ull << 20;
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
