@@ -260,7 +260,7 @@ export function needleFor(segment: string): string {
 }
 
 export const SCRIPT_RE = /(?:(?<=\s)|^)(~?\/[^\s'"<>|;&]+\.(?:py|sh))/g;
-export const HEAVY_CONTENT = /import\s+torch|from\s+torch|\bhipMalloc|\bhipLaunch|libamdhip|\bcuda\b|rocm|(?<!\.)\bgufo\b|llama[._-]?cpp|\bvllm\b|safetensors|from_pretrained|\bcmake\s+--build|\bninja\b|\bmake\s+-j|\/dev\/kfd|\bgguf\b/i;
+export const HEAVY_CONTENT = /import\s+torch|from\s+torch|\bhipMalloc|\bhipLaunch|libamdhip|\bcuda\b|rocm|\bvllm\b|from_pretrained/i;
 const INTERPRETERS = new Set(["python", "python3", "bash", "sh", "zsh", "node"]);
 const SCRIPT_BYTES = 65536;
 
