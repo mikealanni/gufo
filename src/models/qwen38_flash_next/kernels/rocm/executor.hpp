@@ -475,6 +475,7 @@ public:
                                           std::uint64_t* payload_bytes,
                                           std::string* error_msg) const;
   /// Whether a Loom image for `tokens` ends with the last residual row.
+  static void SetLoomDraftLayout(bool draft);
   [[nodiscard]] static bool LoomImageHasRow(std::size_t image_bytes,
                                             std::size_t tokens);
   /// Final-norm and vocabulary logits for one Loom residual row (bf16).
