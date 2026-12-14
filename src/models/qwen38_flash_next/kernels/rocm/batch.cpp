@@ -595,6 +595,12 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
                 stream_);
       return true;
     }
+    if (w.type == core::GgmlType::kQ6_K && rows <= 32) {
+      return qfn_mmq_dense_q(static_cast<int>(w.type), w.data, x, out,
+                             static_cast<int>(w.rows), static_cast<int>(rows),
+                             static_cast<int>(w.cols), stream_) == 0 ||
+             Fail(error, "batched Q6_K projection failed");
+    }
     return Dense(w, x, out, rows, error);
   }
   if (!QuantizeBatch(x, rows, w.cols, error))
