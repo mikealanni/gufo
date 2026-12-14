@@ -131,8 +131,8 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 | `-p 4096` | **4,464** |
 | `-p 8192` | **5,027** |
 | `-p 16384` | **4,753** |
-| 8192 after 64k | **3,407** |
-| 8192 after 128k | **3,167** |
+| 8192 after 64k | **4,333** |
+| 8192 after 128k | **4,029** |
 
 | Cold prompt through the server, tok/s | |
 | --- | --- |
@@ -143,7 +143,7 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 
 The Loom sidecar prefills the prompt with the compiled Loom kernels and hands the state to the engine, which decodes.
 It is on by default for `qwen4-35b` when the package is installed, holds a second copy of the weights (about 33 GB of
-host memory) and takes whole prompts up to 524,288 tokens; cache-hit tails of 16,384 tokens or more continue on Loom,
+host memory) and takes whole prompts up to 524,288 tokens; cache-hit tails of 4,096 tokens or more continue on Loom,
 shorter tails and prompts under 4,096 tokens use the engine path. With speculative decoding on, the image also carries
 the draft head's state, which costs about 4% of prefill and keeps decode at full speed after a Loom prefill.
 
