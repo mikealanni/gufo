@@ -2795,8 +2795,20 @@ public:
     };
   }
 
-  [[nodiscard]] std::size_t WholePromptPrefillTokens() const override {
-    return QwenFlashNextSession::LoomWholePromptTokens();
+  [[nodiscard]] std::size_t WholePromptPrefillTokens(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset) const override {
+    const std::size_t capacity = QwenFlashNextSession::LoomWholePromptTokens();
+    if (capacity == 0)
+      return 0;
+    if (offset == 0)
+      return capacity;
+    const auto& qfn = RequireQwenFlashNextState(state);
+    if (offset != qfn.position())
+      return 0;
+    return qfn.session().LoomContinues(QwenFlashNextEngineTokens(prompt))
+               ? capacity
+               : 0;
   }
 
   [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
@@ -2953,8 +2965,9 @@ public:
                                      : model_->PrefillCapacity();
     std::size_t consumed =
         StepTokens(offset, max_input_tokens, remaining, capacity);
-    if (offset == 0 && remaining <= max_input_tokens &&
-        remaining <= QwenFlashNextSession::LoomWholePromptTokens())
+    if (remaining <= max_input_tokens &&
+        prompt.size() <=
+            WholePromptPrefillTokens(state, prompt, offset))
       consumed = remaining;
     const std::size_t next_position = offset + consumed;
     const auto prefix = QwenFlashNextEngineTokens(prompt.first(next_position));

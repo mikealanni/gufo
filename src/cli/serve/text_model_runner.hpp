@@ -398,10 +398,12 @@ public:
   [[nodiscard]] virtual TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const = 0;
-  /// Largest cold prompt this runner prefills in one step with an external
-  /// engine that ignores the step budget and mid-prompt boundaries; zero when
-  /// it has none ready.
-  [[nodiscard]] virtual std::size_t WholePromptPrefillTokens() const {
+  /// Largest prompt this runner prefills from `offset` in one step with an
+  /// external engine that ignores the step budget and mid-prompt boundaries;
+  /// zero when it has none ready for this state and prompt.
+  [[nodiscard]] virtual std::size_t WholePromptPrefillTokens(
+      const TextRunnerState&, std::span<const TextRunnerToken>,
+      std::size_t) const {
     return 0;
   }
   /// Returns a claim only when this chunk can capture the boundary and keep
