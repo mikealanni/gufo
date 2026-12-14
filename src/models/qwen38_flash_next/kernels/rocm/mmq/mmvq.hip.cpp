@@ -457,6 +457,40 @@ static void dispatch_dense(const void* weights, const block_q8_1* input,
     DENSE_LAUNCH(7)
     DENSE_LAUNCH(8)
 #undef DENSE_LAUNCH
+#define DENSE_WIDE(N)                                                         \
+  case N:                                                                     \
+    if constexpr (type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1) {         \
+      launch_dense<type, N>(weights, input, output, k, rows, input_stride,    \
+                            stream);                                          \
+    } else {                                                                  \
+      GGML_ABORT("invalid dense vector batch width");                         \
+    }                                                                         \
+    break;
+    DENSE_WIDE(9)
+    DENSE_WIDE(10)
+    DENSE_WIDE(11)
+    DENSE_WIDE(12)
+    DENSE_WIDE(13)
+    DENSE_WIDE(14)
+    DENSE_WIDE(15)
+    DENSE_WIDE(16)
+    DENSE_WIDE(17)
+    DENSE_WIDE(18)
+    DENSE_WIDE(19)
+    DENSE_WIDE(20)
+    DENSE_WIDE(21)
+    DENSE_WIDE(22)
+    DENSE_WIDE(23)
+    DENSE_WIDE(24)
+    DENSE_WIDE(25)
+    DENSE_WIDE(26)
+    DENSE_WIDE(27)
+    DENSE_WIDE(28)
+    DENSE_WIDE(29)
+    DENSE_WIDE(30)
+    DENSE_WIDE(31)
+    DENSE_WIDE(32)
+#undef DENSE_WIDE
     default:
       GGML_ABORT("invalid dense vector batch width");
   }

@@ -571,6 +571,23 @@ bool Executor::DenseBatch(const DeviceTensor& w, const float* x, float* out,
   if (rows <= kDecodeRows)
     return Dense(w, x, out, rows, error);
   if (w.decode_data != nullptr) {
+    if ((w.decode_type == core::GgmlType::kQ4_1 ||
+         w.decode_type == core::GgmlType::kQ5_1) &&
+        !(w.rows == 320 && w.cols == 10240)) {
+      const std::uint32_t wide =
+          w.decode_type == core::GgmlType::kQ5_1 ? 32 : 16;
+      for (std::uint32_t r = 0; r < rows; r += wide) {
+        const auto count = std::min(wide, rows - r);
+        if (qfn_mmq_dense_vec(static_cast<int>(w.decode_type), w.decode_data,
+                              x + std::size_t{r} * w.cols,
+                              out + std::size_t{r} * w.rows,
+                              static_cast<int>(w.rows),
+                              static_cast<int>(w.cols),
+                              static_cast<int>(count), stream_) != 0)
+          return Fail(error, "batched decode projection failed");
+      }
+      return true;
+    }
     for (std::uint32_t r = 0; r < rows; r += kDecodeRows) {
       const auto count = std::min(kDecodeRows, rows - r);
       if (!Dense(w, x + std::size_t{r} * w.cols, out + std::size_t{r} * w.rows,

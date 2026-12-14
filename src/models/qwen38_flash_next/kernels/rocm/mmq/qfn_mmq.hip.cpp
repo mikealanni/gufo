@@ -648,7 +648,10 @@ extern "C" int qfn_mmq_dense_vec(int weight_type, const void* W,
     fprintf(stderr, "%s: null pointer\n", tag);
     return -1;
   }
-  if (M <= 0 || K <= 0 || n_tokens <= 0 || n_tokens > MMVQ_MAX_BATCH_SIZE ||
+  const int max_tokens = type == GGML_TYPE_Q4_1 || type == GGML_TYPE_Q5_1
+                             ? 32
+                             : MMVQ_MAX_BATCH_SIZE;
+  if (M <= 0 || K <= 0 || n_tokens <= 0 || n_tokens > max_tokens ||
       K % ggml_blck_size(type) != 0) {
     fprintf(stderr, "%s: bad shape M=%d K=%d ntok=%d\n", tag, M, K, n_tokens);
     return -1;
@@ -966,8 +969,9 @@ extern "C" int qfn_mmq_q4_1_gated_vec_preq(const void* W_up, const void* W_gate,
 extern "C" int qfn_mmq_q4_1_dense_vec_preq(const void* W, const void* X_q8,
                                            float* out_f32, int M, int N, int K,
                                            hipStream_t stream) {
-  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > MMVQ_MAX_BATCH_SIZE ||
-      K <= 0 || K % QK4_1 != 0) {
+  if (!W || !X_q8 || !out_f32 || M <= 0 || N <= 0 || N > 32 ||
+      (N > MMVQ_MAX_BATCH_SIZE && M == 320 && K == 10240) || K <= 0 ||
+      K % QK4_1 != 0) {
     fprintf(stderr,
             "qfn_mmq_q4_1_dense_vec_preq: bad arguments M=%d N=%d K=%d\n", M, N,
             K);
