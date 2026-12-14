@@ -6659,8 +6659,21 @@ std::uint64_t Executor::SnapshotBytes(const Session& session,
 }
 
 namespace {
-constexpr std::uint64_t kLoomFixedBytes = 68647424;
-constexpr std::uint64_t kLoomPageBytes = 1499776;
+constexpr std::uint64_t kLoomFixedBytesPlain = 68607488;
+constexpr std::uint64_t kLoomPageBytesPlain = 1363200;
+constexpr std::uint64_t kLoomFixedBytesDraft = 68647424;
+constexpr std::uint64_t kLoomPageBytesDraft = 1499776;
+std::atomic<bool> g_loom_draft_layout{true};
+std::uint64_t LoomFixedBytes() {
+  return g_loom_draft_layout.load(std::memory_order_relaxed)
+             ? kLoomFixedBytesDraft
+             : kLoomFixedBytesPlain;
+}
+std::uint64_t LoomPageBytes() {
+  return g_loom_draft_layout.load(std::memory_order_relaxed)
+             ? kLoomPageBytesDraft
+             : kLoomPageBytesPlain;
+}
 constexpr std::uint64_t kLoomDraftPlaneOffset = 1363200;
 constexpr std::uint64_t kLoomDraftIndexOffset = 1494272;
 constexpr std::uint64_t kLoomPageTokens = 64;
@@ -6683,10 +6696,14 @@ std::uint16_t LoomHalfBits(float f) {
 }
 }  // namespace
 
+void Executor::SetLoomDraftLayout(bool draft) {
+  g_loom_draft_layout.store(draft, std::memory_order_relaxed);
+}
+
 bool Executor::LoomImageHasRow(std::size_t image_bytes, std::size_t tokens) {
   const std::uint64_t pages = (tokens + kLoomPageTokens - 1) / kLoomPageTokens;
   return image_bytes ==
-         kLoomFixedBytes + pages * kLoomPageBytes + kLoomResidualRowBytes;
+         LoomFixedBytes() + pages * LoomPageBytes() + kLoomResidualRowBytes;
 }
 
 bool Executor::LoomHeadLogits(std::span<const std::uint8_t> row, float* logits,
@@ -6733,7 +6750,7 @@ bool Executor::BuildLoomPayload(const Session& session,
   }
   const std::uint64_t pages =
       (position + kLoomPageTokens - 1) / kLoomPageTokens;
-  const std::uint64_t base_bytes = kLoomFixedBytes + pages * kLoomPageBytes;
+  const std::uint64_t base_bytes = LoomFixedBytes() + pages * LoomPageBytes();
   if (image.size() != base_bytes &&
       image.size() != base_bytes + kLoomResidualRowBytes) {
     AssignError(error_msg, "loom image size does not match its position");
@@ -6788,7 +6805,7 @@ bool Executor::BuildLoomPayload(const Session& session,
             const auto in_page = t % kLoomPageTokens;
             const auto pblk = in_page / 4;
             const auto member = in_page % 4;
-            const auto* plane = img + kLoomFixedBytes + page * kLoomPageBytes +
+            const auto* plane = img + LoomFixedBytes() + page * LoomPageBytes() +
                                 ord * kLoomPlaneBytes;
             for (std::uint32_t head = 0; head < 2; ++head) {
               const auto* blk = plane + (pblk * 2 + head) * 4096;
@@ -6824,7 +6841,7 @@ bool Executor::BuildLoomPayload(const Session& session,
       jobs.emplace_back([=, &h] {
         for (std::uint64_t b = 0; b < h.blocks; ++b) {
           const auto page = b / 16;
-          const auto* src = img + kLoomFixedBytes + page * kLoomPageBytes +
+          const auto* src = img + LoomFixedBytes() + page * LoomPageBytes() +
                             kLoomMainPlanes * kLoomPlaneBytes +
                             ord * kLoomIndexPlaneBytes + (b % 16) * 256;
           for (std::uint32_t c = 0; c < h.indexer_head_dim; ++c)
@@ -6866,7 +6883,7 @@ bool Executor::PrepareLoomGpuImport(const Session& session,
   }
   const std::uint64_t pages =
       (position + kLoomPageTokens - 1) / kLoomPageTokens;
-  const std::uint64_t base_bytes = kLoomFixedBytes + pages * kLoomPageBytes;
+  const std::uint64_t base_bytes = LoomFixedBytes() + pages * LoomPageBytes();
   if (image.size() != base_bytes &&
       image.size() != base_bytes + kLoomResidualRowBytes) {
     AssignError(error_msg, "loom image size does not match its position");
@@ -7283,7 +7300,7 @@ bool Executor::RestoreSnapshot(Session& session,
                 ++loom_linear;
               } else if (w == "K cache" || w == "V cache") {
                 LoomImportKv(loom_img, device, h.kv_row, h.position,
-                             kLoomFixedBytes, kLoomPageBytes, kLoomPlaneBytes,
+                             LoomFixedBytes(), LoomPageBytes(), kLoomPlaneBytes,
                              loom_ordinal, w == "K cache", stream_);
               } else if (w == "indexer keys") {
                 const auto rows = h.position - h.blocks * h.compress_ratio;
@@ -7294,25 +7311,28 @@ bool Executor::RestoreSnapshot(Session& session,
                                   stream_);
               } else if (w == "pooled block keys") {
                 LoomImportPooled(loom_img, device, h.indexer_head_dim, h.blocks,
-                                 kLoomFixedBytes, kLoomPageBytes,
+                                 LoomFixedBytes(), LoomPageBytes(),
                                  kLoomMainPlanes * kLoomPlaneBytes,
                                  loom_ordinal * kLoomIndexPlaneBytes, stream_);
                 ++loom_ordinal;
-              } else if (w == "draft K cache" || w == "draft V cache") {
+              } else if (g_loom_draft_layout.load(std::memory_order_relaxed) &&
+                         (w == "draft K cache" || w == "draft V cache")) {
                 LoomImportKv(loom_img, device, h.kv_row, h.mtp_position,
-                             kLoomFixedBytes + kLoomDraftPlaneOffset,
-                             kLoomPageBytes, kLoomPlaneBytes, 0,
+                             LoomFixedBytes() + kLoomDraftPlaneOffset,
+                             LoomPageBytes(), kLoomPlaneBytes, 0,
                              w == "draft K cache", stream_);
-              } else if (w == "draft indexer keys") {
+              } else if (g_loom_draft_layout.load(std::memory_order_relaxed) &&
+                         w == "draft indexer keys") {
                 const auto rows = h.mtp_position - h.mtp_blocks * h.compress_ratio;
                 LoomImportIndexer(loom_img + kLoomRawTailBase +
                                       loom_ordinal * kLoomRawTailStride,
                                   static_cast<float*>(device),
                                   std::uint64_t{rows} * h.indexer_head_dim,
                                   stream_);
-              } else if (w == "draft pooled keys") {
+              } else if (g_loom_draft_layout.load(std::memory_order_relaxed) &&
+                         w == "draft pooled keys") {
                 LoomImportPooled(loom_img, device, h.indexer_head_dim,
-                                 h.mtp_blocks, kLoomFixedBytes, kLoomPageBytes,
+                                 h.mtp_blocks, LoomFixedBytes(), LoomPageBytes(),
                                  kLoomDraftIndexOffset, 0, stream_);
               } else if (bytes != 0) {
                 (void)hipMemsetAsync(device, 0, bytes, stream_);

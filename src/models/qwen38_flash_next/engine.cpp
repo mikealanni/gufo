@@ -172,6 +172,7 @@ MtpProposal MakeDflashProposal(std::span<const sampling::TokenId> ids,
 
 void WarmLoomSidecar();
 void ShareLoomWeights();
+void SetLoomDraft(bool draft);
 
 bool LoomShareEnabled() {
   const char* share = std::getenv("GUFO_LOOM_SHARE");
@@ -289,6 +290,8 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
     }
     m->mtp_code_weights_ = std::make_unique<MtpWeights>(std::move(*code));
   }
+  SetLoomDraft(!options.mtp_model_path.empty() ||
+               !options.dflash_model_path.empty());
   if (LoomShareEnabled()) {
     WarmLoomSidecar();
     ShareLoomWeights();
@@ -1116,7 +1119,8 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
 
 namespace {
 
-constexpr const char* kLoomPreset = "vision-mtp-512k-d7-pf8k";
+constexpr const char* kLoomPresetDraft = "vision-mtp-512k-d7-pf8k";
+constexpr const char* kLoomPresetPlain = "vision-mtp-512k-pf8k";
 constexpr const char* kLoomContext = "524288";
 constexpr std::size_t kLoomContextTokens = 524288;
 constexpr double kLoomStartSeconds = 180.0;
@@ -1139,6 +1143,7 @@ public:
     return enabled_ && routing_.load(std::memory_order_relaxed);
   }
   [[nodiscard]] bool Configured() const { return enabled_; }
+  void SetDraft(bool draft) { draft_ = draft; }
   [[nodiscard]] std::size_t WholePromptTokens() const {
     return Enabled() && usable_.load(std::memory_order_relaxed)
                ? kLoomContextTokens
@@ -1394,7 +1399,7 @@ private:
         close(fd);
       setenv("LOOM_SHM", image_path_.c_str(), 1);
       setenv("LOOM_RESROW", "1", 1);
-      setenv("LOOM_PRESET", kLoomPreset, 0);
+      setenv("LOOM_PRESET", draft_ ? kLoomPresetDraft : kLoomPresetPlain, 0);
       setenv("LOOM_CTX", kLoomContext, 0);
       execl(helper_.c_str(), helper_.c_str(), lib_.c_str(), package_.c_str(),
             "serve", static_cast<char*>(nullptr));
@@ -1434,6 +1439,7 @@ private:
   std::vector<std::int32_t> resident_;
   std::atomic<bool> enabled_{false};
   std::atomic<bool> usable_{false};
+  bool draft_{true};
   std::atomic<bool> routing_{true};
   bool started_{false};
   std::string helper_, lib_, package_;
@@ -1449,6 +1455,11 @@ private:
 };
 
 }  // namespace
+
+void SetLoomDraft(bool draft) {
+  LoomSidecar::Get().SetDraft(draft);
+  rocm::Executor::SetLoomDraftLayout(draft);
+}
 
 void WarmLoomSidecar() {
   if (LoomSidecar::Get().Configured())
@@ -1574,8 +1585,6 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     const bool imported =
         !image.empty() && ImportLoomImage(image, prompt.first(prefix),
                                           &import_error, &whole_logits);
-    if (!image.empty())
-      ReleaseLoomImage();
     if (imported) {
       if (prefix == prompt.size() && !whole_logits) {
         std::fprintf(stderr,
