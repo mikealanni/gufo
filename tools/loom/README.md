@@ -1,0 +1,25 @@
+# Loom prefill sidecar for Qwen4-35B-A3B
+
+The engine hands whole prompts (4,096 tokens and up, up to 524,288) and cache-hit tails of 4,096 tokens or more to a
+helper process that runs Loom's compiled kernels, and imports the state it writes to `/dev/shm`. If the helper fails or
+stalls the engine prefills the prompt itself.
+
+| File | What it is |
+| --- | --- |
+| `helper.cpp` | The helper (`READY`, `EXPORT`, `PREFILL`, `EXTEND` over stdin/stdout). |
+| `loom-npu.patch` | Changes to the Loom extension's `loom_text_embed.c` and `loom_cache.hpp`: the XDNA device, the NPU exchange and the resident row the helper uses. Applies to the Loom extension at gufo-org/gufo `90660a766`. |
+| `prepare-package.py` | Adds the 256k/512k presets (8192-token chunks, with and without the draft head's state) and the 512k NPU exchange base to an installed package. |
+
+## Build the directory
+
+1. Install the Loom Qwen4 package (`gufo model install loom-fun/<name>`), then run
+   `tools/loom/prepare-package.py <package dir>`.
+2. Build the Loom runtime from the upstream extension with `loom-npu.patch` applied; it produces `libloom_text_embed.so`.
+3. Build the helper:
+   `g++ -O2 -std=c++17 -I<upstream>/src/models/loom tools/loom/helper.cpp -ldl -o gufo-loom-helper`
+4. Put `gufo-loom-helper`, `libloom_text_embed.so` and `package/` in `~/.local/share/gufo/loom/qwen4`. With the NPU
+   also add `g.elf`, `all2_bfp.bin` and `shexp_bfp.bin`; they come from the NPU kernel build and are not in this repo.
+
+`scripts/run-gufo.sh qwen4-35b` and `scripts/docker-run.sh qwen4-35b` pick the directory up. Loom prefill is off below
+100 GB of RAM; `GUFO_LOOM=0` turns it off and `GUFO_LOOM=1` forces it. The NPU exchange base is tied to the context:
+the preset is `vision-mtp-512k-pf8k` (or `-d7-pf8k` with speculative decoding), so run `-c` at 524,288 or less.

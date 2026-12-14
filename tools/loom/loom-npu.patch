@@ -1,0 +1,488 @@
+diff --git a/src/models/loom/embed/loom_text_embed.c b/src/models/loom/embed/loom_text_embed.c
+index 024a1827e..a165018e8 100644
+--- a/src/models/loom/embed/loom_text_embed.c
++++ b/src/models/loom/embed/loom_text_embed.c
+@@ -17,6 +17,8 @@
+ #include <sys/resource.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <pthread.h>
++#include <time.h>
+ #endif
+ 
+ #include "iree/base/api.h"
+@@ -141,6 +143,7 @@ struct loom_text_embed_t {
+   // Maximum distinct rows in one epoch (the model's submission budget).
+   iree_host_size_t span_capacity;
+   iree_host_size_t prefill_capacity;
++  uint32_t last_residual_row;
+   uint32_t rows;
+   uint32_t draft_depth;
+   uint64_t request_serial;
+@@ -234,6 +237,9 @@ static void loom_text_embed_raise_memlock(void) {
+ #endif
+ }
+ 
++loom_runtime_pool_t* loom_npu_pool2 = NULL;
++void loom_nx_early(iree_hal_device_group_t* grp);
++
+ static iree_status_t loom_text_embed_open_devices(
+     loom_text_embed_t* embed, const loom_text_embed_options_t* options,
+     bool elastic) {
+@@ -253,7 +259,14 @@ static iree_status_t loom_text_embed_open_devices(
+                         : "amdgpu://?completion_spin_ns=4294967295";
+   IREE_RETURN_IF_ERROR(loom_serve_device_configuration_initialize_uri(
+       iree_make_cstring_view(uri), embed->allocator, &embed->devices));
+-  if (embed->devices.count != 1 || embed->devices.pool_count < 1) {
++  if (getenv("LOOM_WITH_XDNA")) {
++    embed->devices.options[1] = embed->devices.options[0];
++    embed->devices.options[1].name = IREE_SV("npu");
++    embed->devices.options[1].uri = IREE_SV("xdna://?columns=8");
++    embed->devices.count = 2;
++    embed->devices.pools[0].binding.device_mask = 3;
++  }
++  if ((embed->devices.count != 1 && !getenv("LOOM_WITH_XDNA")) || embed->devices.pool_count < 1) {
+     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                             "expected one device and pool");
+   }
+@@ -262,14 +275,25 @@ static iree_status_t loom_text_embed_open_devices(
+   // need elastic backing.
+   embed->devices.pools[0].options.elastic = elastic || options->memory_bytes;
+   embed->devices.pools[0].options.memory_limit = options->memory_bytes;
++  if (getenv("LOOM_POOL_NODE0"))
++    embed->devices.pools[0].options.placement = (loom_runtime_pool_placement_t){
++        .kind = LOOM_RUNTIME_POOL_PLACEMENT_HOST_NUMA, .ordinal = 0};
+   loom_runtime_device_options_t* device = &embed->devices.options[0];
+   iree_hal_driver_t* driver = NULL;
+-  IREE_RETURN_IF_ERROR(iree_hal_driver_registry_acquire_driver(
+-      iree_hal_available_driver_registry(), iree_uri_schema(device->uri),
+-      &driver));
+-  device->driver = driver;
++  iree_hal_driver_t* drivers[2] = {NULL, NULL};
++  for (iree_host_size_t d = 0; d < embed->devices.count; ++d) {
++    IREE_RETURN_IF_ERROR(iree_hal_driver_registry_acquire_driver(
++        iree_hal_available_driver_registry(),
++        iree_uri_schema(embed->devices.options[d].uri), &drivers[d]));
++    embed->devices.options[d].driver = drivers[d];
++  }
++  if (getenv("LOOM_SAME_DRIVER") && embed->devices.count == 2) {
++    embed->devices.options[0].driver = drivers[1];
++    embed->devices.options[0].uri = IREE_SV("rdna");
++  }
++  driver = drivers[0];
+   iree_status_t status = loom_runtime_device_group_allocate(
+-      embed->host, 1, embed->devices.options, embed->allocator, &embed->group);
++      embed->host, embed->devices.count, embed->devices.options, embed->allocator, &embed->group);
+   for (iree_host_size_t i = 0;
+        i < embed->devices.pool_count && iree_status_is_ok(status); ++i) {
+     loom_runtime_pool_t* pool = NULL;
+@@ -277,8 +301,24 @@ static iree_status_t loom_text_embed_open_devices(
+         embed->group, embed->devices.pools[i].binding,
+         &embed->devices.pools[i].options, &pool);
+   }
+-  iree_hal_driver_release(driver);
+-  device->driver = NULL;
++  if (iree_status_is_ok(status) && getenv("LOOM_ARENA_NODE0")) {
++    loom_runtime_pool_options_t o2 = embed->devices.pools[0].options;
++    o2.elastic = 0;
++    o2.placement = (loom_runtime_pool_placement_t){
++        .kind = LOOM_RUNTIME_POOL_PLACEMENT_HOST_NUMA, .ordinal = 0};
++    loom_runtime_pool_binding_t b2 = embed->devices.pools[0].binding;
++    b2.device_mask = 3;
++    b2.name = iree_make_cstring_view("npu");
++    status = loom_runtime_device_group_create_pool(embed->group, b2, &o2,
++                                                   &loom_npu_pool2);
++  }
++  for (iree_host_size_t d = 0; d < embed->devices.count; ++d) {
++    iree_hal_driver_release(drivers[d]);
++    embed->devices.options[d].driver = NULL;
++  }
++  (void)driver;
++  (void)device;
++  if (iree_status_is_ok(status) && getenv("LOOM_NPU_EARLY")) loom_nx_early(loom_runtime_device_group_handle(embed->group));
+   return status;
+ }
+ 
+@@ -542,7 +582,7 @@ static iree_status_t loom_text_embed_open_model(
+       .weights_path = text->weights,
+       .tokenizer_path = text->tokenizer,
+       .row_count = embed->rows,
+-      .checkpoint_capacity = options->checkpoints ? options->checkpoints : 64,
++      .checkpoint_capacity = options->checkpoints ? options->checkpoints : (getenv("LOOM_CHECKPOINTS") ? (iree_host_size_t)strtoul(getenv("LOOM_CHECKPOINTS"), NULL, 10) : 64),
+       .options = configuration->options,
+   };
+   IREE_RETURN_IF_ERROR(loom_serve_text_model_allocate(
+@@ -1134,6 +1174,7 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill(
+     const size_t chunk = iree_min(count - offset, embed->prefill_capacity);
+     status = loom_serve_text_row_prefill(handle, chunk, tokens + offset);
+     offset += chunk;
++    embed->last_residual_row = (uint32_t)(chunk - 1);
+   }
+   if (iree_status_is_ok(status) && count) {
+     // Only the last chunk's selection is the row's pending one.
+@@ -1677,11 +1718,227 @@ static void loom_text_embed_image_plan_free(loom_serve_text_state_t* state,
+   iree_allocator_free(state->host_allocator, plan->device);
+ }
+ 
++
++typedef struct {
++  const loom_text_embed_image_plan_t* plan;
++  uint8_t* image;
++  const uint8_t* const* bases;
++  iree_host_size_t begin, end;
++} loom_fastexport_job_t;
++
++static void* loom_fastexport_run(void* arg) {
++  loom_fastexport_job_t* j = (loom_fastexport_job_t*)arg;
++  for (iree_host_size_t i = j->begin; i < j->end; ++i) {
++    const loom_runtime_snapshot_range_t* d = &j->plan->device[i];
++    memcpy(j->image + j->plan->image[i].offset, j->bases[d->buffer_index] + d->offset, d->length);
++  }
++  return NULL;
++}
++
++static bool loom_text_embed_fast_export(loom_serve_text_state_t* state,
++                                        const loom_text_embed_image_plan_t* plan,
++                                        uint8_t* image) {
++  iree_hal_buffer_mapping_t maps[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
++  const uint8_t* bases[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
++  bool mapped[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT] = {0};
++  memset(bases, 0, sizeof(bases));
++  bool ok = iree_status_is_ok(loom_runtime_execution_drain(state->execution));
++  for (iree_host_size_t i = 0; ok && i < plan->count; ++i) {
++    const uint32_t b = plan->device[i].buffer_index;
++    if (mapped[b]) continue;
++    iree_hal_buffer_t* buf = *loom_serve_text_state_allocation(state, b);
++    iree_status_t st = iree_hal_buffer_map_range(buf, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ, IREE_HAL_BUFFER_MAP_FLAG_NONE, 0, IREE_HAL_WHOLE_BUFFER, &maps[b]);
++    if (!iree_status_is_ok(st)) { fprintf(stderr, "FASTEXPORT map fail buf %u: ", (unsigned)b); iree_status_fprint(stderr, st); iree_status_ignore(st); ok = false; break; }
++    mapped[b] = true;
++    bases[b] = maps[b].contents.data;
++  }
++  if (ok) {
++    enum { kThreads = 16 };
++    pthread_t th[kThreads];
++    loom_fastexport_job_t jobs[kThreads];
++    const iree_host_size_t per = (plan->count + kThreads - 1) / kThreads;
++    int started[kThreads] = {0};
++    for (int t = 0; t < kThreads; ++t) {
++      jobs[t] = (loom_fastexport_job_t){plan, image, bases, per * t < plan->count ? per * t : plan->count, per * (t + 1) < plan->count ? per * (t + 1) : plan->count};
++      started[t] = pthread_create(&th[t], NULL, loom_fastexport_run, &jobs[t]) == 0;
++      if (!started[t]) loom_fastexport_run(&jobs[t]);
++    }
++    for (int t = 0; t < kThreads; ++t) if (started[t]) pthread_join(th[t], NULL);
++  }
++  for (iree_host_size_t b = 0; b < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++b)
++    if (mapped[b]) iree_hal_buffer_unmap_range(&maps[b]);
++  return ok;
++}
++
++typedef struct {
++  const loom_text_embed_image_plan_t* plan;
++  uint8_t* image;
++  const uint8_t* stage;
++  iree_host_size_t begin, end;
++} loom_stage_job_t;
++
++static void* loom_stage_run(void* arg) {
++  loom_stage_job_t* j = (loom_stage_job_t*)arg;
++  for (iree_host_size_t i = j->begin; i < j->end; ++i) {
++    const iree_device_size_t o = j->plan->image[i].offset;
++    memcpy(j->image + o, j->stage + o, j->plan->image[i].length);
++  }
++  return NULL;
++}
++
++extern iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len, iree_hal_buffer_t** out);
++
++static bool loom_text_embed_direct_export(loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan, uint8_t* image) {
++  iree_device_size_t total = 0;
++  for (iree_host_size_t i = 0; i < plan->count; ++i) total += plan->image[i].length;
++  static uint8_t* cached_ptr;
++  static iree_device_size_t cached_len;
++  static iree_hal_buffer_t* cached_imp;
++  iree_hal_buffer_t* imp = NULL;
++  struct timespec ta, tb, tc;
++  clock_gettime(CLOCK_MONOTONIC, &ta);
++  iree_status_t st = iree_ok_status();
++  const iree_device_size_t want = (total + 4095) & ~4095ull;
++  if (cached_imp && cached_ptr == image && cached_len == want) {
++    imp = cached_imp;
++  } else {
++    if (cached_imp) { iree_hal_buffer_release(cached_imp); cached_imp = NULL; }
++    st = loom_nx_import_host(image, want, &imp);
++    if (iree_status_is_ok(st)) { cached_imp = imp; cached_ptr = image; cached_len = want; }
++  }
++  if (!iree_status_is_ok(st)) { fprintf(stderr, "DIRECT import: "); iree_status_fprint(stderr, st); iree_status_ignore(st); return false; }
++  clock_gettime(CLOCK_MONOTONIC, &tb);
++  iree_hal_transfer_operation_t ops[64];
++  iree_hal_transfer_region_t regs[64];
++  iree_host_size_t n = 0;
++  uint64_t comp = 0;
++  st = loom_runtime_execution_drain(state->execution);
++  for (iree_host_size_t i = 0; i < plan->count && iree_status_is_ok(st); ++i) {
++    const loom_runtime_snapshot_range_t* d = &plan->device[i];
++    regs[n] = (iree_hal_transfer_region_t){.row_length = d->length, .row_count = 1, .slice_count = 1};
++    ops[n] = (iree_hal_transfer_operation_t){.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
++        .copy = {.source_buffer = *loom_serve_text_state_allocation(state, d->buffer_index), .source_offset = d->offset,
++                 .target_buffer = imp, .target_offset = plan->image[i].offset, .region = &regs[n]}};
++    if (++n == 64) { st = loom_runtime_execution_transfer(state->execution, n, ops, &comp); n = 0; }
++  }
++  if (iree_status_is_ok(st) && n) st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
++  st = iree_status_join(st, loom_runtime_execution_drain(state->execution));
++  clock_gettime(CLOCK_MONOTONIC, &tc);
++  if (!iree_status_is_ok(st)) { fprintf(stderr, "DIRECT copy: "); iree_status_fprint(stderr, st); iree_status_ignore(st); return false; }
++  fprintf(stderr, "DIRECT import %.2f ms copy %.2f ms\n", (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6, (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
++  return true;
++}
++
++static bool loom_text_embed_stage_export(loom_serve_text_state_t* state,
++                                         const loom_text_embed_image_plan_t* plan,
++                                         uint8_t* image) {
++  iree_hal_buffer_t* arena = NULL;
++  iree_device_size_t alen = 0;
++  int ai = -1;
++  for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
++    iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
++    if (bb && iree_hal_buffer_byte_length(bb) > alen) { alen = iree_hal_buffer_byte_length(bb); arena = bb; ai = bi; }
++  }
++  iree_device_size_t total = 0;
++  for (iree_host_size_t i = 0; i < plan->count; ++i) total += plan->image[i].length;
++  if (ai < 0 || alen < total + 4096) return false;
++  const iree_device_size_t stage = alen - total - 4096;
++  iree_hal_transfer_operation_t ops[64];
++  iree_hal_transfer_region_t regs[64];
++  iree_host_size_t n = 0;
++  uint64_t comp = 0;
++  struct timespec ta, tb, tc;
++  clock_gettime(CLOCK_MONOTONIC, &ta);
++  iree_status_t st = loom_runtime_execution_drain(state->execution);
++  for (iree_host_size_t i = 0; i < plan->count && iree_status_is_ok(st); ++i) {
++    const loom_runtime_snapshot_range_t* d = &plan->device[i];
++    regs[n] = (iree_hal_transfer_region_t){.row_length = d->length, .row_count = 1, .slice_count = 1};
++    ops[n] = (iree_hal_transfer_operation_t){.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
++        .copy = {.source_buffer = *loom_serve_text_state_allocation(state, d->buffer_index), .source_offset = d->offset,
++                 .target_buffer = arena, .target_offset = stage + plan->image[i].offset, .region = &regs[n]}};
++    if (++n == 64) { st = loom_runtime_execution_transfer(state->execution, n, ops, &comp); n = 0; }
++  }
++  if (iree_status_is_ok(st) && n) st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
++  st = iree_status_join(st, loom_runtime_execution_drain(state->execution));
++  if (!iree_status_is_ok(st)) { iree_status_ignore(st); return false; }
++  clock_gettime(CLOCK_MONOTONIC, &tb);
++  iree_hal_buffer_mapping_t map;
++  st = iree_hal_buffer_map_range(arena, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ, IREE_HAL_BUFFER_MAP_FLAG_NONE, stage, total, &map);
++  if (!iree_status_is_ok(st)) { iree_status_ignore(st); return false; }
++  enum { kThreads = 32 };
++  pthread_t th[kThreads];
++  loom_stage_job_t jobs[kThreads];
++  const iree_host_size_t per = (plan->count + kThreads - 1) / kThreads;
++  int started[kThreads] = {0};
++  for (int t = 0; t < kThreads; ++t) {
++    jobs[t] = (loom_stage_job_t){plan, image, map.contents.data, per * t < plan->count ? per * t : plan->count, per * (t + 1) < plan->count ? per * (t + 1) : plan->count};
++    started[t] = pthread_create(&th[t], NULL, loom_stage_run, &jobs[t]) == 0;
++    if (!started[t]) loom_stage_run(&jobs[t]);
++  }
++  for (int t = 0; t < kThreads; ++t) if (started[t]) pthread_join(th[t], NULL);
++  iree_hal_buffer_unmap_range(&map);
++  clock_gettime(CLOCK_MONOTONIC, &tc);
++  fprintf(stderr, "STAGE copy %.2f ms cpu %.2f ms\n", (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6, (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
++  return true;
++}
++
+ // Moves every range between device state and the image, 64 at a time, then
+ // waits for the transfers.
+ static iree_status_t loom_text_embed_image_transfer(
+     loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
+     uint8_t* image, bool upload) {
++  if (!upload && getenv("LOOM_BIGTEST")) {
++    for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
++      iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
++      if (!bb) continue;
++      iree_device_size_t blen = iree_hal_buffer_byte_length(bb);
++      if (blen < (64u << 20)) continue;
++      iree_device_size_t len = blen < (256u << 20) ? blen : (256u << 20);
++      uint8_t* scratch = (uint8_t*)malloc(len);
++      memset(scratch, 1, len);
++      iree_hal_transfer_region_t reg = {.row_length = len, .row_count = 1, .slice_count = 1};
++      iree_hal_transfer_operation_t op = {.type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD, .download = {.source_buffer = bb, .source_offset = 0, .target = scratch, .region = &reg}};
++      uint64_t comp = 0;
++      struct timespec a, b2;
++      clock_gettime(CLOCK_MONOTONIC, &a);
++      iree_status_t st2 = loom_runtime_execution_transfer(state->execution, 1, &op, &comp);
++      st2 = iree_status_join(st2, loom_runtime_execution_drain(state->execution));
++      clock_gettime(CLOCK_MONOTONIC, &b2);
++      fprintf(stderr, "BIGTEST buf %d len %llu MB: %.2f ms (%s)\n", bi, (unsigned long long)(len >> 20), (b2.tv_sec - a.tv_sec) * 1e3 + (b2.tv_nsec - a.tv_nsec) / 1e6, iree_status_is_ok(st2) ? "ok" : "err");
++      iree_status_ignore(st2);
++      free(scratch);
++    }
++  }
++  if (!upload && getenv("LOOM_COPYTEST")) {
++    iree_hal_buffer_t* arena = NULL; iree_device_size_t alen = 0; int ai = -1;
++    for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
++      iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
++      if (bb && iree_hal_buffer_byte_length(bb) > alen) { alen = iree_hal_buffer_byte_length(bb); arena = bb; ai = bi; }
++    }
++    fprintf(stderr, "COPYTEST arena idx %d len %llu\n", ai, (unsigned long long)alen);
++    const iree_device_size_t stage = alen - (271ull << 20) - 4096;
++    for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
++      iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
++      if (!bb || bi == ai) continue;
++      iree_device_size_t blen = iree_hal_buffer_byte_length(bb);
++      if (blen < (64u << 20)) continue;
++      iree_device_size_t len = blen < (256u << 20) ? blen : (256u << 20);
++      iree_hal_transfer_region_t reg = {.row_length = len, .row_count = 1, .slice_count = 1};
++      iree_hal_transfer_operation_t op = {.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY, .copy = {.source_buffer = bb, .source_offset = 0, .target_buffer = arena, .target_offset = stage, .region = &reg}};
++      uint64_t comp = 0;
++      struct timespec a, b2;
++      clock_gettime(CLOCK_MONOTONIC, &a);
++      iree_status_t st2 = loom_runtime_execution_transfer(state->execution, 1, &op, &comp);
++      st2 = iree_status_join(st2, loom_runtime_execution_drain(state->execution));
++      clock_gettime(CLOCK_MONOTONIC, &b2);
++      fprintf(stderr, "COPYTEST buf %d len %llu MB: %.2f ms (%s)\n", bi, (unsigned long long)(len >> 20), (b2.tv_sec - a.tv_sec) * 1e3 + (b2.tv_nsec - a.tv_nsec) / 1e6, iree_status_is_ok(st2) ? "ok" : "err");
++      if (!iree_status_is_ok(st2)) iree_status_fprint(stderr, st2);
++      iree_status_ignore(st2);
++    }
++  }
++  if (!upload && getenv("LOOM_DIRECTEXPORT") && loom_text_embed_direct_export(state, plan, image)) return iree_ok_status();
++  if (!upload && getenv("LOOM_STAGEEXPORT") && loom_text_embed_stage_export(state, plan, image)) return iree_ok_status();
++  if (!upload && getenv("LOOM_FASTEXPORT") && loom_text_embed_fast_export(state, plan, image)) return iree_ok_status();
+   iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
+   for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(buffers); ++i) {
+     buffers[i] = *loom_serve_text_state_allocation(state, i);
+@@ -1762,6 +2019,23 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export(
+                               (uint64_t)size);
+   } else {
+     status = loom_text_embed_image_transfer(state, &plan, image, false);
++    if (iree_status_is_ok(status) && getenv("LOOM_RESROW") &&
++        size + 16384 <= capacity) {
++      iree_hal_transfer_region_t region = {
++          .row_length = 16384, .row_count = 1, .slice_count = 1};
++      iree_hal_transfer_operation_t operation = {
++          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
++          .download = {.source_buffer = *loom_serve_text_state_allocation(state, 0),
++                       .source_offset = (iree_device_size_t)embed->last_residual_row * 16384,
++                       .target = image + size,
++                       .region = &region}};
++      uint64_t completion = 0;
++      status = loom_runtime_execution_drain(state->execution);
++      if (iree_status_is_ok(status))
++        status = loom_runtime_execution_transfer(state->execution, 1, &operation, &completion);
++      status = iree_status_join(status, loom_runtime_execution_drain(state->execution));
++      if (iree_status_is_ok(status)) *out_size = size + 16384;
++    }
+   }
+   loom_text_embed_image_plan_free(state, &plan);
+   EMBED_RETURN(embed, status);
+@@ -2150,3 +2424,89 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_query_gpu(
+   }
+   return 2;
+ }
++
++extern iree_hal_buffer_t* loom_weights_root_buffer;
++static iree_hal_external_storage_t loom_weights_export_storage;
++static bool loom_weights_exported;
++
++LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_export(int* out_fd, uint64_t* out_offset,
++                                   uint64_t* out_length, uint64_t* out_total) {
++  if (!loom_weights_root_buffer) return 1;
++  if (!loom_weights_exported) {
++    const iree_hal_external_storage_class_t cls = {
++        IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD, {0, 0}};
++    iree_hal_buffer_range_t lr;
++    memset(&loom_weights_export_storage, 0, sizeof(loom_weights_export_storage));
++    iree_status_t st = iree_hal_buffer_export(
++        loom_weights_root_buffer,
++        iree_hal_make_buffer_range(
++            0, iree_hal_buffer_byte_length(loom_weights_root_buffer)),
++        cls, &loom_weights_export_storage, &lr);
++    if (!iree_status_is_ok(st)) {
++      iree_status_ignore(st);
++      return 2;
++    }
++    loom_weights_exported = true;
++    *out_offset = lr.byte_offset;
++    *out_length = lr.byte_length;
++  } else {
++    *out_offset = 0;
++    *out_length = iree_hal_buffer_byte_length(loom_weights_root_buffer);
++  }
++  *out_fd = loom_weights_export_storage.payload.file_descriptor;
++  *out_total = loom_weights_export_storage.byte_length;
++  return 0;
++}
++
++typedef struct loom_weights_map_entry_t {
++  char* key;
++  uint64_t offset;
++  uint64_t length;
++} loom_weights_map_entry_t;
++extern loom_weights_map_entry_t* loom_weights_map;
++extern size_t loom_weights_map_count;
++
++LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_map(
++    size_t index, const char** key, uint64_t* offset, uint64_t* length) {
++  if (index >= loom_weights_map_count) return 1;
++  *key = loom_weights_map[index].key;
++  *offset = loom_weights_map[index].offset;
++  *length = loom_weights_map[index].length;
++  return 0;
++}
++
++extern iree_hal_buffer_t* loom_weights_roots[16];
++extern size_t loom_weights_root_count;
++static iree_hal_external_storage_t loom_weights_root_storage[16];
++static bool loom_weights_root_exported[16];
++
++LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_export_root(
++    size_t index, int* out_fd, uint64_t* out_offset, uint64_t* out_length,
++    uint64_t* out_total) {
++  if (index >= loom_weights_root_count || !loom_weights_roots[index]) return 1;
++  iree_hal_buffer_t* buffer = loom_weights_roots[index];
++  if (!loom_weights_root_exported[index]) {
++    const iree_hal_external_storage_class_t cls = {
++        IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD, {0, 0}};
++    iree_hal_buffer_range_t lr;
++    memset(&loom_weights_root_storage[index], 0,
++           sizeof(loom_weights_root_storage[index]));
++    iree_status_t st = iree_hal_buffer_export(
++        buffer,
++        iree_hal_make_buffer_range(0, iree_hal_buffer_byte_length(buffer)), cls,
++        &loom_weights_root_storage[index], &lr);
++    if (!iree_status_is_ok(st)) {
++      iree_status_ignore(st);
++      return 2;
++    }
++    loom_weights_root_exported[index] = true;
++    *out_offset = lr.byte_offset;
++    *out_length = lr.byte_length;
++  } else {
++    *out_offset = 0;
++    *out_length = iree_hal_buffer_byte_length(buffer);
++  }
++  *out_fd = loom_weights_root_storage[index].payload.file_descriptor;
++  *out_total = loom_weights_root_storage[index].byte_length;
++  return 0;
++}
+diff --git a/src/models/loom/loom_cache.hpp b/src/models/loom/loom_cache.hpp
+index eb64966a2..f6ad325b5 100644
+--- a/src/models/loom/loom_cache.hpp
++++ b/src/models/loom/loom_cache.hpp
+@@ -278,6 +278,19 @@ public:
+                              .has_prediction = info.has_prediction};
+     loom.image_header.assign(kImageHeaderBytes, 0);
+     std::memcpy(loom.image_header.data(), &header, sizeof(header));
++    if (const char* dump = std::getenv("GUFO_LOOM_DUMP")) {
++      const std::string base = std::string(dump) + "/image_" + std::to_string(position);
++      if (FILE* f = std::fopen((base + ".bin").c_str(), "wb")) {
++        std::fwrite(loom.image.data(), 1, loom.image.size(), f);
++        std::fclose(f);
++      }
++      if (FILE* f = std::fopen((base + ".info").c_str(), "w")) {
++        std::fprintf(f, "size=%zu position=%u source_position=%u token=%d has_prediction=%d fixed_bytes=%zu page_bytes=%zu block_size=%u\n",
++                     loom.image.size(), info.position, info.source_position, info.token, info.has_prediction,
++                     images_->fixed_bytes, images_->page_bytes, images_->block_size);
++        std::fclose(f);
++      }
++    }
+     loom.image_generation = loom.generation;
+     loom.image_position = position;
+     return loom.image;

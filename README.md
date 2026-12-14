@@ -511,6 +511,27 @@ Needs a C++20 compiler, CMake 3.21+, Ninja, ROCm (HIP, hipBLAS, hipBLASLt,
 rocBLAS, hipCUB, rocPRIM, rocWMMA) and ICU, libcurl, OpenSSL, libpng, libjpeg,
 libwebp. `nix build` builds the same thing with a pinned toolchain.
 
+## Docker
+
+The image holds the engine only; model weights stay on the host and are mounted read-only.
+
+```sh
+scripts/docker-build.sh                    # pick models to download, then build (GPU image)
+scripts/docker-build.sh --models qwen4-35b # no prompt
+scripts/docker-build.sh --npu              # NPU image (needs the XRT install on the host)
+scripts/docker-run.sh qwen4-35b            # serve on http://localhost:8900/v1
+```
+
+Kinds: `flash-next` (default), `27b`, `35b`, `qwen4-35b`, `ling32`. Models go in `~/models` (`GUFO_MODEL_DIR`), the
+disk cache in the container's `/var/cache/gufo`. `scripts/docker-run.sh` passes `GUFO_CONTEXT`, `GUFO_EFFORT`,
+`GUFO_MODEL`, `GUFO_MTP`, `GUFO_DFLASH`, `GUFO_NPU` and `JOBS` through, and any extra arguments go to `gufo serve llm`.
+Needs `/dev/kfd` and `/dev/dri`; the NPU image also needs `/dev/accel/accel0` and the host XRT at `/opt/xilinx/xrt`.
+
+Qwen4-35B-A3B also has a Loom prefill sidecar (about +25% prefill, see [tools/loom](tools/loom/README.md)). Prepare its
+directory on the host once; `docker-run.sh` mounts `~/.local/share/gufo/loom/qwen4` (`GUFO_LOOM_DIR`) and gives the
+container a 20 GB `/dev/shm` for the prompt image. `GUFO_LOOM=0` turns it off. The sidecar needs 100 GB of RAM and is
+not part of the image: without the directory the container serves Qwen4 on the engine path.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Adapted code and dependencies keep their notices in
