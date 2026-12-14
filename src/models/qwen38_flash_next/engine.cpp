@@ -1244,7 +1244,7 @@ public:
   }
 
   void Warm() {
-    constexpr std::size_t kWarmTokens = 4096;
+    constexpr std::size_t kWarmTokens = 8192;
     constexpr std::int32_t kWarmBase = 1000;
     constexpr std::int32_t kWarmSpan = 1000;
     std::vector<std::int32_t> tokens(kWarmTokens);
