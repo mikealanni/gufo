@@ -529,7 +529,7 @@ Needs `/dev/kfd` and `/dev/dri`; the NPU image also needs `/dev/accel/accel0` an
 
 Qwen4-35B-A3B also has a Loom prefill sidecar (about +25% prefill, see [tools/loom](tools/loom/README.md)). Prepare its
 directory on the host once; `docker-run.sh` mounts `~/.local/share/gufo/loom/qwen4` (`GUFO_LOOM_DIR`) and gives the
-container a 20 GB `/dev/shm` for the prompt image. `GUFO_LOOM=0` turns it off. The sidecar needs 100 GB of RAM and is
+container a 20 GB `/dev/shm` for the prompt image. `GUFO_LOOM=0` turns it off. The sidecar is
 not part of the image: without the directory the container serves Qwen4 on the engine path.
 
 ## License

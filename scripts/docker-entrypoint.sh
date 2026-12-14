@@ -100,21 +100,15 @@ fi
 
 # Loom prefill sidecar for qwen4-35b: the host directory prepared with
 # tools/loom/README.md is mounted at /opt/gufo/loom by scripts/docker-run.sh.
-# About +25% prefill; it holds a second ~33 GB view of the weights, so it needs
-# 100 GB of RAM. GUFO_LOOM=0 turns it off.
+# About +25% prefill. GUFO_LOOM=0 turns it off.
 LOOM_ENV=()
 LOOM_DIR=${GUFO_LOOM_DIR:-/opt/gufo/loom}
-LOOM_RAM_MB=$(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo)
 if [ "$KIND" = qwen4-35b ] && [ "${GUFO_LOOM:-1}" != 0 ] && [ -x "$LOOM_DIR/gufo-loom-helper" ] && [ -d "$LOOM_DIR/package" ]; then
-  if [ "$LOOM_RAM_MB" -lt "${GUFO_LOOM_MIN_RAM_MB:-100000}" ] && [ -z "${GUFO_LOOM:-}" ]; then
-    echo "Loom prefill off: needs ${GUFO_LOOM_MIN_RAM_MB:-100000} MB of RAM (this container sees ${LOOM_RAM_MB} MB). GUFO_LOOM=1 forces it." >&2
-  else
-    LOOM_ENV=(GUFO_LOOM_SIDECAR="$LOOM_DIR/gufo-loom-helper" GUFO_LOOM_LIB="$LOOM_DIR/libloom_text_embed.so"
-      GUFO_LOOM_PACKAGE="$LOOM_DIR/package" LOOM_NOELASTIC=1 LOOM_DIRECTEXPORT=1)
-    if [ -n "${GUFO_NPU_DIR:-}" ] && [ -f "$LOOM_DIR/g.elf" ]; then
-      LOOM_ENV+=(LOOM_WITH_XDNA=1 LOOM_ARENA_NODE0=1 LOOM_NPU_ELF="$LOOM_DIR/g.elf" LOOM_NPU_ELF2="$LOOM_DIR/g.elf"
-        LOOM_NPU_W="$LOOM_DIR/all2_bfp.bin" LOOM_NPU_WS="$LOOM_DIR/shexp_bfp.bin")
-    fi
+  LOOM_ENV=(GUFO_LOOM_SIDECAR="$LOOM_DIR/gufo-loom-helper" GUFO_LOOM_LIB="$LOOM_DIR/libloom_text_embed.so"
+    GUFO_LOOM_PACKAGE="$LOOM_DIR/package" LOOM_NOELASTIC=1 LOOM_DIRECTEXPORT=1)
+  if [ -n "${GUFO_NPU_DIR:-}" ] && [ -f "$LOOM_DIR/g.elf" ]; then
+    LOOM_ENV+=(LOOM_WITH_XDNA=1 LOOM_ARENA_NODE0=1 LOOM_NPU_ELF="$LOOM_DIR/g.elf" LOOM_NPU_ELF2="$LOOM_DIR/g.elf"
+      LOOM_NPU_W="$LOOM_DIR/all2_bfp.bin" LOOM_NPU_WS="$LOOM_DIR/shexp_bfp.bin")
   fi
 fi
 
