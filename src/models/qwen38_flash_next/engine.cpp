@@ -1116,7 +1116,7 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
 
 namespace {
 
-constexpr const char* kLoomPreset = "vision-mtp-512k-pf8k";
+constexpr const char* kLoomPreset = "vision-mtp-512k-d7-pf8k";
 constexpr const char* kLoomContext = "524288";
 constexpr std::size_t kLoomContextTokens = 524288;
 constexpr double kLoomStartSeconds = 180.0;

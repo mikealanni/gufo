@@ -6659,8 +6659,10 @@ std::uint64_t Executor::SnapshotBytes(const Session& session,
 }
 
 namespace {
-constexpr std::uint64_t kLoomFixedBytes = 68607488;
-constexpr std::uint64_t kLoomPageBytes = 1363200;
+constexpr std::uint64_t kLoomFixedBytes = 68647424;
+constexpr std::uint64_t kLoomPageBytes = 1499776;
+constexpr std::uint64_t kLoomDraftPlaneOffset = 1363200;
+constexpr std::uint64_t kLoomDraftIndexOffset = 1494272;
 constexpr std::uint64_t kLoomPageTokens = 64;
 constexpr std::uint64_t kLoomPlaneBytes = 131072;
 constexpr std::uint64_t kLoomIndexPlaneBytes = 4096;
@@ -7296,6 +7298,22 @@ bool Executor::RestoreSnapshot(Session& session,
                                  kLoomMainPlanes * kLoomPlaneBytes,
                                  loom_ordinal * kLoomIndexPlaneBytes, stream_);
                 ++loom_ordinal;
+              } else if (w == "draft K cache" || w == "draft V cache") {
+                LoomImportKv(loom_img, device, h.kv_row, h.mtp_position,
+                             kLoomFixedBytes + kLoomDraftPlaneOffset,
+                             kLoomPageBytes, kLoomPlaneBytes, 0,
+                             w == "draft K cache", stream_);
+              } else if (w == "draft indexer keys") {
+                const auto rows = h.mtp_position - h.mtp_blocks * h.compress_ratio;
+                LoomImportIndexer(loom_img + kLoomRawTailBase +
+                                      loom_ordinal * kLoomRawTailStride,
+                                  static_cast<float*>(device),
+                                  std::uint64_t{rows} * h.indexer_head_dim,
+                                  stream_);
+              } else if (w == "draft pooled keys") {
+                LoomImportPooled(loom_img, device, h.indexer_head_dim,
+                                 h.mtp_blocks, kLoomFixedBytes, kLoomPageBytes,
+                                 kLoomDraftIndexOffset, 0, stream_);
               } else if (bytes != 0) {
                 (void)hipMemsetAsync(device, 0, bytes, stream_);
               }
