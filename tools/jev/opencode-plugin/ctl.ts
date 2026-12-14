@@ -23,7 +23,7 @@ export const HELP = [
   "/jev autoeffort off [level]",
   "   pin the effort (default low)",
   "   levels: none (no thinking) minimal low medium high xhigh max",
-  "/jev switch <model>",
+  "/jev switch <model> [context in k]",
   "   reload gufo as another model",
   "   models: flash-next 27b 35b qwen4-35b glm glm-coder flint laguna inkling raon1",
   "/jev goal [text]",
@@ -75,9 +75,11 @@ export async function control(logDir: string, sid: string, argText: string): Pro
           return `loaded: ${g.kind} (${g.model ?? "starting"})\nmodels: ${(g.models as string[]).join(" ")}\nuse /jev switch <model>`;
         } catch { return "the guard is not running: gufo runs without it.\nrestart it behind the guard: ~/jev-stop.sh, then ~/run-gufo.sh"; }
       }
+      const ctxK = b ? Number.parseInt(b, 10) : 0;
+      if (b && (!Number.isFinite(ctxK) || ctxK < 1 || ctxK > 2048)) return "usage: /jev switch <model> [context in k], e.g. /jev switch qwen4-35b 512";
       try {
         const r = await fetch(`${GUARD_URL}/jev-guard/switch`, {
-          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: a }), signal: AbortSignal.timeout(130000),
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: a, ctx_k: ctxK }), signal: AbortSignal.timeout(130000),
         });
         const g = (await r.json()) as Record<string, unknown>;
         if (typeof g.error === "object") return "the guard is not running: gufo runs without it.\nrestart it behind the guard: ~/jev-stop.sh, then ~/run-gufo.sh";

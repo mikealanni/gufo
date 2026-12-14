@@ -1570,9 +1570,15 @@ class Guard:
         kind = str(data.get("kind", "")).strip().lower()
         if kind not in MODEL_KINDS:
             return web.json_response({"error": f"unknown model {kind!r}", "models": list(MODEL_KINDS)}, status=400)
+        try:
+            ctx_k = int(data.get("ctx_k") or 0)
+        except (TypeError, ValueError):
+            ctx_k = -1
+        if ctx_k < 0 or ctx_k > 2048:
+            return web.json_response({"error": "ctx_k must be 1..2048"}, status=400)
         if self.switching or self.state in ("starting", "stopping"):
             return web.json_response({"error": "busy", "state": self.state}, status=409)
-        if kind == self.model_name() and self.state == "up":
+        if kind == self.model_name() and self.state == "up" and not ctx_k:
             return web.json_response({"state": self.state, "kind": kind, "note": "already loaded"})
         self.switching = True
         try:
@@ -1582,6 +1588,8 @@ class Guard:
             for key in MODEL_SPECIFIC_ENV:
                 self.launch_env.pop(key, None)  # set for the previous model; run-gufo.sh has defaults per kind
             self.launch_env["GUFO_MODEL"] = kind
+            if ctx_k:
+                self.launch_env["CTX"] = str(ctx_k * 1024)
             self.expected_model = None  # the new model defines what restarts must reload
             self.model_id = None
             self.want_up = True
