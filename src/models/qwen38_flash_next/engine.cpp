@@ -1567,9 +1567,10 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
       MtpEnabled() ? kLoomDraftTail : kLoomPlainTail;
   const bool loom_whole = !MtpEnabled() && !(dflash_ && dflash_->executor);
   const bool loom_continue = common > 0 && LoomContinues(prompt);
+  constexpr std::size_t kLoomColdPrompt = 1500;
   if (loom_continue ||
-      (common == 0 && tokens_.empty() && prompt.size() > kLoomMinTail &&
-       LoomSidecar::Get().Enabled())) {
+      (common == 0 && tokens_.empty() && prompt.size() >= kLoomColdPrompt &&
+       prompt.size() > kLoomMinTail && LoomSidecar::Get().Enabled())) {
     const std::size_t prefix =
         loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
     const auto loom_start = std::chrono::steady_clock::now();
