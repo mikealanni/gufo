@@ -276,6 +276,8 @@ public:
   /// Whether the Loom prefill sidecar is configured.
   [[nodiscard]] static bool LoomConfigured();
   [[nodiscard]] static std::size_t LoomWholePromptTokens();
+  [[nodiscard]] bool LoomContinues(std::span<const std::int32_t> prompt) const;
+  static void ReleaseLoomImage();
   /// Routes long prompts through the Loom sidecar (default) or the engine.
   static void SetLoomRouting(bool enabled);
 
@@ -285,6 +287,7 @@ private:
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
   void ResetImpl(bool reuse_mtp);
   std::vector<std::uint8_t> loom_payload_;
+  bool loom_import_committed_{false};
 
   bool Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
             bool prefill = false, std::uint32_t boundary = 0,

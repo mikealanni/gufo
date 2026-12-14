@@ -1,6 +1,7 @@
 #include "src/models/qwen38_flash_next/engine.hpp"
 
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -802,6 +803,7 @@ bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
     if (has_logits)
       *has_logits = true;
   }
+  loom_import_committed_ = true;
   if (gpu_import)
     return RestoreSnapshotImpl(
         std::span<const std::uint8_t>(loom_payload_.data(), prefix + gpu_bytes),
@@ -1121,6 +1123,8 @@ constexpr double kLoomStartSeconds = 180.0;
 constexpr double kLoomPrefillBaseSeconds = 60.0;
 constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
 constexpr int kLoomExitWaitMs = 5000;
+constexpr std::size_t kLoomContinueTail = 16384;
+constexpr std::size_t kLoomHotImageBytes = 512ull << 20;
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
 /// process owns Loom's device context and exports prompt state through a
@@ -1143,36 +1147,85 @@ public:
   void SetRouting(bool enabled) {
     routing_.store(enabled, std::memory_order_relaxed);
   }
+  void ReleaseImage() {
+    std::scoped_lock lock(mutex_);
+    if (image_fd_ < 0 || capacity_ <= kLoomHotImageBytes)
+      return;
+    fallocate(image_fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+              static_cast<off_t>(kLoomHotImageBytes),
+              static_cast<off_t>(capacity_ - kLoomHotImageBytes));
+  }
+  [[nodiscard]] std::size_t ResidentPrefix(
+      std::span<const std::int32_t> tokens) const {
+    std::scoped_lock lock(resident_mutex_);
+    if (resident_.empty() || resident_.size() > tokens.size() ||
+        !std::equal(resident_.begin(), resident_.end(), tokens.begin()))
+      return 0;
+    return resident_.size();
+  }
   [[nodiscard]] std::span<const std::uint8_t> Prefill(
       std::span<const std::int32_t> tokens) {
+    return Run("PREFILL", tokens, 0);
+  }
+  [[nodiscard]] std::span<const std::uint8_t> Extend(
+      std::span<const std::int32_t> tokens) {
+    return Run("EXTEND", tokens, ResidentPrefix(tokens));
+  }
+
+private:
+  void SetResident(std::span<const std::int32_t> tokens) {
+    std::scoped_lock lock(resident_mutex_);
+    resident_.assign(tokens.begin(), tokens.end());
+  }
+  void ClearResident() {
+    std::scoped_lock lock(resident_mutex_);
+    resident_.clear();
+  }
+
+  [[nodiscard]] std::span<const std::uint8_t> Run(
+      const char* command, std::span<const std::int32_t> tokens,
+      std::size_t skip) {
     std::scoped_lock lock(mutex_);
-    if (!Start() || !usable_.load(std::memory_order_relaxed))
+    const bool extend = skip != 0;
+    if (!Start() || !usable_.load(std::memory_order_relaxed)) {
+      ClearResident();
       return {};
+    }
+    if (extend && ResidentPrefix(tokens) != skip)
+      return {};
+    const auto sent = tokens.subspan(skip);
     const std::string tokens_path = shm_dir_ + "gufo_loom_tokens";
     {
       std::ofstream out(tokens_path, std::ios::binary | std::ios::trunc);
-      out.write(reinterpret_cast<const char*>(tokens.data()),
-                static_cast<std::streamsize>(tokens.size_bytes()));
+      out.write(reinterpret_cast<const char*>(sent.data()),
+                static_cast<std::streamsize>(sent.size_bytes()));
     }
-    std::fprintf(to_child_, "PREFILL %s %zu %s\n", tokens_path.c_str(),
-                 tokens.size(), image_path_.c_str());
+    std::fprintf(to_child_, "%s %s %zu %s\n", command, tokens_path.c_str(),
+                 sent.size(), image_path_.c_str());
     std::fflush(to_child_);
     char line[512];
     int rc = 1;
     std::size_t bytes = 0;
     const double timeout =
         kLoomPrefillBaseSeconds +
-        static_cast<double>(tokens.size()) / kLoomPrefillFloorTokensPerSecond;
+        static_cast<double>(sent.size()) / kLoomPrefillFloorTokensPerSecond;
     if (!ReadLine(line, sizeof line, timeout)) {
       Abort("prefill did not answer");
       return {};
     }
     if (std::sscanf(line, "OK %d %*f %*f %zu", &rc, &bytes) != 2 || rc != 0 ||
         bytes > capacity_) {
+      ClearResident();
       return {};
     }
+    SetResident(tokens);
+    if (bytes > kLoomHotImageBytes)
+      madvise(static_cast<std::uint8_t*>(map_) + kLoomHotImageBytes,
+              bytes - kLoomHotImageBytes, MADV_POPULATE_READ);
     return {static_cast<const std::uint8_t*>(map_), bytes};
   }
+
+public:
 
   struct ExportedRoot {
     int fd{-1};
@@ -1271,6 +1324,7 @@ private:
                  reason);
     usable_.store(false, std::memory_order_relaxed);
     enabled_.store(false, std::memory_order_relaxed);
+    ClearResident();
     if (child_ > 0) {
       kill(child_, SIGTERM);
       bool exited = false;
@@ -1294,6 +1348,9 @@ private:
     if (share_socket_ >= 0)
       close(share_socket_);
     share_socket_ = -1;
+    if (image_fd_ >= 0)
+      close(image_fd_);
+    image_fd_ = -1;
   }
 
   LoomSidecar() {
@@ -1358,20 +1415,23 @@ private:
       Abort("helper did not start");
       return false;
     }
-    const int fd = open(image_path_.c_str(), O_RDONLY);
-    if (fd < 0) {
+    image_fd_ = open(image_path_.c_str(), O_RDWR);
+    if (image_fd_ < 0) {
       Abort("image is missing");
       return false;
     }
-    map_ =
-        mmap(nullptr, capacity_, PROT_READ, MAP_SHARED | MAP_POPULATE, fd, 0);
-    close(fd);
+    map_ = mmap(nullptr, capacity_, PROT_READ, MAP_SHARED, image_fd_, 0);
     if (map_ == MAP_FAILED)
       map_ = nullptr;
+    else
+      madvise(map_, std::min(capacity_, kLoomHotImageBytes),
+              MADV_POPULATE_READ);
     usable_.store(map_ != nullptr, std::memory_order_relaxed);
     return map_ != nullptr;
   }
   std::mutex mutex_;
+  mutable std::mutex resident_mutex_;
+  std::vector<std::int32_t> resident_;
   std::atomic<bool> enabled_{false};
   std::atomic<bool> usable_{false};
   std::atomic<bool> routing_{true};
@@ -1380,6 +1440,7 @@ private:
   std::string shm_dir_{"/dev/shm/"};
   std::string image_path_;
   pid_t child_{-1};
+  int image_fd_{-1};
   FILE* to_child_{nullptr};
   FILE* from_child_{nullptr};
   void* map_{nullptr};
@@ -1405,6 +1466,25 @@ bool Session::LoomConfigured() {
 
 std::size_t Session::LoomWholePromptTokens() {
   return LoomSidecar::Get().WholePromptTokens();
+}
+
+void Session::ReleaseLoomImage() {
+  LoomSidecar::Get().ReleaseImage();
+}
+
+bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
+  constexpr std::size_t kLoomDraftTail = 64;
+  if (!LoomSidecar::Get().Enabled() || tokens_.empty() ||
+      prompt.size() < tokens_.size() + kLoomContinueTail ||
+      prompt.size() > LoomSidecar::Get().WholePromptTokens() ||
+      !std::equal(tokens_.begin(), tokens_.end(), prompt.begin()))
+    return false;
+  const bool loom_whole = !MtpEnabled() && !(dflash_ && dflash_->executor);
+  const std::size_t prefix =
+      loom_whole ? prompt.size() : prompt.size() - (MtpEnabled() ? kLoomDraftTail : 1);
+  const std::size_t resident =
+      LoomSidecar::Get().ResidentPrefix(prompt.first(prefix));
+  return resident != 0 && prefix >= resident + kLoomContinueTail;
 }
 
 void Session::SetLoomRouting(bool enabled) {
@@ -1475,23 +1555,33 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
   const std::size_t kLoomMinTail =
       MtpEnabled() ? kLoomDraftTail : kLoomPlainTail;
   const bool loom_whole = !MtpEnabled() && !(dflash_ && dflash_->executor);
-  if (common == 0 && tokens_.empty() && prompt.size() > kLoomMinTail &&
-      LoomSidecar::Get().Enabled()) {
+  const bool loom_continue = common > 0 && LoomContinues(prompt);
+  if (loom_continue ||
+      (common == 0 && tokens_.empty() && prompt.size() > kLoomMinTail &&
+       LoomSidecar::Get().Enabled())) {
     const std::size_t prefix =
         loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
     const auto loom_start = std::chrono::steady_clock::now();
-    const auto image = LoomSidecar::Get().Prefill(prompt.first(prefix));
+    const auto image = loom_continue
+                           ? LoomSidecar::Get().Extend(prompt.first(prefix))
+                           : LoomSidecar::Get().Prefill(prompt.first(prefix));
     const auto loom_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - loom_start)
                              .count();
     std::string import_error;
     bool whole_logits = false;
-    if (!image.empty() && ImportLoomImage(image, prompt.first(prefix),
-                                          &import_error, &whole_logits)) {
+    loom_import_committed_ = false;
+    const bool imported =
+        !image.empty() && ImportLoomImage(image, prompt.first(prefix),
+                                          &import_error, &whole_logits);
+    if (!image.empty())
+      ReleaseLoomImage();
+    if (imported) {
       if (prefix == prompt.size() && !whole_logits) {
         std::fprintf(stderr,
                      "[loom] image carries no final row, using the engine\n");
         Reset();
+        common = 0;
         goto loom_done;
       }
       common = prefix;
@@ -1508,7 +1598,10 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
       std::fprintf(stderr,
                    "[loom] sidecar prefill failed (%s), using the engine\n",
                    import_error.c_str());
-      Reset();
+      if (!loom_continue || loom_import_committed_) {
+        Reset();
+        common = 0;
+      }
     }
   }
 loom_done:

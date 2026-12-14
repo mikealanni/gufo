@@ -1427,8 +1427,10 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens) {
   }
 
   const bool whole_prompt =
-      impl_->prefill_offset == 0 &&
-      impl_->prompt.size() <= impl_->runner->WholePromptPrefillTokens();
+      impl_->prompt.size() <=
+      impl_->runner->WholePromptPrefillTokens(
+          dynamic_cast<const TextRunnerState&>(impl_->lease.state()),
+          impl_->prompt, impl_->prefill_offset);
   if (whole_prompt)
     max_input_tokens = impl_->prompt.size();
 
