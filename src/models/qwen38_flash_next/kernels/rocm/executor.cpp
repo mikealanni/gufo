@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <sys/resource.h>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -976,7 +977,92 @@ void Session::PreserveSnapshots(std::uint32_t position,
   snapshot_mtp_position_ = std::min(snapshot_mtp_position_, mtp_position);
 }
 
+namespace {
+constexpr std::size_t kLazyChunk = 2ull << 20;
+constexpr std::size_t kLazyStep = 32ull << 20;
+constexpr std::uint32_t kLazyMarginRows = 64;
+
+bool LazyKvEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("GUFO_LAZY_KV");
+    if (e != nullptr && e[0] == '0')
+      return false;
+    rlimit limit{};
+    if (getrlimit(RLIMIT_NOFILE, &limit) == 0 && limit.rlim_cur < limit.rlim_max) {
+      limit.rlim_cur = limit.rlim_max;
+      (void)setrlimit(RLIMIT_NOFILE, &limit);
+    }
+    int dev = 0;
+    int ok = 0;
+    return hipGetDevice(&dev) == hipSuccess &&
+           hipDeviceGetAttribute(&ok,
+                                 hipDeviceAttributeVirtualMemoryManagementSupported,
+                                 dev) == hipSuccess &&
+           ok != 0;
+  }();
+  return on;
+}
+}  // namespace
+
+void Session::ReleaseLazy() noexcept {
+  if (lazy_.empty())
+    return;
+  (void)hipDeviceSynchronize();
+  for (auto& r : lazy_) {
+    ForgetAllocation(r.base);
+    std::size_t at = 0;
+    for (auto& [handle, bytes] : r.parts) {
+      (void)hipMemUnmap(r.base + at, bytes);
+      (void)hipMemRelease(handle);
+      at += bytes;
+    }
+    (void)hipMemAddressFree(r.base, r.reserved);
+  }
+  lazy_.clear();
+}
+
+bool Session::EnsureRows(std::uint32_t rows, std::string* error_msg) {
+  if (lazy_.empty())
+    return true;
+  const std::size_t want_rows = std::min<std::size_t>(rows, max_context_);
+  std::size_t need = (want_rows * lazy_row_bytes_ + kLazyStep - 1) / kLazyStep * kLazyStep;
+  int dev = 0;
+  (void)hipGetDevice(&dev);
+  hipMemAllocationProp prop = {};
+  prop.type = hipMemAllocationTypePinned;
+  prop.location.type = hipMemLocationTypeDevice;
+  prop.location.id = dev;
+  hipMemAccessDesc access = {};
+  access.location = prop.location;
+  access.flags = hipMemAccessFlagsProtReadWrite;
+  for (auto& r : lazy_) {
+    const std::size_t target = std::min(need, r.reserved);
+    if (target <= r.mapped)
+      continue;
+    const std::size_t bytes = target - r.mapped;
+    hipMemGenericAllocationHandle_t handle{};
+    hipError_t err = hipMemCreate(&handle, bytes, &prop, 0);
+    if (err == hipSuccess)
+      err = hipMemMap(r.base + r.mapped, bytes, 0, handle, 0);
+    if (err == hipSuccess)
+      err = hipMemSetAccess(r.base + r.mapped, bytes, &access, 1);
+    if (err == hipSuccess)
+      err = hipMemset(r.base + r.mapped, 0, bytes);
+    if (err != hipSuccess) {
+      (void)hipGetLastError();
+      AssignError(error_msg, std::string("out of GPU memory growing a session cache (") +
+                                 hipGetErrorString(err) + ", " +
+                                 std::to_string(bytes >> 20) + " MB)");
+      return false;
+    }
+    r.parts.emplace_back(handle, bytes);
+    r.mapped = target;
+  }
+  return true;
+}
+
 Session::~Session() {
+  ReleaseLazy();
   try {
     PreserveSnapshots(0, 0);
   } catch (...) {
@@ -1822,6 +1908,26 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
   s->attention_.resize(c.num_layers);
   auto& a = s->allocations_;
   const std::size_t kv_row = c.AttentionKvDim();
+  const bool lazy = LazyKvEnabled();
+  s->lazy_row_bytes_ = kv_row * sizeof(__half);
+  bool lazy_failed = false;
+  const auto kv_alloc = [&](std::size_t rows) -> __half* {
+    if (!lazy)
+      return Alloc<__half>(a, rows * kv_row, error_msg, &s->allocated_bytes_);
+    Session::LazyRegion r;
+    r.reserved = (rows * kv_row * sizeof(__half) + kLazyChunk - 1) / kLazyChunk * kLazyChunk;
+    void* base = nullptr;
+    if (hipMemAddressReserve(&base, r.reserved, 0, nullptr, 0) != hipSuccess) {
+      (void)hipGetLastError();
+      AssignError(error_msg, "could not reserve the session cache address range");
+      lazy_failed = true;
+      return nullptr;
+    }
+    r.base = static_cast<char*>(base);
+    RecordAllocation("scratch", base, r.reserved);
+    s->lazy_.push_back(std::move(r));
+    return static_cast<__half*>(base);
+  };
   const std::size_t conv_elems =
       static_cast<std::size_t>(c.ssm_conv_kernel - 1) * c.SsmConvChannels();
   const std::size_t state_elems = static_cast<std::size_t>(c.ssm_num_v_heads) *
@@ -1834,12 +1940,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
       l.state = Alloc<float>(a, state_elems, error_msg, &s->allocated_bytes_);
     } else {
       auto& at = s->attention_[il];
-      at.k_cache =
-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                        error_msg, &s->allocated_bytes_);
-      at.v_cache =
-          Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                        error_msg, &s->allocated_bytes_);
+      at.k_cache = kv_alloc(max_context);
+      at.v_cache = kv_alloc(max_context);
       at.index_k = Alloc<float>(
           a, static_cast<std::size_t>(s->index_capacity_) * c.indexer_head_dim,
           error_msg, &s->allocated_bytes_);
@@ -1864,12 +1966,8 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
                          std::max(options_.max_speculative, max_copy_rows())) *
                          c.HcDim(),
                      error_msg, &s->allocated_bytes_);
-    s->mtp_.k_cache =
-        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                      error_msg, &s->allocated_bytes_);
-    s->mtp_.v_cache =
-        Alloc<__half>(a, static_cast<std::size_t>(max_context) * kv_row,
-                      error_msg, &s->allocated_bytes_);
+    s->mtp_.k_cache = kv_alloc(max_context);
+    s->mtp_.v_cache = kv_alloc(max_context);
     s->mtp_.index_k =
         Alloc<float>(a, std::size_t{s->index_capacity_} * c.indexer_head_dim,
                      error_msg, &s->allocated_bytes_);
@@ -1878,11 +1976,15 @@ std::unique_ptr<Session> Executor::CreateSession(core::SessionMode mode,
         error_msg, &s->allocated_bytes_);
     s->mtp_.h = Alloc<float>(a, c.HcDim(), error_msg, &s->allocated_bytes_);
   }
+  if (lazy_failed)
+    return nullptr;
   for (void* p : a) {
     if (p == nullptr) {
       return nullptr;
     }
   }
+  if (!s->EnsureRows(kLazyMarginRows, error_msg))
+    return nullptr;
   // The zero fills above run on the null stream; nothing may read the new
   // buffers until they have landed.
   if (!Check(hipDeviceSynchronize(), "session init", error_msg)) {
@@ -5661,6 +5763,9 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
     AssignError(error_msg, "requested logit rows exceed the batch or limit");
     return false;
   }
+  if (session.owner_ == this && session.position_ + n <= session.max_context_ &&
+      !session.EnsureRows(session.position_ + n + kLazyMarginRows, error_msg))
+    return false;
   if (session.owner_ != this || session.position_ + n > session.max_context_) {
     AssignError(error_msg, "session context is full");
     return false;
@@ -5898,6 +6003,8 @@ bool Executor::ForwardPair(Session& session,
   std::uint32_t nB = 0;
   const TwoBankGuard two_bank_guard;
   if (!CanForwardPair(session, tokens.size(), n_logits, &nA, &nB, error_msg))
+    return false;
+  if (!session.EnsureRows(session.position_ + static_cast<std::uint32_t>(tokens.size()) + kLazyMarginRows, error_msg))
     return false;
   if (!session.CheckCancellation(error_msg))
     return false;
@@ -7117,6 +7224,8 @@ bool Executor::RestoreSnapshot(Session& session,
     AssignError(error_msg, "snapshot was taken with another model geometry");
     return false;
   }
+  if (!session.EnsureRows(std::max(h.position, h.mtp_position) + kLazyMarginRows, error_msg))
+    return false;
   if (h.has_mtp == 0) {
     h.mtp_position = 0;
     h.mtp_blocks = 0;
@@ -7766,6 +7875,8 @@ bool Executor::MtpForward(Session& session,
     return false;
   }
   if (!session.CheckCancellation(error_msg))
+    return false;
+  if (!session.EnsureRows(std::max(session.position_, session.mtp_.position) + n + kLazyMarginRows, error_msg))
     return false;
   if (!session.mtp_head_) {
     AssignError(error_msg, "no MTP block loaded");
