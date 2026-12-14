@@ -203,6 +203,11 @@ bool Executor::MtpForwardBatch(std::span<const MtpBatchItem> items,
         item.session->mtp_.position + n > item.session->max_context_) {
       return Fail(error, "invalid MTP body request");
     }
+    {
+      std::string lazy_error;
+      if (!item.session->EnsureRows(item.session->mtp_.position + static_cast<std::uint32_t>(n) + 64, &lazy_error))
+        return Fail(error, lazy_error.c_str());
+    }
     for (std::size_t j = 0; j < i; ++j) {
       if (items[j].session == item.session)
         return Fail(error, "MTP body requests must be independent");
@@ -741,6 +746,11 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
         item.session->position_ + item.tokens.size() >
             item.session->max_context_) {
       return Fail(error, "invalid session or chain in decode batch");
+    }
+    {
+      std::string lazy_error;
+      if (!item.session->EnsureRows(item.session->position_ + static_cast<std::uint32_t>(item.tokens.size()) + 64, &lazy_error))
+        return Fail(error, lazy_error.c_str());
     }
     for (std::size_t j = 0; j < i; ++j) {
       if (items[j].session == item.session) {

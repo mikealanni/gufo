@@ -185,6 +185,19 @@ private:
     bool residual_valid{false};
   };
 
+  /// Virtual range for one K or V cache whose physical pages are mapped as
+  /// the position grows, so an idle or short session holds little memory.
+  struct LazyRegion {
+    char* base{nullptr};
+    std::size_t reserved{0};
+    std::size_t mapped{0};
+    std::vector<std::pair<hipMemGenericAllocationHandle_t, std::size_t>> parts;
+  };
+  std::vector<LazyRegion> lazy_;
+  std::size_t lazy_row_bytes_{0};
+  [[nodiscard]] bool EnsureRows(std::uint32_t rows, std::string* error_msg);
+  void ReleaseLazy() noexcept;
+
   mutable bool cancelled_{false};
   std::uint64_t mutation_epoch_{0};
   const Executor* owner_{nullptr};
