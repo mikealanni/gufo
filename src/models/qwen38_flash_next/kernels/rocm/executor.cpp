@@ -1031,8 +1031,8 @@ bool Session::EnsureRows(std::uint32_t rows, std::string* error_msg) {
   });
   if (!grow)
     return true;
-  static std::mutex map_mutex;
-  const std::lock_guard<std::mutex> map_lock(map_mutex);
+  const std::lock_guard<std::mutex> map_lock(
+      gufo::hip::SnapshotTransfer::DeviceMutex());
   (void)hipDeviceSynchronize();
   int dev = 0;
   (void)hipGetDevice(&dev);
@@ -5134,8 +5134,11 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
     if (!Check(hipGraphLaunch(exec, stream_), "graph launch", error_msg)) {
       return false;
     }
-    if (first_launch.owns_lock())
+    if (first_launch.owns_lock()) {
+      if (!WaitStream(label, error_msg))
+        return false;
       first_launch.unlock();
+    }
     g_graph_log.Count(label, true);
   } else {
     if (!body()) {
