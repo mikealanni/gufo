@@ -1027,6 +1027,11 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
         visit(index, adjusted_at(index, penalty));
     }
   };
+  // Every penalty only lowers a logit, so a block whose raw maximum cannot
+  // beat the weakest kept entry cannot hold a penalized token that does.
+  const bool penalties_only_lower = config_.presence_penalty >= 0 &&
+                                    config_.frequency_penalty >= 0 &&
+                                    config_.repeat_penalty >= 1;
   const auto select_best = [&](std::size_t limit) {
     candidate_scratch_.clear();
     candidate_scratch_.reserve(limit);
@@ -1060,7 +1065,8 @@ void SamplerState::PrepareSelected(std::span<const float> logits) {
       // ID, so an equal later value loses the tie as well. NaN never raises the
       // block maximum and +inf keeps the block for the exact per-token path.
       if (candidate_scratch_.size() == limit &&
-          (penalty == penalty_counts_.end() || penalty->token >= end)) {
+          (penalties_only_lower || penalty == penalty_counts_.end() ||
+           penalty->token >= end)) {
         const float maximum = BlockMaximum(logits.subspan(begin, end - begin));
         if (static_cast<double>(maximum) <= candidate_scratch_.front().value)
           continue;
