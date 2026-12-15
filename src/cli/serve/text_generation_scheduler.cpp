@@ -26,6 +26,7 @@
 #include "src/cli/serve/generation_metrics.hpp"
 #include "src/cli/serve/logging.hpp"
 #include "src/cli/serve/stop_sequences.hpp"
+#include "src/core/wait_hook.hpp"
 #include "src/cli/serve/trace.hpp"
 
 namespace gufo::server {
@@ -1765,6 +1766,29 @@ struct TextGenerationScheduler::Impl {
     }
   }
 
+  void StepDecodeRound(
+      std::deque<std::shared_ptr<ScheduledRequest>>& decoding,
+      std::deque<std::shared_ptr<ScheduledRequest>>& capturing) {
+    const auto plan = runner_pool->SelectDecodePlan(decoding.size());
+    const std::size_t batch_size =
+        plan.kind == TextExecutionPlanKind::kBatched
+            ? std::min(decoding.size(), plan.physical_width)
+            : 1;
+    std::vector<std::shared_ptr<ScheduledRequest>> batch;
+    batch.reserve(batch_size);
+    for (std::size_t index = 0; index < batch_size; ++index)
+      batch.push_back(PopDecoder(decoding, false));
+    StepDecodeBatch(batch);
+    for (auto& request : batch) {
+      if (IsTerminal(request))
+        continue;
+      if (request->runner_request.SnapshotPending())
+        capturing.push_back(std::move(request));
+      else
+        decoding.push_back(std::move(request));
+    }
+  }
+
   [[nodiscard]] static bool HasDueDecoder(
       const std::deque<std::shared_ptr<ScheduledRequest>>& decoding) {
     return std::any_of(decoding.begin(), decoding.end(),
@@ -1930,8 +1954,24 @@ struct TextGenerationScheduler::Impl {
         auto request = std::move(prefilling.front());
         prefilling.pop_front();
         const auto prefill_began = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::duration hook_time{};
+        core::WaitHook() = [&]() -> bool {
+          if (decoding.empty())
+            return false;
+          const auto hook_began = std::chrono::steady_clock::now();
+          try {
+            StepDecodeRound(decoding, capturing);
+          } catch (...) {
+            core::WaitHook() = nullptr;
+            return false;
+          }
+          hook_time += std::chrono::steady_clock::now() - hook_began;
+          return true;
+        };
         StepPrefill(request, true);
-        decode_time_owed += std::chrono::steady_clock::now() - prefill_began;
+        core::WaitHook() = nullptr;
+        decode_time_owed +=
+            std::chrono::steady_clock::now() - prefill_began - hook_time;
         if (!IsTerminal(request)) {
           if (request->runner_request.SnapshotPending()) {
             capturing.push_back(std::move(request));

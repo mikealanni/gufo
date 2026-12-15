@@ -1533,7 +1533,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     AssignError(error_msg, "quantized GEMM tier initialization failed");
     return nullptr;
   }
-  if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
+  int least_priority = 0;
+  int greatest_priority = 0;
+  if (!Check(hipDeviceGetStreamPriorityRange(&least_priority,
+                                             &greatest_priority),
+             "hipDeviceGetStreamPriorityRange", error_msg) ||
+      !Check(hipStreamCreateWithPriority(&e->stream_, hipStreamDefault,
+                                         greatest_priority),
+             "hipStreamCreate", error_msg)) {
     return nullptr;
   }
   if (!Check(hipStreamCreate(&e->warm_stream_), "weight warm stream",

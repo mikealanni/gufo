@@ -20,11 +20,13 @@
 #include <fstream>
 #include <limits>
 #include <mutex>
+#include <future>
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
 
 #include "src/core/gguf_reader.hpp"
+#include "src/core/wait_hook.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen38_flash_next/continuation_hooks.hpp"
 #include "src/models/qwen38_flash_next/kernels/rocm/device_model.hpp"
@@ -1574,9 +1576,17 @@ bool Session::SyncImpl(std::span<const std::int32_t> prompt,
     const std::size_t prefix =
         loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
     const auto loom_start = std::chrono::steady_clock::now();
-    const auto image = loom_continue
-                           ? LoomSidecar::Get().Extend(prompt.first(prefix))
+    auto loom_job = std::async(std::launch::async, [&] {
+      return loom_continue ? LoomSidecar::Get().Extend(prompt.first(prefix))
                            : LoomSidecar::Get().Prefill(prompt.first(prefix));
+    });
+    while (loom_job.wait_for(std::chrono::seconds(0)) !=
+           std::future_status::ready) {
+      const auto& hook = core::WaitHook();
+      if (!hook || !hook())
+        loom_job.wait_for(std::chrono::milliseconds(1));
+    }
+    const auto image = loom_job.get();
     const auto loom_ms = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - loom_start)
                              .count();
