@@ -1925,10 +1925,13 @@ struct TextGenerationScheduler::Impl {
                         return request->result.tokens.empty();
                       });
       if (!prefilling.empty() && !decoding.empty() &&
-          (!due_decoder || assemble_initial_batch)) {
+          (decode_time_owed <= std::chrono::steady_clock::duration::zero() ||
+           assemble_initial_batch)) {
         auto request = std::move(prefilling.front());
         prefilling.pop_front();
+        const auto prefill_began = std::chrono::steady_clock::now();
         StepPrefill(request, true);
+        decode_time_owed += std::chrono::steady_clock::now() - prefill_began;
         if (!IsTerminal(request)) {
           if (request->runner_request.SnapshotPending()) {
             capturing.push_back(std::move(request));
@@ -1961,7 +1964,13 @@ struct TextGenerationScheduler::Impl {
           request->decode_due = false;
           batch.push_back(std::move(request));
         }
+        const auto decode_began = std::chrono::steady_clock::now();
         StepDecodeBatch(batch);
+        decode_time_owed = prefilling.empty()
+                               ? std::chrono::steady_clock::duration::zero()
+                               : decode_time_owed -
+                                     (std::chrono::steady_clock::now() -
+                                      decode_began);
         for (auto& request : batch) {
           if (!IsTerminal(request)) {
             if (request->runner_request.SnapshotPending())
@@ -2020,6 +2029,7 @@ struct TextGenerationScheduler::Impl {
           TextGenerationErrorCode::kDeviceLost, kDeviceLostMessage));
   std::vector<std::shared_ptr<ScheduledRequest>> device_lost_requests;
   std::size_t consecutive_active_prefill_chunks{0};
+  std::chrono::steady_clock::duration decode_time_owed{};
   std::uint64_t last_prefill_request_id{0};
   std::atomic<std::uint64_t> next_request_id{1};
   // Written by the scheduler thread and read by the stall monitor. `progress`
