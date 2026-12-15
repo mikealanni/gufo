@@ -287,6 +287,7 @@ private:
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
   void ResetImpl(bool reuse_mtp);
   std::vector<std::uint8_t> loom_payload_;
+  std::optional<std::int32_t> preanchor_;
   bool loom_import_committed_{false};
 
   bool Feed(std::span<const std::int32_t> tokens, std::string* error_msg,

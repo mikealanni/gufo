@@ -24,6 +24,7 @@
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 
 #include "src/core/gguf_reader.hpp"
 #include "src/core/wait_hook.hpp"
@@ -1983,7 +1984,9 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     return true;
   }
   const auto anchor_t0 = std::chrono::steady_clock::now();
-  const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
+  const auto anchor =
+      preanchor_ ? *std::exchange(preanchor_, std::nullopt)
+                 : static_cast<std::int32_t>(sampler.Sample(logits_));
   if (g_mtp_log.enabled) {
     g_mtp_log.anchor_ns += static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -2741,11 +2744,34 @@ bool Session::DecodeBatchImpl(std::span<const DecodeRequest> requests,
   }
   const auto cycle_start = std::chrono::steady_clock::now();
   std::vector<PendingDecode> pending(requests.size());
+  {
+    std::vector<std::future<void>> sampling_jobs;
+    sampling_jobs.reserve(requests.size());
+    for (const auto& r : requests) {
+      auto& session = *r.session;
+      if (r.result == nullptr || r.max_tokens == 0 || session.tokens_.empty() ||
+          session.ContextSize() <= session.tokens_.size() ||
+          session.model_->executor_->max_speculative() == 0)
+        continue;
+      sampling_jobs.push_back(std::async(std::launch::async, [&session, &r] {
+        try {
+          session.preanchor_ = static_cast<std::int32_t>(
+              r.sampler->Sample(session.logits_));
+        } catch (...) {
+          session.preanchor_.reset();
+        }
+      }));
+    }
+    for (auto& job : sampling_jobs)
+      job.get();
+  }
   for (std::size_t i = 0; i < requests.size(); ++i) {
     const auto& r = requests[i];
     try {
-      if (!r.session->PrepareDecode(r, &pending[i], &r.outcome->error, true,
-                                    batch_drafts)) {
+      const bool prepared = r.session->PrepareDecode(
+          r, &pending[i], &r.outcome->error, true, batch_drafts);
+      r.session->preanchor_.reset();
+      if (!prepared) {
         pending[i] = {};
       } else {
         pending[i].batch = true;
