@@ -1026,6 +1026,14 @@ bool Session::EnsureRows(std::uint32_t rows, std::string* error_msg) {
     return true;
   const std::size_t want_rows = std::min<std::size_t>(rows, max_context_);
   std::size_t need = (want_rows * lazy_row_bytes_ + kLazyStep - 1) / kLazyStep * kLazyStep;
+  const bool grow = std::any_of(lazy_.begin(), lazy_.end(), [&](const auto& r) {
+    return std::min(need, r.reserved) > r.mapped;
+  });
+  if (!grow)
+    return true;
+  static std::mutex map_mutex;
+  const std::lock_guard<std::mutex> map_lock(map_mutex);
+  (void)hipDeviceSynchronize();
   int dev = 0;
   (void)hipGetDevice(&dev);
   hipMemAllocationProp prop = {};
