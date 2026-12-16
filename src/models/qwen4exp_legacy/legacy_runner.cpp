@@ -502,6 +502,9 @@ ext::TextPrefillStep LegacyTextRunner::Prefill(
   if (offset > prompt.size()) {
     throw std::invalid_argument("prefill offset exceeds the prompt");
   }
+  if (offset != slot.position()) {
+    throw std::logic_error("prefill offset does not match retained state");
+  }
   const std::size_t remaining = prompt.size() - offset;
   const std::size_t budget =
       max_input_tokens == 0 ? remaining : std::min(remaining, max_input_tokens);
