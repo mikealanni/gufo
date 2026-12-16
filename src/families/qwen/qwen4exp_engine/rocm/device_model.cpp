@@ -7,7 +7,10 @@
 #include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <gufo/ext/experimental/ggml_dequant.hpp>
 #include <gufo/ext/experimental/managed_alloc.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
@@ -17,18 +20,18 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/npu_gemm.hpp"
 #include "src/families/qwen/qwen4exp_engine/weight_source.hpp"
 #include "src/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h"
-
 namespace gufo::models::qwen4exp::rocm {
 
 namespace qx = ext::qwen::qwen4exp;
-
 namespace {
 
 /// The quantized GEMM tier reads whole 256-element k-iterations, so a row
@@ -58,6 +61,52 @@ struct Uploaded {
   DeviceLayer mtp;
 };
 
+struct ExternalState {
+  std::uint8_t* base{nullptr};
+  std::unordered_map<std::string, ExternalWeightRange> ranges;
+  std::size_t tensors{0};
+  std::size_t bytes{0};
+  std::uint8_t* second_base{nullptr};
+  std::uint64_t second_total{0};
+};
+
+ExternalState& External() {
+  static ExternalState state;
+  return state;
+}
+
+/// Bytes one row of `type` occupies for a row length of `ne0`. Used to check
+/// that every device tensor's allocation matches the shape and type the loader
+/// believes it uploaded: a tensor whose bytes were reinterpreted under another
+/// type's layout still loads and still runs, and returns wrong numbers.
+std::size_t RowBytes(core::GgmlType type, std::size_t ne0) {
+  switch (type) {
+    case core::GgmlType::kF32:
+      return ne0 * 4;
+    case core::GgmlType::kF16:
+    case core::GgmlType::kBF16:
+      return ne0 * 2;
+    case core::GgmlType::kQ8_0:
+      return ne0 / 32 * 34;
+    case core::GgmlType::kQ5_1:
+      return ne0 / 32 * 24;
+    case core::GgmlType::kIQ4_NL:
+      return ne0 / 32 * 18;
+    case core::GgmlType::kIQ3_S:
+      return ne0 / 256 * 110;
+    case core::GgmlType::kIQ4_XS:
+      return ne0 / 256 * 136;
+    case core::GgmlType::kQ4_K:
+      return ne0 / 256 * 144;
+    case core::GgmlType::kQ5_K:
+      return ne0 / 256 * 176;
+    case core::GgmlType::kQ6_K:
+      return ne0 / 256 * 210;
+    default:
+      return 0;
+  }
+}
+
 /// Walks the model's tensors in upload order. With `weights` null the walk
 /// only measures: it sums the bytes every allocation would request and does
 /// no device work, so the weight placement can be decided from the tensors.
@@ -69,6 +118,8 @@ struct Uploader {
   std::size_t& bytes;
   std::size_t& max_half_cols;
   std::size_t& max_q8_cols;
+  std::size_t& max_dequant_elems;
+  std::size_t& max_tiled_bytes;
   std::string* error;
   bool ok{true};
   std::uint32_t shard_base{0};
@@ -282,12 +333,258 @@ struct Uploader {
     d.c12_side = side_ptr;
   }
 
+  /// Dense Q4_K/Q5_K/Q5_1 matrices run wide batches through an F16 copy, which
+  /// needs a weight scratch and F16 activation rows of their width.
+  void NoteDequant(const DeviceTensor& d) {
+    if (d.experts > 1 ||
+        (d.type != core::GgmlType::kQ4_K && d.type != core::GgmlType::kQ5_K &&
+         d.type != core::GgmlType::kQ5_1)) {
+      return;
+    }
+    max_dequant_elems = std::max<std::size_t>(
+        max_dequant_elems, static_cast<std::size_t>(d.rows) * d.cols);
+    max_half_cols = std::max<std::size_t>(max_half_cols, d.cols);
+  }
+
+  /// Abort on a tensor whose allocation disagrees with its declared type and
+  /// shape. Permanent: the failure this catches is silent, so it must be loud.
+  void CheckExtent(const DeviceTensor& d, std::string_view name,
+                   std::size_t bytes, core::GgmlType gguf_type) {
+    if (d.data == nullptr) {
+      return;
+    }
+    const std::size_t row = RowBytes(d.type, d.cols);
+    const std::size_t want =
+        row == 0 ? 0
+                 : row * static_cast<std::size_t>(d.rows) *
+                       static_cast<std::size_t>(
+                           std::max<std::uint32_t>(d.experts, 1));
+    if (row == 0 || bytes < want) {
+      std::fprintf(stderr,
+                   "device tensor extent mismatch: %s\n"
+                   "  gguf type : %s\n  dev type  : %s\n"
+                   "  rows x cols x experts : %u x %u x %u\n"
+                   "  bytes     : %zu   expected : %zu\n",
+                   std::string(name).c_str(),
+                   std::string(core::ToString(gguf_type)).c_str(),
+                   std::string(core::ToString(d.type)).c_str(), d.rows, d.cols,
+                   d.experts, bytes, want);
+      std::fflush(stderr);
+      std::abort();
+    }
+    if (d.type != gguf_type) {
+      std::fprintf(stderr,
+                   "device type differs from GGUF type: %s  %s -> %s  "
+                   "(%zu bytes, %u x %u)\n",
+                   std::string(name).c_str(),
+                   std::string(core::ToString(gguf_type)).c_str(),
+                   std::string(core::ToString(d.type)).c_str(), bytes, d.rows,
+                   d.cols);
+      std::fflush(stderr);
+      std::abort();
+    }
+  }
+
+  bool TryExternal(const TensorRef& t, DeviceTensor& d) {
+    const std::size_t size = t.SizeBytes();
+    constexpr std::size_t kMinSharedBytes = 256 * 1024;
+    const bool experts = t.name.find("_exps.") != std::string_view::npos;
+    if (shard_base == 0 && External().base != nullptr &&
+        (experts || size >= kMinSharedBytes)) {
+      const auto it = External().ranges.find(std::string(t.name));
+      bool identical = it != External().ranges.end() &&
+                       it->second.length == size && t.data != nullptr;
+      if (identical) {
+        constexpr std::size_t kProbeBytes = 4096;
+        constexpr std::size_t kProbes = 16;
+        constexpr std::size_t kFullChunkBytes = 16 * 1024 * 1024;
+        std::vector<std::uint8_t> probe(experts ? kProbeBytes
+                                                : kFullChunkBytes);
+        for (std::size_t at = 0; !experts && at < size && identical;
+             at += kFullChunkBytes) {
+          const std::size_t n = std::min(kFullChunkBytes, size - at);
+          identical =
+              hipMemcpy(probe.data(), External().base + it->second.offset + at,
+                        n, hipMemcpyDeviceToHost) == hipSuccess &&
+              std::memcmp(probe.data(),
+                          static_cast<const std::uint8_t*>(t.data) + at,
+                          n) == 0;
+        }
+        for (std::size_t i = 0; experts && i < kProbes && identical; ++i) {
+          const std::size_t at = size <= kProbeBytes
+                                     ? 0
+                                     : (size - kProbeBytes) * i / (kProbes - 1);
+          const std::size_t n = std::min(kProbeBytes, size);
+          identical =
+              hipMemcpy(probe.data(), External().base + it->second.offset + at,
+                        n, hipMemcpyDeviceToHost) == hipSuccess &&
+              std::memcmp(probe.data(),
+                          static_cast<const std::uint8_t*>(t.data) + at,
+                          n) == 0;
+        }
+      }
+      if (identical) {
+        d.data = External().base + it->second.offset;
+        d.type = t.type;
+        d.cols = static_cast<std::uint32_t>(t.cols);
+        d.rows = static_cast<std::uint32_t>(t.rows);
+        d.experts = static_cast<std::uint32_t>(t.experts);
+        External().tensors += 1;
+        External().bytes += size;
+        CheckExtent(d, t.name, size, t.type);
+        return true;
+      }
+    }
+    return TrySecond(t, d) || TryTiled(t, d);
+  }
+
+  static void TileGroup(const std::uint8_t* rows4, std::size_t kblocks,
+                        std::uint8_t* out) {
+    constexpr std::size_t kBlockBytes = 34;
+    constexpr std::size_t kScaleBytes = 2;
+    constexpr std::size_t kCodeBytes = 32;
+    constexpr std::size_t kGroupRows = 4;
+    const std::size_t codes = kGroupRows * kScaleBytes * kblocks;
+    for (std::size_t r = 0; r < kGroupRows; ++r) {
+      const std::uint8_t* row = rows4 + r * kblocks * kBlockBytes;
+      for (std::size_t kb = 0; kb < kblocks; ++kb) {
+        const std::size_t lane = kb * kGroupRows + r;
+        std::memcpy(out + lane * kScaleBytes, row + kb * kBlockBytes,
+                    kScaleBytes);
+        std::memcpy(out + codes + lane * kCodeBytes,
+                    row + kb * kBlockBytes + kScaleBytes, kCodeBytes);
+      }
+    }
+  }
+
+  /// Binds a Q8_0 projection to Loom's 4-row-grouped copy of it, checked
+  /// against the GGUF rows group by group.
+  bool TryTiled(const TensorRef& t, DeviceTensor& d) {
+    constexpr std::size_t kBlockBytes = 34;
+    constexpr std::size_t kGroupRows = 4;
+    constexpr std::size_t kAlign = 16;
+    constexpr std::size_t kChunkBytes = 16 * 1024 * 1024;
+    constexpr std::string_view kSuffixes[] = {"ssm_out.weight",
+                                              "attn_qkv_gate.weight"};
+    const std::size_t size = t.SizeBytes();
+    if (shard_base != 0 || External().base == nullptr || t.empty() ||
+        t.type != core::GgmlType::kQ8_0 || t.experts != 1 ||
+        t.data == nullptr || t.rows % kGroupRows != 0 || t.cols % 64 != 0) {
+      return false;
+    }
+    const bool wanted = std::any_of(
+        std::begin(kSuffixes), std::end(kSuffixes), [&](std::string_view s) {
+          return t.name.size() >= s.size() &&
+                 t.name.substr(t.name.size() - s.size()) == s;
+        });
+    if (!wanted) {
+      return false;
+    }
+    const auto it = External().ranges.find(std::string(t.name));
+    if (it == External().ranges.end() || it->second.length != size ||
+        it->second.offset % kAlign != 0) {
+      return false;
+    }
+    const std::size_t kblocks = t.cols / 32;
+    const std::size_t group_bytes = kGroupRows * kblocks * kBlockBytes;
+    const std::size_t groups = t.rows / kGroupRows;
+    const std::size_t per_chunk =
+        std::max<std::size_t>(1, kChunkBytes / group_bytes);
+    const auto* host = static_cast<const std::uint8_t*>(t.data);
+    std::vector<std::uint8_t> device(per_chunk * group_bytes);
+    std::vector<std::uint8_t> expected(group_bytes);
+    for (std::size_t g0 = 0; g0 < groups; g0 += per_chunk) {
+      const std::size_t n = std::min(per_chunk, groups - g0);
+      if (hipMemcpy(device.data(),
+                    External().base + it->second.offset + g0 * group_bytes,
+                    n * group_bytes, hipMemcpyDeviceToHost) != hipSuccess) {
+        return false;
+      }
+      for (std::size_t g = 0; g < n; ++g) {
+        TileGroup(host + (g0 + g) * group_bytes, kblocks, expected.data());
+        if (std::memcmp(device.data() + g * group_bytes, expected.data(),
+                        group_bytes) != 0) {
+          return false;
+        }
+      }
+    }
+    d.data = External().base + it->second.offset;
+    d.type = t.type;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = 1;
+    d.tiled4 = true;
+    External().tensors += 1;
+    External().bytes += size;
+    max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
+    max_tiled_bytes = std::max<std::size_t>(max_tiled_bytes, size);
+    return true;
+  }
+
+  /// Binds a tensor that Loom keeps untouched in its separate embedding root:
+  /// located by its first bytes, then verified over its whole length.
+  bool TrySecond(const TensorRef& t, DeviceTensor& d) {
+    constexpr std::size_t kMinSharedBytes = 256 * 1024;
+    constexpr std::size_t kPrefixBytes = 64;
+    constexpr std::size_t kChunkBytes = 64 * 1024 * 1024;
+    const std::size_t size = t.SizeBytes();
+    const bool eligible =
+        t.name == "token_embd.weight" || t.name.substr(0, 6) == "blk.0.";
+    if (shard_base != 0 || External().second_base == nullptr || !eligible ||
+        size < kMinSharedBytes || t.data == nullptr) {
+      return false;
+    }
+    const auto* host = static_cast<const std::uint8_t*>(t.data);
+    const std::uint64_t total = External().second_total;
+    std::vector<std::uint8_t> chunk(kChunkBytes + kPrefixBytes);
+    std::uint64_t found = total;
+    for (std::uint64_t at = 0; at < total && found == total;
+         at += kChunkBytes) {
+      const std::size_t n = static_cast<std::size_t>(
+          std::min<std::uint64_t>(kChunkBytes + kPrefixBytes, total - at));
+      if (n < kPrefixBytes ||
+          hipMemcpy(chunk.data(), External().second_base + at, n,
+                    hipMemcpyDeviceToHost) != hipSuccess) {
+        break;
+      }
+      const void* hit = memmem(chunk.data(), n, host, kPrefixBytes);
+      if (hit != nullptr) {
+        found = at + static_cast<std::uint64_t>(
+                         static_cast<const std::uint8_t*>(hit) - chunk.data());
+      }
+    }
+    if (found == total || found + size > total) {
+      return false;
+    }
+    std::vector<std::uint8_t> probe(16 * 1024 * 1024);
+    for (std::size_t at = 0; at < size; at += probe.size()) {
+      const std::size_t n = std::min(probe.size(), size - at);
+      if (hipMemcpy(probe.data(), External().second_base + found + at, n,
+                    hipMemcpyDeviceToHost) != hipSuccess ||
+          std::memcmp(probe.data(), host + at, n) != 0) {
+        return false;
+      }
+    }
+    d.data = External().second_base + found;
+    d.type = t.type;
+    d.cols = static_cast<std::uint32_t>(t.cols);
+    d.rows = static_cast<std::uint32_t>(t.rows);
+    d.experts = static_cast<std::uint32_t>(t.experts);
+    External().tensors += 1;
+    External().bytes += size;
+    CheckExtent(d, t.name, size, t.type);
+    return true;
+  }
+
   DeviceTensor Copy(const TensorRef& t) {
     DeviceTensor d;
     if (t.empty() || !ok || RejectFormat(t)) {
       return d;
     }
     const std::size_t size = t.SizeBytes();
+    if (TryExternal(t, d)) {
+      return d;
+    }
     void* ptr = nullptr;
     if (Allocate(&ptr, size + kTailMargin) != hipSuccess) {
       FailAllocation(t.name, size + kTailMargin);
@@ -313,6 +610,8 @@ struct Uploader {
     if (t.type == core::GgmlType::kBF16 || t.type == core::GgmlType::kF16) {
       max_half_cols = std::max<std::size_t>(max_half_cols, t.cols);
     }
+    CheckExtent(d, t.name, size, t.type);
+    NoteDequant(d);
     if (t.type == core::GgmlType::kQ8_0 && t.experts == 1) {
       max_q8_cols = std::max<std::size_t>(max_q8_cols, t.cols);
     }
@@ -730,6 +1029,22 @@ struct Uploader {
     DeviceTensor d;
     if (!ok) {
       return d;
+    }
+    // Row views of one fused tensor that are adjacent in the file stack to
+    // the whole tensor, which Loom keeps as one tiled matrix.
+    if (parts.size() == 2 && (*parts.begin())->type == core::GgmlType::kQ8_0) {
+      const TensorRef& first = **parts.begin();
+      const TensorRef& second = **(parts.begin() + 1);
+      if (!first.empty() && !second.empty() && first.name == second.name &&
+          first.type == second.type && first.cols == second.cols &&
+          static_cast<const std::uint8_t*>(first.data) + first.SizeBytes() ==
+              second.data) {
+        TensorRef whole = first;
+        whole.rows = first.rows + second.rows;
+        if (TryTiled(whole, d)) {
+          return d;
+        }
+      }
     }
     std::size_t rows = 0;
     std::size_t size = 0;
@@ -1470,7 +1785,6 @@ bool SplitFits(const ModelWeights& w, const distributed::TpPartition& partition,
   }
   return true;
 }
-
 }  // namespace
 
 DeviceModel::~DeviceModel() {
@@ -1650,6 +1964,286 @@ void WidenBF16(const std::uint16_t* src, float* dst,
   }
 }
 
+#ifdef GUFO_NPU
+const void* UntiledForNpu(const DeviceTensor& t, std::vector<void*>& temps);
+bool WholeNpuEnabled();
+
+std::unique_ptr<NpuGemm> CreateNpu(const Config& config, DeviceModel* m) {
+  // Wake the NPU before any heavy GPU work starts: resuming it re-initializes
+  // the SMU and PSP, which the GPU shares. A heartbeat then keeps it awake.
+  std::unique_ptr<NpuGemm> early_npu;
+  if (const char* dir = std::getenv("GUFO_NPU_DIR");
+      dir != nullptr && dir[0] != '\0') {
+    NpuGemm::Config cfg;
+    cfg.k = config.hidden_size;
+    // The runtime-M program serves any group size with one XCLBIN; it needs
+    // an instruction file per size, so it is used only when all are present.
+    const std::string mk = std::string(dir) + "/runtime_mk/";
+    const std::string hidden_text = std::to_string(config.hidden_size);
+    const auto mk_insts = [&](std::uint32_t rows) {
+      return mk + "insts_" + std::to_string(rows) + "x" + hidden_text +
+             "x1024_128x64x128.txt";
+    };
+    bool runtime_m =
+        std::getenv("GUFO_NPU_FIXED_M") == nullptr &&
+        std::filesystem::exists(mk + "final_4096xKx1024_128x64x128.xclbin");
+    for (std::uint32_t rows = 1024; rows <= 4096 && runtime_m; rows += 512) {
+      runtime_m = std::filesystem::exists(mk_insts(rows));
+    }
+    if (runtime_m) {
+      cfg.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
+      cfg.insts = mk_insts(4096);
+    } else {
+      cfg.xclbin = std::string(dir) + "/final_4096x" + hidden_text +
+                   "x1024_128x64x128.xclbin";
+      cfg.insts = std::string(dir) + "/insts_4096x" + hidden_text +
+                  "x1024_128x64x128.txt";
+    }
+    std::string npu_error;
+    early_npu = NpuGemm::Create(cfg, &npu_error);
+    if (early_npu == nullptr) {
+      std::fprintf(stderr, "NPU off: %s\n", npu_error.c_str());
+    } else if (runtime_m) {
+      bool ok = true;
+      for (std::uint32_t rows = 1024; rows < 4096 && ok; rows += 512) {
+        const int id = early_npu->AddProgram(mk_insts(rows), &npu_error);
+        ok = id >= 1;
+        m->npu_m_program_[rows / 512] = id;
+      }
+      m->npu_m_runtime_ = ok;
+      if (!ok) {
+        std::fprintf(stderr, "NPU runtime-M programs unavailable: %s\n",
+                     npu_error.c_str());
+      }
+    }
+    if (early_npu != nullptr) {
+      std::fprintf(stderr, "NPU prefill offload: on (%s)\n",
+                   m->npu_m_runtime_ ? "runtime-M" : "fixed-M");
+    }
+  }
+  return early_npu;
+}
+
+bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
+                     std::string* error_msg) {
+  std::string npu_error;
+  // GUFO_NPU_DIR names a directory holding the NPU kernel pair
+  // (final_4096x2560x1024_128x64x128.xclbin and the matching insts file).
+  constexpr std::uint32_t kMaxWholeSlices = 16;
+  constexpr std::uint32_t kRows = 16384;
+  // GUFO_NPU_SLICES sets how many 1024-row slices the NPU computes (the
+  // last rows of ssm_in); the GPU does the rest.
+  std::uint32_t kSlices = 6;
+  if (const char* sl = std::getenv("GUFO_NPU_SLICES"); sl != nullptr) {
+    kSlices = std::clamp(static_cast<std::uint32_t>(std::atoi(sl)), 1U, 12U);
+  }
+  const std::uint32_t kZRow0 = kRows - kSlices * npu->n();
+  std::size_t staged = 0;
+  std::uint32_t layers_on = 0;
+  // GUFO_NPU_LAYERS limits how many linear-attention layers use the NPU.
+  std::uint32_t layer_limit = 0xFFFFFFFFu;
+  if (const char* limit = std::getenv("GUFO_NPU_LAYERS"); limit != nullptr) {
+    layer_limit = static_cast<std::uint32_t>(std::atoi(limit));
+  }
+  for (auto& l : m->layers_) {
+    if (layers_on >= layer_limit) {
+      break;
+    }
+    if (l.ssm_in.data == nullptr || l.ssm_in.type != core::GgmlType::kQ8_0 ||
+        l.ssm_in.rows != kZRow0 + kSlices * npu->n() ||
+        l.ssm_in.cols != npu->k()) {
+      continue;
+    }
+    std::vector<int> ids;
+    std::vector<void*> untiled_temps;
+    const void* ssm_in_rows = UntiledForNpu(l.ssm_in, untiled_temps);
+    for (std::uint32_t i = 0; i < kSlices; ++i) {
+      const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+      if (id < 0) {
+        break;
+      }
+      NpuEncodeWeights(ssm_in_rows, l.ssm_in.cols, kZRow0 + i * npu->n(),
+                       npu->n(), npu->k(), 0, npu->k(), npu->Device(id),
+                       nullptr);
+      ids.push_back(id);
+      staged += npu->BBytes();
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+      ids.clear();
+    }
+    for (void* temp : untiled_temps) {
+      (void)hipFree(temp);
+    }
+    for (int id : ids) {
+      npu->FinalizeWeights(id);
+    }
+    if (ids.size() == kSlices) {
+      l.npu_z = std::move(ids);
+      ++layers_on;
+    }
+  }
+  // GUFO_NPU_GATE_SLICES sets how many 1024-row slices of attn_qkv (two
+  // heads' query and gate rows each) the NPU computes in the attention
+  // layers.
+  // Whole-projection mode leaves these slices unstaged: the two-bank path
+  // does not read them and they measured no gain.
+  const char* whole_env = std::getenv("GUFO_NPU_WHOLE");
+  const bool whole_requested =
+      whole_env != nullptr && whole_env[0] != '\0' && whole_env[0] != '0';
+  std::uint32_t gate_slices = whole_requested ? 0 : 12;
+  if (const char* gs = std::getenv("GUFO_NPU_GATE_SLICES"); gs != nullptr) {
+    gate_slices = std::min(static_cast<std::uint32_t>(std::atoi(gs)), 12U);
+  }
+  std::uint32_t gate_layers = 0;
+  for (auto& l : m->layers_) {
+    if (gate_slices == 0 || l.attn_qkv.empty() || l.attn_qkv.data == nullptr ||
+        l.attn_qkv.type != core::GgmlType::kQ8_0 || l.attn_qkv.rows != 13312 ||
+        l.attn_qkv.cols != npu->k()) {
+      continue;
+    }
+    std::vector<int> ids;
+    for (std::uint32_t i = 0; i < gate_slices; ++i) {
+      const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+      if (id < 0) {
+        break;
+      }
+      NpuEncodeWeights(l.attn_qkv.data, l.attn_qkv.cols, i * npu->n(), npu->n(),
+                       npu->k(), 0, npu->k(), npu->Device(id), nullptr);
+      ids.push_back(id);
+      staged += npu->BBytes();
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+      ids.clear();
+    }
+    for (int id : ids) {
+      npu->FinalizeWeights(id);
+    }
+    if (ids.size() == gate_slices) {
+      l.npu_gate = std::move(ids);
+      ++gate_layers;
+    }
+  }
+  if (gate_layers != 0) {
+    std::fprintf(stderr, "NPU: attention query/gate of %u layers\n",
+                 gate_layers);
+  }
+  // GUFO_NPU_SHEXP=0 keeps the shared expert gate and up projections on
+  // the GPU.
+  const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
+  std::uint32_t shexp_layers = 0;
+  for (auto& l : m->layers_) {
+    if ((shexp_env != nullptr && shexp_env[0] == '0') ||
+        l.shexp_gate.data == nullptr || l.shexp_up.data == nullptr ||
+        l.shexp_gate.type != core::GgmlType::kQ8_0 ||
+        l.shexp_up.type != core::GgmlType::kQ8_0 ||
+        l.shexp_gate.cols != npu->k() || l.shexp_up.cols != npu->k() ||
+        l.shexp_gate.rows != l.shexp_up.rows || l.shexp_gate.rows > npu->n()) {
+      continue;
+    }
+    std::vector<int> ids;
+    for (const DeviceTensor* w : {&l.shexp_gate, &l.shexp_up}) {
+      const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+      if (id < 0) {
+        break;
+      }
+      NpuEncodeWeights(w->data, w->cols, 0, w->rows, npu->k(), 0, npu->k(),
+                       npu->Device(id), nullptr);
+      ids.push_back(id);
+      staged += npu->BBytes();
+    }
+    if (hipDeviceSynchronize() != hipSuccess) {
+      ids.clear();
+    }
+    for (int id : ids) {
+      npu->FinalizeWeights(id);
+    }
+    if (ids.size() == 2) {
+      l.npu_shexp = std::move(ids);
+      ++shexp_layers;
+    }
+  }
+  if (shexp_layers != 0) {
+    std::fprintf(stderr, "NPU: shared expert of %u layers\n", shexp_layers);
+  }
+  std::uint32_t whole_layers = 0;
+  if (WholeNpuEnabled()) {
+    for (auto& l : m->layers_) {
+      if (l.linear && l.ssm_in.data != nullptr &&
+          l.ssm_in.type == core::GgmlType::kQ8_0 &&
+          l.ssm_in.rows % npu->n() == 0 &&
+          l.ssm_in.rows / npu->n() <= kMaxWholeSlices &&
+          l.ssm_in.cols == npu->k()) {
+        const std::uint32_t slices = l.ssm_in.rows / npu->n();
+        std::vector<int> ids;
+        std::vector<void*> untiled_temps;
+        const void* ssm_in_rows = UntiledForNpu(l.ssm_in, untiled_temps);
+        for (std::uint32_t i = 0; i < slices; ++i) {
+          const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+          if (id < 0)
+            break;
+          NpuEncodeWeights(ssm_in_rows, l.ssm_in.cols,
+                           static_cast<std::uint32_t>(i) * npu->n(), npu->n(),
+                           npu->k(), 0, npu->k(), npu->Device(id), nullptr);
+          ids.push_back(id);
+          staged += npu->BBytes();
+        }
+        if (hipDeviceSynchronize() != hipSuccess)
+          ids.clear();
+        for (void* temp : untiled_temps)
+          (void)hipFree(temp);
+        for (int id : ids)
+          npu->FinalizeWeights(id);
+        if (ids.size() == slices) {
+          l.npu_ssm_all = std::move(ids);
+          ++whole_layers;
+        }
+      }
+    }
+    for (auto& l : m->layers_) {
+      if (!l.linear && l.attn_qkv.data != nullptr &&
+          l.attn_qkv.type == core::GgmlType::kQ8_0 &&
+          l.attn_qkv.rows % npu->n() == 0 &&
+          l.attn_qkv.rows / npu->n() <= kMaxWholeSlices &&
+          l.attn_qkv.cols == npu->k()) {
+        const std::uint32_t slices = l.attn_qkv.rows / npu->n();
+        std::vector<int> ids;
+        for (std::uint32_t i = 0; i < slices; ++i) {
+          const int id = npu->NewBuffer(npu->BBytes(), &npu_error);
+          if (id < 0)
+            break;
+          NpuEncodeWeights(l.attn_qkv.data, l.attn_qkv.cols,
+                           static_cast<std::uint32_t>(i) * npu->n(), npu->n(),
+                           npu->k(), 0, npu->k(), npu->Device(id), nullptr);
+          ids.push_back(id);
+          staged += npu->BBytes();
+        }
+        if (hipDeviceSynchronize() != hipSuccess)
+          ids.clear();
+        for (int id : ids)
+          npu->FinalizeWeights(id);
+        if (ids.size() == slices) {
+          l.npu_qkv_all = std::move(ids);
+          ++whole_layers;
+        }
+      }
+    }
+  }
+  if (hipDeviceSynchronize() != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = "NPU weight staging failed";
+    }
+    return false;
+  }
+  std::fprintf(stderr, "NPU: z projection of %u layers, %.2f GiB staged\n",
+               layers_on,
+               static_cast<double>(staged) / (1024.0 * 1024.0 * 1024.0));
+  if (layers_on != 0 || whole_layers != 0) {
+    m->npu_ = std::move(npu);
+  }
+  return true;
+}
+#endif
+
 std::unique_ptr<DeviceModel> DeviceModel::Upload(
     const ModelWeights& w, const MtpWeights* mtp, qx::WeightSource& source,
     std::string* error_msg, bool q8_token_embd,
@@ -1693,6 +2287,9 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   std::unique_ptr<DeviceModel> m(new DeviceModel());
   m->config_ = w.config;
   m->trunk_heads_ = MixerHeads::All(w.config);
+#ifdef GUFO_NPU
+  std::unique_ptr<NpuGemm> early_npu = CreateNpu(w.config, m.get());
+#endif
   const bool split = partition != nullptr && partition->distributed();
   if (split) {
     std::string why;
@@ -1723,8 +2320,12 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     std::size_t bytes = 0;
     std::size_t max_half_cols = 1;
     std::size_t max_q8_cols = 32;
-    Uploader measure{*stager, nullptr,       conversions, allocations,
-                     bytes,   max_half_cols, max_q8_cols, error_msg};
+    std::size_t max_dequant_elems = 0;
+    std::size_t max_tiled_bytes = 0;
+    Uploader measure{
+        *stager,         nullptr,       conversions, allocations,
+        bytes,           max_half_cols, max_q8_cols, max_dequant_elems,
+        max_tiled_bytes, error_msg};
     measure.source = source;
     measure.q8_token_embd = q8_token_embd;
     measure.partition = split ? partition : nullptr;
@@ -1739,8 +2340,16 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
   }
   const hip::WeightAllocator weights(measured);
   std::vector<Conversion> conversions;
-  Uploader up{*stager,   &weights,          conversions,     m->allocations_,
-              m->bytes_, m->max_half_cols_, m->max_q8_cols_, error_msg};
+  Uploader up{*stager,
+              &weights,
+              conversions,
+              m->allocations_,
+              m->bytes_,
+              m->max_half_cols_,
+              m->max_q8_cols_,
+              m->max_dequant_elems_,
+              m->max_tiled_bytes_,
+              error_msg};
   up.measured = measured;
   up.source = source;
   up.shards = shards;
@@ -1808,7 +2417,106 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
     if (!duplicate)
       platform::ReleaseMappedPages(shards[i].data, shards[i].size);
   }
+#ifdef GUFO_NPU
+  if (early_npu != nullptr &&
+      !StageNpuWeights(std::move(early_npu), m.get(), error_msg)) {
+    return nullptr;
+  }
+#endif
   return m;
+}
+
+// ---- ported from fork (ours-only) ----
+
+#ifdef GUFO_NPU
+/// GGUF rows of a Loom-tiled Q8_0 tensor for a load-time reader. The rewrite
+/// is stream-ordered on the default stream; the caller frees `temps` after its
+/// next synchronize.
+const void* UntiledForNpu(const DeviceTensor& t, std::vector<void*>& temps) {
+  if (!t.tiled4) {
+    return t.data;
+  }
+  void* temp = nullptr;
+  const std::size_t bytes = std::size_t{t.rows} * (t.cols / 32) * 34;
+  if (hipMalloc(&temp, bytes) != hipSuccess ||
+      !DetileQ8_0(t.data, temp, t.rows, t.cols, nullptr)) {
+    std::fprintf(stderr, "Loom Q8_0 tile rewrite failed for NPU staging\n");
+    std::fflush(stderr);
+    std::abort();
+  }
+  temps.push_back(temp);
+  return temp;
+}
+#endif
+
+int DeviceModel::NpuProgramFor(std::uint32_t rows,
+                               std::uint32_t* run_tokens) const noexcept {
+  std::uint32_t run = 4096;
+  if (rows < 4096) {
+    if (!npu_m_runtime_) {
+      *run_tokens = 0;
+      return -1;
+    }
+    run = std::clamp<std::uint32_t>((rows + 511) / 512 * 512, 1024, 4096);
+  }
+  *run_tokens = run;
+  return npu_m_program_[run / 512];
+}
+
+bool SetExternalWeights(
+    int dmabuf_fd, std::uint64_t total_bytes,
+    std::unordered_map<std::string, ExternalWeightRange> ranges,
+    std::string* error) {
+  hipExternalMemoryHandleDesc handle{};
+  handle.type = hipExternalMemoryHandleTypeOpaqueFd;
+  handle.handle.fd = dmabuf_fd;
+  handle.size = total_bytes;
+  hipExternalMemory_t memory{};
+  hipError_t status = hipImportExternalMemory(&memory, &handle);
+  void* mapped = nullptr;
+  if (status == hipSuccess) {
+    hipExternalMemoryBufferDesc buffer{};
+    buffer.offset = 0;
+    buffer.size = total_bytes;
+    status = hipExternalMemoryGetMappedBuffer(&mapped, memory, &buffer);
+  }
+  if (status != hipSuccess) {
+    if (error != nullptr) {
+      *error = std::string("external weight import failed: ") +
+               hipGetErrorString(status);
+    }
+    return false;
+  }
+  External().base = static_cast<std::uint8_t*>(mapped);
+  External().ranges = std::move(ranges);
+  return true;
+}
+
+bool SetExternalSecondRoot(int dmabuf_fd, std::uint64_t total_bytes,
+                           std::string* error) {
+  hipExternalMemoryHandleDesc handle{};
+  handle.type = hipExternalMemoryHandleTypeOpaqueFd;
+  handle.handle.fd = dmabuf_fd;
+  handle.size = total_bytes;
+  hipExternalMemory_t memory{};
+  hipError_t status = hipImportExternalMemory(&memory, &handle);
+  void* mapped = nullptr;
+  if (status == hipSuccess) {
+    hipExternalMemoryBufferDesc buffer{};
+    buffer.offset = 0;
+    buffer.size = total_bytes;
+    status = hipExternalMemoryGetMappedBuffer(&mapped, memory, &buffer);
+  }
+  if (status != hipSuccess) {
+    if (error != nullptr) {
+      *error = std::string("second root import failed: ") +
+               hipGetErrorString(status);
+    }
+    return false;
+  }
+  External().second_base = static_cast<std::uint8_t*>(mapped);
+  External().second_total = total_bytes;
+  return true;
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

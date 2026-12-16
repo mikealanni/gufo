@@ -39,21 +39,18 @@
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
 #include "src/families/qwen/vision/device_input.hpp"
-
 namespace gufo::models::qwen4exp {
 class Session;
 }  // namespace gufo::models::qwen4exp
 namespace gufo::models::qwen4exp::rocm {
 class Executor;
 }  // namespace gufo::models::qwen4exp::rocm
-
 namespace gufo::ext::qwen::qwen4exp {
 /// The executor behind DefaultStages.
 struct DefaultStagesImpl {
   const models::qwen4exp::rocm::Executor* executor{nullptr};
 };
 }  // namespace gufo::ext::qwen::qwen4exp
-
 namespace gufo::models::qwen4exp::rocm {
 
 class Session;
@@ -144,6 +141,16 @@ public:
   void SetCancellationCheck(std::function<bool()> check);
   [[nodiscard]] bool CheckCancellation(std::string* error) const;
   [[nodiscard]] bool Cancelled() const noexcept { return cancelled_; }
+  /// Virtual-range growth for one K or V cache as the position grows. The
+  /// page-backed pool now maps the rows itself, so this only ever succeeds;
+  /// the two-bank prefill path still calls it before writing K/V.
+  [[nodiscard]] bool EnsureRows(std::uint32_t rows,
+                                std::string* error_msg) noexcept {
+    (void)rows;
+    (void)error_msg;
+    return true;
+  }
+  void ReleaseLazy() noexcept {}
   [[nodiscard]] std::uint64_t MutationEpoch() const noexcept {
     return mutation_epoch_;
   }
@@ -582,6 +589,14 @@ public:
                                                          bool moe) noexcept {
     return 2 * layer + (moe ? 1 : 0);
   }
+  [[nodiscard]] bool ForwardPair(Session& session,
+                                 std::span<const std::int32_t> tokens,
+                                 std::uint32_t n_logits, float* logits,
+                                 std::string* error_msg);
+  [[nodiscard]] bool CanForwardPair(const Session& session, std::size_t n,
+                                    std::uint32_t n_logits, std::uint32_t* nA,
+                                    std::uint32_t* nB,
+                                    std::string* error_msg = nullptr) const;
 
   struct BatchItem {
     Session* session;
@@ -770,6 +785,30 @@ public:
       std::span<std::uint8_t> payload, std::string* error_msg,
       std::shared_ptr<SnapshotState>* deferred = nullptr,
       std::shared_ptr<void> storage = {}) const;
+  /// Builds a snapshot payload from a Loom state image of whole pages.
+  [[nodiscard]] bool BuildLoomPayload(const Session& session,
+                                      std::span<const std::uint8_t> image,
+                                      std::span<const std::int32_t> tokens,
+                                      std::vector<std::uint8_t>* out,
+                                      std::size_t prefix,
+                                      std::string* error_msg) const;
+  /// Header-only payload for a GPU import of a registered Loom image.
+  [[nodiscard]] bool PrepareLoomGpuImport(const Session& session,
+                                          std::span<const std::uint8_t> image,
+                                          std::span<const std::int32_t> tokens,
+                                          std::vector<std::uint8_t>* out,
+                                          std::size_t prefix,
+                                          std::uint64_t* payload_bytes,
+                                          std::string* error_msg) const;
+  /// Whether a Loom image for `tokens` ends with the last residual row.
+  static void SetLoomDraftLayout(bool draft);
+  [[nodiscard]] static bool LoomImageHasRow(std::size_t image_bytes,
+                                            std::size_t tokens);
+  /// Final-norm and vocabulary logits for one Loom residual row (bf16).
+  [[nodiscard]] bool LoomHeadLogits(std::span<const std::uint8_t> row,
+                                    float* logits,
+                                    std::string* error_msg) const;
+  void ClearLoomGpuImport() const { loom_gpu_image_ = nullptr; }
   /// Reuse at most the rollback rows needed by the restored operation;
   /// restoration never grows scratch. Callers derive this bound from the
   /// restored policy (or the concrete verifier width in a diagnostic).
@@ -850,6 +889,10 @@ public:
 private:
   friend struct ExecutorTestAccess;  // capture failure injection in GPU tests
   friend class ext::qwen::qwen4exp::DefaultStages;
+
+  mutable const std::uint8_t* loom_gpu_image_ = nullptr;
+  mutable const std::uint8_t* loom_reg_ptr_ = nullptr;
+  mutable std::size_t loom_reg_len_ = 0;
   Executor() = default;
 
   /// One session's state as the core allocates it (mem::SessionState), and
@@ -897,6 +940,18 @@ private:
     std::uint32_t n;
     std::uint32_t k;
   };
+
+public:
+  struct PreparedNpu {
+    bool valid{false};
+    bool linear{false};
+    std::uint64_t ticket{0};
+    std::uint32_t groups{0};
+    std::uint32_t slices{0};
+    const int* c_ids{nullptr};
+  };
+
+private:
   bool Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
                 Q8Input* q, std::string* error_msg) const;
   /// Q8_1 rows of a small-batch input that its producer kernel already
@@ -936,6 +991,14 @@ private:
   /// buffer holds them, else PrepareHalfInput's rows.
   bool HalfRowsGemm(const DeviceTensor& w, const float* x, float* out,
                     std::uint32_t rows) const;
+  /// Whether a dense Q4_K/Q5_K/Q5_1 matrix fits the F16 weight scratch.
+  bool Expandable(const DeviceTensor& w) const;
+  /// Rewrites a Loom-tiled Q8_0 tensor into s_.untiled (stream-ordered) and
+  /// returns a GGUF-layout view of it.
+  bool Untile(const DeviceTensor& w, DeviceTensor* view,
+              std::string* error_msg) const;
+  /// Expands w into s_.w_half (stream-ordered); nullptr if it cannot.
+  const __half* ExpandHalf(const DeviceTensor& w) const;
   /// Whether a wide dense Q8_0 projection takes the F16 WMMA GEMM.
   bool DenseF16Route(const DeviceTensor& w, std::uint32_t n_tokens) const;
   void RoutedHints(const DeviceTensor& w, std::uint32_t n_tokens) const;
@@ -1140,6 +1203,20 @@ private:
   /// once, after allocating scratch (about 120 ms). Touches only scratch and
   /// restores DispatchState: no session or model state.
   bool CalibrateDecodeOverlap(std::string* error_msg);
+  bool ForwardBodyRange(Session& session, std::uint32_t n,
+                        std::uint32_t n_logits, bool download_logits,
+                        bool speculative, bool sparse, std::uint32_t start_pos,
+                        std::uint32_t pool_grid, std::uint32_t first_layer,
+                        std::uint32_t end_layer, std::string* error_msg,
+                        std::span<PrefillCheckpoint* const> checkpoints,
+                        bool initial_normed, bool upload_control,
+                        bool* out_normed, bool* out_res_is_half,
+                        bool premixed = false,
+                        const PreparedNpu* prepared = nullptr) const;
+  /// Waits for the main stream; fails the pass instead of hanging when the
+  /// device does not finish within kStallSeconds.
+  bool WaitStream(const char* label, std::string* error_msg) const;
+  mutable std::atomic<bool> gpu_stalled_{false};
 
   const DeviceModel* model_{nullptr};
   NgramTable* ngram_{nullptr};
@@ -1357,11 +1434,21 @@ private:
   hipEvent_t counts_ready_{nullptr};
   hipblasHandle_t blas_{nullptr};
   std::unique_ptr<BlasLt> blaslt_;
+  /// Device YaRN inverse-frequency table (`rotary_dim/2` floats) and its
+  /// attention-score scale, uploaded once in Create. `d_yarn_inv_` is null when
+  /// YaRN is disabled, so every RoPE kernel falls back to plain theta math
+  /// (byte-identical to the pre-YaRN path).
+  float* d_yarn_inv_{nullptr};
+  float yarn_mscale_{1.0F};
 
   // Scratch, sized for max_batch tokens. Names follow reference.cpp.
   struct Scratch {
     std::int32_t* tokens;
-    void* x_half;   ///< activations narrowed to the weight's 16-bit type
+    void* x_half;  ///< activations narrowed to the weight's 16-bit type
+    std::size_t half_capacity{0};  ///< element capacity of x_half
+    void* untiled{nullptr};  ///< GGUF-row rewrite of one Loom-tiled Q8_0 matrix
+    void* w_half;  ///< F16 copy of one dense K-quant/Q5_1 matrix (wide batches)
+    std::size_t w_half_capacity{0};  ///< element capacity of w_half
     void* x_q8[2];  ///< Q8_1 activations of a decode batch, alternating
     /// Q8_1 rows of a decode batch written by the kernel that produces
     /// them: xn by HcCombine, lo by SiluScale, mixed by the mix epilogue.
@@ -1420,6 +1507,9 @@ private:
     // moe
     float* router;
     std::int32_t* ids;
+    /// Expert 0 for the dense quantized head, which the MoE vector kernel
+    /// reads as a one-expert weight.
+    std::int32_t* dense_ids;
     std::uint32_t* expert_counts;
     // Routed WMMA route: 16-row padded bucket bounds, scatter cursors, the
     // compact row -> (token, slot) maps and the tiled Q8 gathered rows.
@@ -1480,6 +1570,41 @@ private:
   [[nodiscard]] Scratch RowScratch(const Scratch& base, std::uint32_t offset,
                                    const MixerHeads& heads) const;
   void UseScratch(const Scratch& scratch) const;
+
+  void SetScratchHost(const Scratch& scratch, Session::Control* control,
+                      std::int32_t* tokens);
+  [[nodiscard]] bool AllocateScratch(std::size_t T, Scratch* out,
+                                     const Scratch* base,
+                                     std::string* error_msg);
+  [[nodiscard]] bool EnsureBankBScratch(std::string* error_msg);
+  mutable Scratch bank_b_scratch_{};
+  bool bank_b_allocated_{false};
+  Session::Control* bank_b_control_host_{nullptr};
+  std::int32_t* bank_b_tokens_host_{nullptr};
+  /// Bank B's half of the routed tile/counts staging. HIP does not order
+  /// copy-engine transfers against each other within one stream, so a
+  /// `hipEventSynchronize` on the counts event does not prove bank A's tile
+  /// map upload has drained; the two banks must not share the pinned source
+  /// buffers (see FIX-ple-prefetch-race.md). Selected by `route_bank_`.
+  std::uint32_t* bank_b_counts_host_{nullptr};
+  std::int32_t* bank_b_tiles_host_{nullptr};
+  hipEvent_t bank_b_counts_ready_{nullptr};
+  /// 0 while A/default staging is live, 1 while bank B's is; switched only by
+  /// `SetScratchHost`, which drains the stream first so no in-flight copy of
+  /// the outgoing bank's pinned buffers can read the new contents.
+  mutable std::uint32_t route_bank_{0};
+  /// Whether each bank's expert counts are zero already, so the next count
+  /// pass skips its fill.
+  mutable bool counts_clean_[2]{false, false};
+  std::uint32_t* RouteCountsHost() const {
+    return route_bank_ == 1 ? bank_b_counts_host_ : counts_host_;
+  }
+  std::int32_t* RouteTilesHost() const {
+    return route_bank_ == 1 ? bank_b_tiles_host_ : tiles_host_;
+  }
+  hipEvent_t RouteCountsReady() const {
+    return route_bank_ == 1 ? bank_b_counts_ready_ : counts_ready_;
+  }
   bool DenseBatch(const DeviceTensor& w, const float* x, float* out,
                   std::uint32_t rows, std::string* error_msg) const;
   bool GatedDenseBatch(const DeviceLayer& l, const float* x, float* out,
@@ -1583,6 +1708,12 @@ private:
   bool ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
                         std::string* error) const;
   mutable const float* selected_logits_{nullptr};
+  /// Last `dflash_rows` trunk residual means, sized once at Create.
+  float* dflash_capture_{nullptr};
+  std::uint32_t dflash_capture_rows_{0};
+  bool dflash_captures_last_layer_{false};
+  bool dflash_mixed_input_{false};
+  std::vector<std::uint32_t> dflash_taps_;
   [[nodiscard]] const float* VerificationLogits() const {
     return selected_logits_ != nullptr ? selected_logits_ : s_.logits;
   }
@@ -1608,6 +1739,21 @@ private:
   /// Reused only after the preceding forward has drained its stream.
   mutable hip::HostAllocations host_allocations_;
   float* host_emb_{nullptr};
+  /// Second pinned n-gram buffer. Prefill reads the next chunk's rows into
+  /// whichever buffer the current chunk is not using, so the table reads run
+  /// while the GPU computes instead of after it.
+  float* host_emb_ahead_{nullptr};
+  mutable const float* ple_src_{nullptr};  ///< rows the next upload reads
+  struct PleAhead {
+    bool valid{false};
+    const Session* owner{nullptr};
+    std::vector<std::int32_t> tokens;
+    NgramHistory before;  ///< session state the read assumed
+    NgramHistory after;   ///< session state once these tokens are consumed
+    float* buffer{nullptr};
+  };
+  mutable PleAhead ple_ahead_;
+  mutable std::span<const std::int32_t> ple_lookahead_;
   mutable std::vector<std::uint32_t> host_rows_;
   mutable std::vector<NgramGatherOwner> ngram_owners_;
   mutable bool ple_pending_{false};
@@ -1659,6 +1805,30 @@ private:
   /// Waits for the stream and copies the staged rows out.
   [[nodiscard]] bool WaitDeferredRows(std::string* error_msg) const;
   std::int32_t* mtp_token_host_{nullptr};
+  /// Draft-head vocabulary subset (GUFO_MTP_VOCAB): the first rows of the
+  /// output matrix plus a tail range holding the special tokens. Verification
+  /// still scores the full vocabulary, so only drafting is approximate.
+  std::uint32_t mtp_head_rows_{0};
+  std::uint32_t mtp_tail_rows_{0};
+  std::uint32_t mtp_tail_base_{0};
+  /// Two-bit sketch of the draft head rows (Q6_K output only): greedy draft
+  /// steps read it instead of the head and rescore the rows near the largest
+  /// sketch logit exactly. Null codes without one.
+  struct DraftSketch {
+    const void* codes{nullptr};
+    const void* scales{nullptr};
+    const float* row_scales{nullptr};
+    std::uint32_t* counters{nullptr};
+  };
+  DraftSketch mtp_sketch_;
+  [[nodiscard]] std::uint32_t MtpTokenId(
+      std::uint32_t index, bool full_vocab = false) const noexcept {
+    if (full_vocab)
+      return index;
+    return mtp_head_rows_ != 0 && index >= mtp_head_rows_
+               ? index - mtp_head_rows_ + mtp_tail_base_
+               : index;
+  }
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
@@ -1693,6 +1863,43 @@ private:
   // and the half type), so a projection over the same rows skips its
   // activation pass. Cleared whenever the source buffer is rewritten.
   mutable const float* q8t_src_{nullptr};
+  /// NPU staging buffers (activation tiles and six output slices), -1 / empty
+  /// when the NPU is not in use.
+  /// One A buffer and kNpuSlicesMax C buffers per 4096-token group of a chunk.
+  /// Banked by `route_bank_`: the two banks run their forward passes
+  /// concurrently and Submit writes results into these host slots
+  /// asynchronously, so a shared pool tears the other bank's outputs
+  /// (observed as dequant overflow Infs; see FIX-ple-prefetch-race.md).
+  std::array<std::vector<int>, 2> npu_a_{};
+  std::array<std::vector<int>, 2> npu_a_lo_{};
+  std::array<std::vector<int>, 2> npu_c_{};
+  /// Device table of the C streams' GPU pointers, [group][kNpuSlicesMax]; the
+  /// GDN epilogue reads z from them directly. Null when unavailable.
+  std::array<const std::uint8_t**, 2> npu_c_dev_{};
+  const std::vector<int>& NpuA() const { return npu_a_[route_bank_]; }
+  const std::vector<int>& NpuALo() const { return npu_a_lo_[route_bank_]; }
+  const std::vector<int>& NpuC() const { return npu_c_[route_bank_]; }
+  const std::uint8_t** NpuCDev() const {
+    return const_cast<const std::uint8_t**>(npu_c_dev_[route_bank_]);
+  }
+  std::array<std::vector<int>, 2> npu_whole_a_{};
+  std::array<std::vector<int>, 2> npu_whole_c_{};
+  std::uint32_t npu_whole_groups_{0};
+  bool npu_whole_enabled_{false};
+  struct WholeStreams {
+    const std::uint8_t* const* table{nullptr};  ///< [group * 16 + slice]
+    std::uint32_t groups{0};
+    std::uint32_t group_tokens{0};
+    std::uint32_t slices{0};  ///< C streams per group
+  };
+  /// Set while a whole-projection linear layer runs: its qkv/z values are read
+  /// straight from the NPU streams (fused convolution, z in the epilogue).
+  /// Banked: the whole path's C buffers are per bank, so each bank needs its
+  /// own view of the table while its layer runs.
+  mutable std::array<WholeStreams, 2> whole_streams_{};
+  WholeStreams& Whole() const { return whole_streams_[route_bank_]; }
+  mutable void* gdn_chunk_scratch_{nullptr};
+  mutable std::size_t gdn_chunk_scratch_bytes_{0};
   mutable std::uint32_t q8t_rows_{0};
   mutable std::size_t q8t_cols_{0};
   mutable const float* half_src_{nullptr};
@@ -1735,6 +1942,33 @@ private:
     hip::SteeringTerm steer{};
   };
   mutable PendingCombine pending_combine_;
+  struct BankCache {
+    const float* half_src_{nullptr};
+    std::uint32_t half_rows_{0};
+    std::uint32_t half_cols_{0};
+    bool half_bf16_{false};
+
+    const float* q8t_src_{nullptr};
+    std::uint32_t q8t_rows_{0};
+    std::uint32_t q8t_cols_{0};
+
+    ReadyRows xn_q8_ready_{};
+    ReadyRows mixed_q8_ready_{};
+    /// See Combine: a decode combine handed to the next mixer's launch.
+    PendingCombine pending_combine_{};
+
+    bool shexp_half_ready_{false};
+    bool moe_pending_{false};
+    bool xn_half_{false};
+    const float* inject_fused_{nullptr};
+    std::uint32_t inject_parts_{1};
+    unsigned q8_slot_{0};
+
+    bool normed{false};
+    bool res_is_half{false};
+  };
+  void SaveCache(BankCache* cache) const;
+  void LoadCache(const BankCache& cache) const;
   mutable std::vector<std::uint32_t> hook_layers_;
   mutable std::function<void()> hook_;
   mutable void* hook_park_{nullptr};  ///< parked rows; allocated on first use
@@ -1768,9 +2002,7 @@ private:
   static constexpr std::uint32_t kMoeDownQ8Rows = 1024;
   void* indexer_fused_state_{nullptr};  ///< IndexerDecodeFused's counters
 };
-
 }  // namespace gufo::models::qwen4exp::rocm
-
 namespace gufo::ext::qwen::qwen4exp {
 
 /// Layer and LayerEdit over device layers.
@@ -1835,7 +2067,6 @@ struct MtpHeadArgs {
   bool candidates;
   const models::qwen4exp::rocm::Session* draft;
 };
-
 }  // namespace gufo::ext::qwen::qwen4exp
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_EXECUTOR_HPP_

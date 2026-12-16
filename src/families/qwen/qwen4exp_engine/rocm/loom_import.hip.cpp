@@ -1,7 +1,8 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
-#include "kernels.hpp"
+#include <algorithm>
+#include <cstdint>
 
 namespace gufo::models::qwen4exp::rocm {
 namespace {
