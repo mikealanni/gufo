@@ -30,6 +30,8 @@ gufo_extension_target(
     gufo_inkling
     gufo_qwen_legacy_rocm
     gufo_core
+    gufo_cache_hip
+    gufo_ext_hip
     hip::host
     roc::rocblas
     roc::rocsolver

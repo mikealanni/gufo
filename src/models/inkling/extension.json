@@ -21,11 +21,33 @@
         "inkling"
       ],
       "target": "gufo_inkling_hip",
-      "entry": "inkling_provider_register"
+      "entry": "inkling_provider_register",
+      "speculative": [
+        "dflash2"
+      ],
+      "serving": {
+        "draft_options": {
+          "dflash2": "--dflash-model"
+        }
+      }
     }
   ],
   "models": [],
-  "options": [],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "inkling"
+      ],
+      "help": "DSpark/DFlash draft model path for speculative decoding"
+    }
+  ],
   "targets": {
     "gufo_inkling": {
       "requires": []

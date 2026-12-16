@@ -14,8 +14,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
 #include "src/families/qwen/legacy_rocm/legacy_text.hpp"
+#include "src/families/qwen/legacy_rocm/snapshot_cache.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/formats/json/cpp/json.hpp"
 #include "src/models/inkling/chat_template.hpp"
@@ -23,6 +23,7 @@
 #include "src/models/inkling/runtime/config.hpp"
 #include "src/runtime/cache/adapter.hpp"
 #include "src/runtime/cache/component_resources.hpp"
+#include "src/runtime/hip/component_cache_resources.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/runtime/sampling/sampling.hpp"
 
@@ -39,6 +40,7 @@ using ext::TextModelRunner;
 using ext::TextPrefillStep;
 using ext::TextRunnerDescriptor;
 using ext::TextRunnerResourceClaim;
+using ext::TextRunnerAdvance;
 using ext::TextRunnerState;
 using ext::TextRunnerToken;
 
@@ -152,38 +154,39 @@ private:
 
 class InklingState final : public TextRunnerState {
 public:
-  InklingState(const std::shared_ptr<gpu::Model>& model,
-               std::uint32_t max_context) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Inkling session: " + error);
-    }
-  }
+  using Slot = legacy::SnapshotAdapter<gpu::Session>::Slot;
+
+  explicit InklingState(Slot& slot) : slot_(&slot) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
-    position_ = 0;
+    try {
+      slot_->reset(*slot_->session);
+    } catch (...) {
+    }
+    slot_->position = 0;
     translator = {};
   }
 
   [[nodiscard]] ext::TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
-    return {.per_request_state_bytes = session_->AllocatedBytes(),
+    return {.per_request_state_bytes = slot_->session->AllocatedBytes(),
             .temporary_scratch_bytes = 0};
   }
 
-  [[nodiscard]] gpu::Session& session() const { return *session_; }
-  [[nodiscard]] std::size_t position() const noexcept { return position_; }
-  void set_position(std::size_t position) noexcept { position_ = position; }
+  [[nodiscard]] gpu::Session& session() const { return *slot_->session; }
+  [[nodiscard]] std::size_t position() const noexcept {
+    return slot_->position;
+  }
+  void set_position(std::size_t position) noexcept {
+    slot_->position = position;
+  }
 
   InklingOutputTranslator translator;
   double draft_yield{2.0};
   std::size_t plain_steps{0};
 
 private:
-  std::unique_ptr<gpu::Session> session_;
-  std::size_t position_{0};
+  Slot* slot_;
 };
 
 InklingState& Require(TextRunnerState& state) {
@@ -238,6 +241,10 @@ public:
       probe->PrepareDraft();
     }
     session_bytes_ = probe->AllocatedBytes();
+    state_bytes_ = session_bytes_ +
+                   static_cast<std::size_t>(model_->config().vocab_unpadded) *
+                       sizeof(float) +
+                   (std::size_t{256} << 20);
   }
 
   void Warmup() const {
@@ -308,7 +315,7 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = draft_width_ > 0,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
             },
         .sampling_defaults =
             sampling::TextSamplingDefaults{values, values, values},
@@ -337,7 +344,13 @@ public:
   }
 
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    std::vector<TextExecutionPlan> plans{
+        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t width = 2; width <= gpu::Model::kMaxDecodeBatch; ++width) {
+      plans.push_back(
+          {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+    }
+    return plans;
   }
 
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
@@ -424,19 +437,85 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
-  CreateComponentCacheResources(cache::ResourceLedger&,
-                                std::size_t) const override {
-    return legacy::NoCacheResources(identity_);
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t ram_bytes) const override {
+    return MakeResources(ledger, std::nullopt);
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(
+      cache::ResourceLedger& ledger, std::size_t ram_bytes,
+      std::size_t sessions) const override {
+    return MakeResources(ledger, gufo::hip::PlanComponentTransfers(sessions));
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources> MakeResources(
+      cache::ResourceLedger& ledger,
+      std::optional<gufo::hip::ComponentTransferPlan> transfers) const {
+    gufo::hip::ComponentCacheHooks hooks;
+    hooks.host_ceiling = [] { return ext::HostSnapshotCeilingBytes(); };
+    hooks.warn = [](std::string_view message) {
+      std::fprintf(stderr, "[inkling cache] %.*s\n", int(message.size()),
+                   message.data());
+    };
+    hooks.info = hooks.warn;
+    if (transfers) {
+      hooks.transfer_streams = transfers->native_streams;
+      hooks.transfer_leases = transfers->leases;
+    }
+    typename legacy::SnapshotAdapter<gpu::Session>::Hooks state_hooks;
+    state_hooks.create = [model = model_, max_context = max_context_,
+                          draft = draft_width_] {
+      std::string error;
+      auto session = model->CreateSession(max_context, &error);
+      if (session == nullptr) {
+        throw std::runtime_error("Failed to create Inkling session: " + error);
+      }
+      if (draft > 0) {
+        session->PrepareDraft();
+      }
+      return session;
+    };
+    state_hooks.reset = [](gpu::Session& session) { session.Reset(); };
+    state_hooks.capture = [](gpu::Session& session) {
+      std::string error;
+      auto snapshot = session.SaveSnapshot(&error);
+      if (snapshot == nullptr) {
+        throw std::runtime_error("Inkling snapshot failed: " + error);
+      }
+      std::vector<std::uint8_t> payload(snapshot->PayloadBytes());
+      if (!snapshot->CopyPayloadTo(payload)) {
+        throw std::runtime_error("Inkling snapshot copy failed");
+      }
+      return payload;
+    };
+    state_hooks.restore = [](gpu::Session& session,
+                             std::span<const std::uint8_t> payload) {
+      std::string error;
+      if (!session.RestoreSnapshot(payload, &error)) {
+        throw std::runtime_error("Inkling snapshot restore failed: " + error);
+      }
+      return static_cast<std::size_t>(session.Position());
+    };
+    state_hooks.state_bytes = state_bytes_;
+    state_hooks.identity = identity_;
+    return gufo::hip::CreateHipComponentCacheResources(
+        std::make_unique<legacy::SnapshotAdapter<gpu::Session>>(
+            std::move(state_hooks)),
+        ledger, std::move(hooks));
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
-      cache::Adapter&, cache::Slot&) const override {
-    return std::make_unique<InklingState>(model_, max_context_);
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    (void)dynamic_cast<legacy::SnapshotAdapter<gpu::Session>&>(adapter);
+    return std::make_unique<InklingState>(
+        dynamic_cast<InklingState::Slot&>(slot));
   }
 
   void ReconcileComponentState(TextRunnerState& state,
                                std::size_t position) const override {
-    if (Require(state).position() != position) {
+    auto& inkling = Require(state);
+    if (inkling.position() != position) {
       throw std::logic_error(
           "Inkling restored position does not match the cache frontier");
     }
@@ -504,6 +583,69 @@ public:
     }
     inkling.set_position(inkling.position() + 1);
     inkling.translator.Feed(tokenizer_->DecodeToken(token));
+  }
+
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    if (advances.size() < 2 || advances.size() > gpu::Model::kMaxDecodeBatch) {
+      TextModelRunner::AdvanceBatch(advances);
+      return;
+    }
+    struct Lane {
+      const TextRunnerAdvance* advance;
+      InklingState* inkling;
+      std::int32_t input;
+    };
+    std::vector<Lane> lanes;
+    lanes.reserve(advances.size());
+    for (const auto& advance : advances) {
+      try {
+        auto& inkling = Require(advance.state.get());
+        const std::int32_t input = EngineTokens({&advance.token, 1}).front();
+        lanes.push_back({&advance, &inkling, input});
+      } catch (...) {
+        if (advance.failure == nullptr) {
+          throw;
+        }
+        *advance.failure = std::current_exception();
+      }
+    }
+    if (lanes.size() < 2) {
+      AdvanceLanesIndividually(lanes);
+      return;
+    }
+    std::vector<gpu::Session*> sessions;
+    std::vector<std::int32_t> inputs;
+    sessions.reserve(lanes.size());
+    inputs.reserve(lanes.size());
+    for (const auto& lane : lanes) {
+      sessions.push_back(&lane.inkling->session());
+      inputs.push_back(lane.input);
+    }
+    std::string error;
+    if (!model_->DecodeBatch(sessions, inputs, &error)) {
+      AdvanceLanesIndividually(lanes);
+      return;
+    }
+    for (const auto& lane : lanes) {
+      lane.inkling->set_position(lane.inkling->position() + 1);
+      lane.inkling->translator.Feed(
+          tokenizer_->DecodeToken(lane.advance->token));
+    }
+  }
+
+  template<typename LaneRange>
+  void AdvanceLanesIndividually(const LaneRange& lanes) const {
+    for (const auto& lane : lanes) {
+      try {
+        Advance(*lane.inkling, lane.advance->token);
+      } catch (...) {
+        if (lane.advance->failure == nullptr) {
+          throw;
+        }
+        *lane.advance->failure = std::current_exception();
+      }
+    }
   }
 
   [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
@@ -617,6 +759,7 @@ private:
   std::size_t draft_width_;
   cache::Identity identity_;
   std::size_t session_bytes_{0};
+  std::size_t state_bytes_{0};
 };
 
 }  // namespace
@@ -651,12 +794,21 @@ std::shared_ptr<ext::TextModelRunner> CreateInklingTextRunner(
   std::size_t draft_width = 0;
   if (!options.speculative.off &&
       options.speculative.backend == ext::TextSpeculativeBackend::kDFlash) {
-    if (error != nullptr) {
-      *error = "Inkling DFlash2 drafting is not available in this build";
+    const auto* draft = ext::FindOption<std::string>(options.provider_options,
+                                                     "--dflash-model");
+    if (draft == nullptr || draft->empty()) {
+      if (error != nullptr) {
+        *error = "Inkling DFlash2 drafting requires --dflash-model";
+      }
+      return nullptr;
     }
-    return nullptr;
-  }
-  if (const char* env = std::getenv("INKLING_DRAFT")) {
+    if (!model->LoadDrafter(*draft, error)) {
+      return nullptr;
+    }
+    draft_width = std::clamp<std::size_t>(
+        static_cast<std::size_t>(options.speculative.max_draft_tokens), 1,
+        InklingRunner::kMaxDraftWidth);
+  } else if (const char* env = std::getenv("INKLING_DRAFT")) {
     draft_width = static_cast<std::size_t>(std::atoi(env));
   }
   cache::Identity identity = [] {

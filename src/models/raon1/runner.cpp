@@ -11,14 +11,15 @@
 #include <utility>
 #include <vector>
 
-#include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
 #include "src/families/qwen/legacy_rocm/legacy_text.hpp"
+#include "src/families/qwen/legacy_rocm/snapshot_cache.hpp"
 #include "src/families/qwen/text/chat_template.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/raon1/engine.hpp"
 #include "src/models/raon1/runtime/config.hpp"
 #include "src/runtime/cache/adapter.hpp"
 #include "src/runtime/cache/component_resources.hpp"
+#include "src/runtime/hip/component_cache_resources.hpp"
 #include "src/runtime/sampling/sampling.hpp"
 
 namespace gufo::models::raon1 {
@@ -53,26 +54,28 @@ std::vector<std::int32_t> EngineTokens(
 
 class Raon1State final : public TextRunnerState {
 public:
-  explicit Raon1State(const std::shared_ptr<Model>& model) {
-    std::string error;
-    session_ = model->CreateSession(&error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Raon-1 session: " + error);
-    }
-  }
+  using Slot = legacy::SnapshotAdapter<Session>::Slot;
+
+  explicit Raon1State(Slot& slot) : slot_(&slot) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
-    position_ = 0;
+    try {
+      slot_->reset(*slot_->session);
+    } catch (...) {
+    }
+    slot_->position = 0;
   }
 
-  [[nodiscard]] Session& session() const noexcept { return *session_; }
-  [[nodiscard]] std::size_t position() const noexcept { return position_; }
-  void set_position(std::size_t position) noexcept { position_ = position; }
+  [[nodiscard]] Session& session() const noexcept { return *slot_->session; }
+  [[nodiscard]] std::size_t position() const noexcept {
+    return slot_->position;
+  }
+  void set_position(std::size_t position) noexcept {
+    slot_->position = position;
+  }
 
 private:
-  std::unique_ptr<Session> session_;
-  std::size_t position_{0};
+  Slot* slot_;
 };
 
 Raon1State& Require(TextRunnerState& state) {
@@ -101,7 +104,25 @@ public:
         tokenizer_(std::move(tokenizer)),
         stop_tokens_(std::move(stop_tokens)),
         max_context_(max_context),
-        identity_(std::move(identity)) {}
+        identity_(std::move(identity)) {
+    MeasureStateBytes();
+  }
+
+  void MeasureStateBytes() {
+    std::string error;
+    auto probe = model_->CreateSession(&error);
+    if (probe == nullptr) {
+      throw std::runtime_error("Failed to create Raon-1 session: " + error);
+    }
+    const auto& config = model_->config();
+    const std::size_t per_token =
+        sizeof(std::int32_t) +
+        static_cast<std::size_t>(config.NumMlaLayers()) *
+            (config.kv_lora_rank + config.qk_rope_head_dim) * sizeof(float);
+    state_bytes_ = probe->SnapshotBytes() +
+                   static_cast<std::size_t>(max_context_) * per_token +
+                   (std::size_t{256} << 20);
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     sampling::TextSamplingValues values;
@@ -117,7 +138,7 @@ public:
                 .incremental_prefill = true,
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
             },
         .sampling_defaults =
             sampling::TextSamplingDefaults{values, values, values},
@@ -219,14 +240,70 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
-  CreateComponentCacheResources(cache::ResourceLedger&,
-                                std::size_t) const override {
-    return legacy::NoCacheResources(identity_);
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t ram_bytes) const override {
+    return MakeResources(ledger, std::nullopt);
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(
+      cache::ResourceLedger& ledger, std::size_t ram_bytes,
+      std::size_t sessions) const override {
+    return MakeResources(ledger, gufo::hip::PlanComponentTransfers(sessions));
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources> MakeResources(
+      cache::ResourceLedger& ledger,
+      std::optional<gufo::hip::ComponentTransferPlan> transfers) const {
+    gufo::hip::ComponentCacheHooks hooks;
+    hooks.host_ceiling = [] { return ext::HostSnapshotCeilingBytes(); };
+    hooks.warn = [](std::string_view message) {
+      std::fprintf(stderr, "[raon1 cache] %.*s\n", int(message.size()),
+                   message.data());
+    };
+    hooks.info = hooks.warn;
+    if (transfers) {
+      hooks.transfer_streams = transfers->native_streams;
+      hooks.transfer_leases = transfers->leases;
+    }
+    typename legacy::SnapshotAdapter<Session>::Hooks state_hooks;
+    state_hooks.create = [model = model_] {
+      std::string error;
+      auto session = model->CreateSession(&error);
+      if (session == nullptr) {
+        throw std::runtime_error("Failed to create Raon-1 session: " + error);
+      }
+      return session;
+    };
+    state_hooks.reset = [](Session& session) { session.Reset(); };
+    state_hooks.capture = [](Session& session) {
+      std::vector<std::uint8_t> payload(session.SnapshotBytes());
+      std::string error;
+      if (!session.SaveSnapshot(payload, &error)) {
+        throw std::runtime_error("Raon-1 snapshot failed: " + error);
+      }
+      return payload;
+    };
+    state_hooks.restore = [](Session& session,
+                             std::span<const std::uint8_t> payload) {
+      std::string error;
+      if (!session.RestoreSnapshot(payload, &error)) {
+        throw std::runtime_error("Raon-1 snapshot restore failed: " + error);
+      }
+      return static_cast<std::size_t>(session.Position());
+    };
+    state_hooks.state_bytes = state_bytes_;
+    state_hooks.identity = identity_;
+    return gufo::hip::CreateHipComponentCacheResources(
+        std::make_unique<legacy::SnapshotAdapter<Session>>(
+            std::move(state_hooks)),
+        ledger, std::move(hooks));
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
-      cache::Adapter&, cache::Slot&) const override {
-    return std::make_unique<Raon1State>(model_);
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    (void)dynamic_cast<legacy::SnapshotAdapter<Session>&>(adapter);
+    return std::make_unique<Raon1State>(dynamic_cast<Raon1State::Slot&>(slot));
   }
 
   void ReconcileComponentState(TextRunnerState& state,
@@ -319,6 +396,7 @@ private:
   std::vector<std::int32_t> stop_tokens_;
   std::uint32_t max_context_;
   cache::Identity identity_;
+  std::size_t state_bytes_{0};
 };
 
 }  // namespace
