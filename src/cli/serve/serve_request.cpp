@@ -82,6 +82,10 @@ server::TextServeConfig TextOf(const GufoCliServeLlm& options) {
   Set(options.reasoning_effort, &text.reasoning_effort);
   Set(options.preserve_thinking, &text.preserve_thinking);
   Set(options.reasoning_budget, &text.reasoning_budget);
+  Set(options.jev_gate, &text.jev_gate);
+  Set(options.jev_pre, &text.jev_pre);
+  Set(options.jev_finish, &text.jev_finish);
+  Set(options.jev_goal, &text.jev_goal);
   text.speculative_backend = Native(options.speculative_backend);
   text.dflash_model_path = Native(options.dflash_model_path);
   text.dspark_model_path = Native(options.dspark_model_path);

@@ -31,6 +31,12 @@ pub struct GufoCliServeLlm {
     pub reasoning_effort: GufoCliString,
     pub preserve_thinking: GufoCliString,
     pub reasoning_budget: GufoCliSigned,
+    /// `--jev-gate`, already checked: on, off or agent.
+    pub jev_gate: GufoCliString,
+    /// `--jev-pre`, `--jev-finish` and `--jev-goal`, already checked: on or off.
+    pub jev_pre: GufoCliString,
+    pub jev_finish: GufoCliString,
+    pub jev_goal: GufoCliString,
     /// `--speculative`; empty when not given.
     pub speculative_backend: GufoCliBytes,
     pub dflash_model_path: GufoCliBytes,
@@ -91,6 +97,10 @@ pub(crate) struct Config {
     pub reasoning_effort: Option<Vec<u8>>,
     pub preserve_thinking: Option<Vec<u8>>,
     pub reasoning_budget: Option<i64>,
+    pub jev_gate: Option<Vec<u8>>,
+    pub jev_pre: Option<Vec<u8>>,
+    pub jev_finish: Option<Vec<u8>>,
+    pub jev_goal: Option<Vec<u8>>,
     pub speculative_backend: Vec<u8>,
     pub dflash_model_path: Vec<u8>,
     pub dspark_model_path: Vec<u8>,
@@ -152,6 +162,10 @@ impl Config {
             reasoning_effort: string(&self.reasoning_effort),
             preserve_thinking: string(&self.preserve_thinking),
             reasoning_budget: signed(self.reasoning_budget),
+            jev_gate: string(&self.jev_gate),
+            jev_pre: string(&self.jev_pre),
+            jev_finish: string(&self.jev_finish),
+            jev_goal: string(&self.jev_goal),
             speculative_backend: bytes(&self.speculative_backend),
             dflash_model_path: bytes(&self.dflash_model_path),
             dspark_model_path: bytes(&self.dspark_model_path),
@@ -209,6 +223,10 @@ pub(crate) struct Options {
     reasoning_effort: usize,
     preserve_thinking: usize,
     reasoning_budget: usize,
+    jev_gate: usize,
+    jev_pre: usize,
+    jev_finish: usize,
+    jev_goal: usize,
     speculative: usize,
     dflash_model: usize,
     draft_policy: usize,
@@ -342,6 +360,43 @@ native until it holds more than 262144 tokens",
             b"Reasoning tokens before </think> is forced: -1 unlimited, 0 none (default: -1)",
             REASONING,
             Kind::Int64,
+        );
+        let jev_gate = add(
+            b"",
+            b"--jev-gate",
+            b"MODE",
+            b"Flash-Next reasoning pre-gate: on, off, or agent (also lowers effort on routine \
+tool-result turns; default: on)",
+            REASONING,
+            Kind::Custom,
+        );
+        let jev_pre = add(
+            b"",
+            b"--jev-pre",
+            b"MODE",
+            b"Answer small yes/no requests with the resident jev judge before decoding the main \
+model: on or off (default: off)",
+            REASONING,
+            Kind::Custom,
+        );
+        let jev_finish = add(
+            b"",
+            b"--jev-finish",
+            b"MODE",
+            b"Resume a chat turn that stops unfinished (cut-off sentence, unclosed code fence, \
+announced action never run): on or off (default: off)",
+            REASONING,
+            Kind::Custom,
+        );
+        let jev_goal = add(
+            b"",
+            b"--jev-goal",
+            b"MODE",
+            b"Goal tracker: a user message containing the phrase \"jev make sure its done\" \
+(phrase stripped before the model sees it) keeps the turn going while its asks have no evidence: \
+on or off (default: off)",
+            REASONING,
+            Kind::Custom,
         );
         let speculative = add(
             b"",
@@ -601,6 +656,10 @@ or 0400)",
             reasoning_effort,
             preserve_thinking,
             reasoning_budget,
+            jev_gate,
+            jev_pre,
+            jev_finish,
+            jev_goal,
             speculative,
             dflash_model,
             draft_policy,
@@ -639,6 +698,20 @@ fn check_cache_ram(value: &[u8]) -> Result<(), Vec<u8>> {
     }
     Err([&b"--cache-ram-bytes must be off or a byte count (0 = auto), not '"[..], value, b"'"]
         .concat())
+}
+
+/// One `--jev-*` mode: `name` the option's spelling as written, `shown` its
+/// values as the error lists them, `allowed` the accepted bytes.
+fn check_jev_mode(
+    name: &[u8],
+    shown: &[u8],
+    allowed: &[&[u8]],
+    value: &[u8],
+) -> Result<(), Vec<u8>> {
+    if allowed.iter().any(|mode| *mode == value) {
+        return Ok(());
+    }
+    Err([name, b" must be ", shown, b", not '", value, b"'"].concat())
 }
 
 /// `--cache-disk-max-age`: a positive whole number of seconds, minutes, hours
@@ -689,6 +762,10 @@ impl Options {
             reasoning_effort: parsed.bytes(self.reasoning_effort),
             preserve_thinking: parsed.bytes(self.preserve_thinking),
             reasoning_budget: parsed.int64(self.reasoning_budget),
+            jev_gate: parsed.bytes(self.jev_gate),
+            jev_pre: parsed.bytes(self.jev_pre),
+            jev_finish: parsed.bytes(self.jev_finish),
+            jev_goal: parsed.bytes(self.jev_goal),
             speculative_backend: bytes(self.speculative),
             dflash_model_path: bytes(self.dflash_model),
             dspark_model_path: bytes(self.dspark_model),
@@ -749,6 +826,8 @@ pub(crate) fn parse(
     let mut names = ServedNames::default();
     let (names_index, cache_ram_index, max_age_index) =
         (options.names, options.cache_ram, options.cache_disk_max_age);
+    let (jev_gate_index, jev_pre_index, jev_finish_index, jev_goal_index) =
+        (options.jev_gate, options.jev_pre, options.jev_finish, options.jev_goal);
     let parsed = parse_modality(
         &mut options.parser,
         true,
@@ -763,6 +842,13 @@ pub(crate) fn parse(
                 check_cache_ram(value)
             } else if index == max_age_index {
                 check_cache_disk_max_age(value)
+            } else if index == jev_gate_index {
+                check_jev_mode(name, b"on, off, or agent", &[b"on", b"off", b"agent"], value)
+            } else if index == jev_pre_index
+                || index == jev_finish_index
+                || index == jev_goal_index
+            {
+                check_jev_mode(name, b"on or off", &[b"on", b"off"], value)
             } else {
                 Ok(())
             }
