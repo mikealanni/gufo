@@ -13,10 +13,10 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/glm53_flash/chat_template.hpp"
 #include "src/models/glm53_flash/engine.hpp"
+#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
 
 namespace gufo::models::glm53_flash {
 namespace {
@@ -29,9 +29,10 @@ constexpr std::uint32_t kDefaultContext = 131072;
 
 class GlmSession final : public qwen4exp_legacy::LegacySession {
 public:
-  GlmSession(std::shared_ptr<Model> model, std::uint32_t max_context)
-      : session_(
-            model->CreateSession(SessionMode::kAutoregressive, max_context)),
+  GlmSession(std::shared_ptr<Model> model, SessionMode mode,
+             std::uint32_t max_context)
+      : model_(std::move(model)),
+        session_(model_->CreateSession(mode, max_context)),
         max_context_(max_context) {
     if (session_ == nullptr) {
       throw std::runtime_error("failed to create a GLM-5.3-Flash session");
@@ -156,8 +157,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.max_context = max_context;
   settings.vocab_size = model->VocabSize();
   settings.prefill_chunk = std::max<std::uint32_t>(1, model->PrefillCapacity());
-  settings.max_snapshot_bytes =
-      model->SessionBytes(SessionMode::kAutoregressive, max_context);
+  const bool drafting = !model_options.dflash_model_path.empty() ||
+                        !model_options.mtp_model_path.empty();
+  const auto session_mode =
+      drafting ? SessionMode::kSpeculative : SessionMode::kAutoregressive;
+  settings.max_snapshot_bytes = model->SessionBytes(session_mode, max_context);
   settings.per_request_state_bytes =
       settings.max_snapshot_bytes + settings.max_snapshot_bytes / 2;
   settings.compatibility_identity =
@@ -168,8 +172,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           !model_options.dflash_model_path.empty() ||
               !model_options.mtp_model_path.empty(),
           model_options.max_draft_tokens);
-  settings.make_session = [model, max_context] {
-    return std::make_unique<GlmSession>(model, max_context);
+  settings.make_session = [model, session_mode, max_context] {
+    return std::make_unique<GlmSession>(model, session_mode, max_context);
   };
   settings.tokenize = [tokenizer](std::string_view text) {
     const auto tokens = tokenizer->Encode(text);
