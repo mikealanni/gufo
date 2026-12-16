@@ -204,6 +204,8 @@ void WidenBF16(const std::uint16_t* src, float* dst,
 /// n-gram table is never uploaded: it is read from disk per token.
 class DeviceModel {
 public:
+  int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
+  bool npu_m_runtime_{false};
   ~DeviceModel();
   DeviceModel(const DeviceModel&) = delete;
   DeviceModel& operator=(const DeviceModel&) = delete;
@@ -384,8 +386,6 @@ private:
   std::unique_ptr<NpuGemm> npu_;
   /// Program id per padded group size / 512 (-1 when the runtime-M streams
   /// are not loaded); index 8 is the full 4096-row group, program 0.
-  int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
-  bool npu_m_runtime_{false};
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
