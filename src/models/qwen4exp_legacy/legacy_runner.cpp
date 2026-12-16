@@ -134,16 +134,15 @@ private:
 class LegacyTextRunner::Adapter final : public cache::Adapter {
 public:
   explicit Adapter(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {
-    if (impl_->settings.max_snapshot_bytes != 0) {
-      descriptor_ = cache::ComponentDescriptor{
-          .id = kStateComponent,
-          .layout_version = 1,
-          .kind = cache::ComponentKind::kPrivateState,
-          .row_bytes = 0,
-          .rows_per_chunk = 0,
-          .state_bytes = impl_->settings.max_snapshot_bytes,
-          .window_rows = 0};
-    }
+    descriptor_ = cache::ComponentDescriptor{
+        .id = kStateComponent,
+        .layout_version = 1,
+        .kind = cache::ComponentKind::kPrivateState,
+        .row_bytes = 0,
+        .rows_per_chunk = 0,
+        .state_bytes =
+            std::max<std::size_t>(impl_->settings.max_snapshot_bytes, 4096),
+        .window_rows = 0};
   }
 
   [[nodiscard]] std::vector<cache::BackingClass> BackingPlan(
@@ -151,7 +150,7 @@ public:
     if (StateBytes() == 0) {
       return {{.block_bytes = 4096, .blocks = 1, .metadata_bytes = 4096}};
     }
-    const std::size_t block = StateBytes();
+    const std::size_t block = (StateBytes() + 4095) / 4096 * 4096;
     const std::size_t blocks = std::max<std::size_t>(ram_bytes / block, 1);
     return {{.block_bytes = block, .blocks = blocks, .metadata_bytes = 4096}};
   }
@@ -165,9 +164,6 @@ public:
 
   [[nodiscard]] std::span<const cache::ComponentDescriptor> Components()
       const override {
-    if (StateBytes() == 0) {
-      return {};
-    }
     return {&descriptor_, 1};
   }
 

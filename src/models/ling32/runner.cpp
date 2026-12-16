@@ -244,6 +244,10 @@ public:
     return {" thinking", "</think>", {"</think>", "<tool_call>"}};
   }
 
+  [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
+    return {"thinking", "</think>"};
+  }
+
   [[nodiscard]] ext::InitialOutputState InitialOutputState(
       const ChatRequest& request) const override {
     return ThinkingEnabled(request) ? ext::InitialOutputState::kThought

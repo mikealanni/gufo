@@ -62,11 +62,18 @@ public:
   [[nodiscard]] std::vector<cache::BackingClass> BackingPlan(
       std::size_t ram_bytes) const override {
     constexpr std::size_t kBlockBytes = std::size_t{2} << 20;
-    const std::size_t blocks = ram_bytes / kBlockBytes;
+    constexpr std::size_t kMetadataPerBlock = 1024;
+    constexpr std::size_t kMetadataBase = std::size_t{1} << 16;
+    const std::size_t metadata =
+        (ram_bytes / kBlockBytes) * kMetadataPerBlock + kMetadataBase;
+    if (ram_bytes <= metadata) {
+      return {};
+    }
+    const std::size_t blocks = (ram_bytes - metadata) / kBlockBytes;
     if (blocks == 0) {
       return {};
     }
-    return {{kBlockBytes, blocks, 0}};
+    return {{kBlockBytes, blocks, metadata}};
   }
 
   [[nodiscard]] cache::Capabilities GetCapabilities() const override {
@@ -96,10 +103,8 @@ public:
   [[nodiscard]] std::vector<cache::Rows> PlanPrefill(
       const cache::Slot&, cache::Rows first, cache::Rows end) const override {
     std::vector<cache::Rows> plan;
-    if (first < end) {
-      plan.push_back(first);
+    if (first < end)
       plan.push_back(end);
-    }
     return plan;
   }
 
