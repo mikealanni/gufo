@@ -184,6 +184,11 @@ void DequantizeIQ1_M(const void* src, float* dst, std::size_t k);
 /// magnitudes).
 [[nodiscard]] const std::uint32_t* Iq3sGrid() noexcept;
 
+// IQ2_XXS (256 entries) and IQ2_S (1024 entries) codebooks as two little-endian
+// words per entry: the low word holds elements 0-3, the high word 4-7.
+[[nodiscard]] const std::uint32_t* Iq2xxsGridWords() noexcept;
+[[nodiscard]] const std::uint32_t* Iq2sGridWords() noexcept;
+
 // Compute dot product of Q8_0 quantized row with FP32 vector
 float DotProductQ8_0(const void* row_data, std::span<const float> vec,
                      std::size_t k);
