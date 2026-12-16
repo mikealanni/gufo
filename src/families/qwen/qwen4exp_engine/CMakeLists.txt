@@ -48,6 +48,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   drivers.cpp
   engine.cpp
   engine_batch.cpp
+  engine_loom.cpp
   engine_lora.cpp
   engine_plan.cpp
   rocm/batch.cpp
@@ -113,12 +114,6 @@ if (GUFO_ENABLE_NPU)
     message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
   endif()
   target_sources(gufo_qwen_qwen4exp_engine PRIVATE rocm/npu_gemm.cpp)
-  # The 27B FFN offload binds to the model tree's NPU FFN interface; it only
-  # joins the build once that header exists here.
-  if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/qwen/hip/npu_ffn.hpp")
-    target_sources(gufo_qwen_qwen4exp_engine PRIVATE
-      rocm/qwen27b_npu_ffn.cpp)
-  endif()
   target_include_directories(gufo_qwen_qwen4exp_engine PRIVATE
     ${GUFO_XRT_INCLUDE_DIR})
   target_compile_definitions(gufo_qwen_qwen4exp_engine PUBLIC GUFO_NPU=1)
