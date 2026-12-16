@@ -1969,45 +1969,6 @@ void WidenBF16(const std::uint16_t* src, float* dst,
   }
 }
 
-void DeviceModel::DebugHashTensors() const {
-  const auto hash = [](const char* name, std::uint32_t il, const DeviceTensor& d) {
-    if (d.data == nullptr)
-      return;
-    const std::size_t bytes = RowBytes(d.type, d.cols) * d.rows *
-                              std::max<std::uint32_t>(d.experts, 1);
-    const std::size_t n = std::min<std::size_t>(bytes, 4u << 20);
-    std::vector<std::uint8_t> host(n);
-    if (hipMemcpy(host.data(), d.data, n, hipMemcpyDeviceToHost) != hipSuccess)
-      return;
-    std::uint64_t h = 1469598103934665603ULL;
-    for (auto b : host)
-      h = (h ^ b) * 1099511628211ULL;
-    std::fprintf(stderr, "[hash] L%u %s %016llx n=%zu\n", il, name,
-                 static_cast<unsigned long long>(h), n);
-  };
-  std::uint32_t il = 0;
-  for (const auto& l : layers_) {
-    hash("ssm_qkv", il, l.ssm_qkv);
-    hash("ssm_gate", il, l.ssm_gate);
-    hash("ssm_in", il, l.ssm_in);
-    hash("ssm_conv1d", il, l.ssm_conv1d);
-    hash("ssm_dt", il, l.ssm_dt);
-    hash("ssm_a", il, l.ssm_a);
-    hash("ssm_norm", il, l.ssm_norm);
-    hash("ssm_out", il, l.ssm_out);
-    hash("ssm_alpha_beta", il, l.ssm_alpha_beta);
-    hash("attn_qkv", il, l.attn_qkv);
-    hash("attn_out", il, l.attn_out);
-    hash("router", il, l.router);
-    hash("gate_exps", il, l.ffn_gate_exps);
-    hash("up_exps", il, l.ffn_up_exps);
-    hash("down_exps", il, l.ffn_down_exps);
-    hash("shexp_gate", il, l.shexp_gate);
-    hash("shexp_up", il, l.shexp_up);
-    ++il;
-  }
-}
-
 void DeviceModel::SetNpu(std::unique_ptr<NpuGemm> npu) {
   npu_ = std::move(npu);
 }
@@ -2546,17 +2507,6 @@ bool SetExternalWeights(
       *error = std::string("external weight import failed: ") +
                hipGetErrorString(status);
     }
-    return false;
-  }
-  {
-    void* probe = nullptr;
-    (void)hipMalloc(&probe, 1 << 20);
-    std::fprintf(stderr, "[import] mapped=%p size=%llu probe_alloc=%p\n", mapped, static_cast<unsigned long long>(total_bytes), probe);
-    if (probe) (void)hipFree(probe);
-  }
-  if (const char* m = std::getenv("GUFO_LOOM_IMPORT_MODE");
-      m != nullptr && std::string(m) == "destroy") {
-    (void)hipDestroyExternalMemory(memory);
     return false;
   }
   External().base = static_cast<std::uint8_t*>(mapped);

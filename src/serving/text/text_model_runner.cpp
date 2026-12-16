@@ -1297,6 +1297,15 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   }
 
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
+  const bool whole_prompt =
+      impl_->prompt.size() <=
+      impl_->runner->WholePromptPrefillTokens(state, impl_->prompt,
+                                              impl_->prefill_offset);
+  if (whole_prompt) {
+    max_input_tokens = impl_->prompt.size() - impl_->prefill_offset;
+    impl_->prompt_snapshot_attempted = true;
+    impl_->checkpoints.clear();
+  }
   // Captures this chunk takes in place, ascending, without ending a pass
   // there: intermediate checkpoints and the prompt snapshot target. The
   // first boundary the runner cannot capture in place ends the chunk and is

@@ -241,10 +241,6 @@ std::shared_ptr<Model> Model::Load(
   if (!m->device_) {
     return nullptr;
   }
-  if (LoomShareEnabled())
-    ShareLoomWeightsLate();
-  if (std::getenv("GUFO_HASH_WEIGHTS"))
-    m->device_->DebugHashTensors();
   if (m->mtp_weights_ && m->device_->output().format_state != nullptr) {
     // Draft tables copy head rows, which only a GGUF matrix addresses.
     ext::qwen::qwen4exp::Tensor head;

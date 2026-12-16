@@ -872,6 +872,13 @@ public:
   [[nodiscard]] virtual TextPrefillStep Prefill(
       TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const = 0;
+  /// Prompt length this runner prefills in one step from `offset`, ignoring
+  /// cache boundaries and checkpoints; 0 when it has no such path.
+  [[nodiscard]] virtual std::size_t WholePromptPrefillTokens(
+      const TextRunnerState&, std::span<const TextRunnerToken>,
+      std::size_t) const {
+    return 0;
+  }
   /// Returns a claim only when this chunk covers the boundary, ending
   /// beyond it, and can capture it in place. Admission happens before
   /// allocating checkpoint state.

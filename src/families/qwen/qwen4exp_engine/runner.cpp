@@ -555,9 +555,13 @@ public:
       throw std::logic_error(Named(*model_, "prefill has no remaining input"));
     }
     const std::size_t remaining = prompt.size() - offset;
+    const bool loom_whole = max_input_tokens >= remaining &&
+                            WholePromptPrefillTokens(state, prompt, offset) >=
+                                prompt.size();
     const std::size_t consumed =
-        StepTokens(offset, max_input_tokens, remaining,
-                   model_->StepCapacity(remaining, max_input_tokens));
+        loom_whole ? remaining
+                   : StepTokens(offset, max_input_tokens, remaining,
+                                model_->StepCapacity(remaining, max_input_tokens));
     const std::size_t next_position = offset + consumed;
     const auto prefix = Qwen4expEngineTokens(prompt.first(next_position));
     // The next step most likely takes the same budget; its n-gram rows are
@@ -582,6 +586,21 @@ public:
         .consumed_tokens = consumed,
         .decode_ready = next_position == prompt.size(),
     };
+  }
+
+  [[nodiscard]] std::size_t WholePromptPrefillTokens(
+      const TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset) const override {
+    const std::size_t capacity = Qwen4expSession::LoomWholePromptTokens();
+    if (capacity == 0)
+      return 0;
+    if (offset == 0)
+      return capacity;
+    const auto& qfn = RequireQwen4expState(state);
+    if (offset != qfn.position())
+      return 0;
+    return qfn.session().LoomContinues(Qwen4expEngineTokens(prompt)) ? capacity
+                                                                    : 0;
   }
 
   [[nodiscard]] std::optional<std::size_t> PrefillCheckpointBytes(

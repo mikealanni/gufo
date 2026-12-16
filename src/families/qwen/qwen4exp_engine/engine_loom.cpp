@@ -190,12 +190,6 @@ public:
     return out.fd >= 0;
   }
 
-  bool late_pass_{false};
-  void ShareWeightsLate() {
-    late_pass_ = true;
-    ShareWeights();
-  }
-
   void ShareWeights() {
     std::scoped_lock lock(mutex_);
     if (!started_ || share_socket_ < 0)
@@ -207,19 +201,14 @@ public:
       std::fprintf(stderr, "[loom-share] export failed\n");
       return;
     }
-    const char* mode = std::getenv("GUFO_LOOM_IMPORT_MODE");
-    if (mode && std::string(mode) == "late" && !late_pass_)
-      return;
-    const bool only_second = mode && std::string(mode) == "second";
-    const bool only_main = mode && std::string(mode) == "main";
     std::string error;
-    if (!only_second && !rocm::SetExternalWeights(main_root.fd, main_root.total,
+    if (!rocm::SetExternalWeights(main_root.fd, main_root.total,
                                   std::move(main_root.ranges), &error)) {
       std::fprintf(stderr, "[loom-share] import failed: %s\n", error.c_str());
       return;
     }
     ExportedRoot embedding_root;
-    if (!only_main && ExportRoot(kEmbeddingRoot, embedding_root) &&
+    if (ExportRoot(kEmbeddingRoot, embedding_root) &&
         !rocm::SetExternalSecondRoot(embedding_root.fd, embedding_root.total,
                                      &error)) {
       std::fprintf(stderr, "[loom-share] second root import failed: %s\n",
@@ -287,13 +276,6 @@ private:
   LoomSidecar() {
     const char* helper = std::getenv("GUFO_LOOM_SIDECAR");
     enabled_ = helper != nullptr && *helper != 0;
-    const char* armed = std::getenv("GUFO_LOOM_ENGINE");
-    if (enabled_ && (armed == nullptr || *armed != '1')) {
-      std::fprintf(stderr,
-                   "[loom] sidecar left off: the Loom weight import is not "
-                   "validated on this engine (GUFO_LOOM_ENGINE=1 forces it)\n");
-      enabled_ = false;
-    }
     if (enabled_)
       helper_ = helper;
     if (const char* v = std::getenv("GUFO_LOOM_LIB"))
@@ -397,11 +379,6 @@ void SetLoomDraft(bool draft) {
 void WarmLoomSidecar() {
   if (LoomSidecar::Get().Configured())
     LoomSidecar::Get().Warm();
-}
-
-void ShareLoomWeightsLate() {
-  if (LoomSidecar::Get().Configured())
-    LoomSidecar::Get().ShareWeightsLate();
 }
 
 void ShareLoomWeights() {
