@@ -381,8 +381,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                ? ext::InitialOutputState::kReasoning
                : ext::InitialOutputState::kContent;
   };
-  settings.is_stop = [tokenizer](ext::TextRunnerToken token) {
-    return tokenizer->IsStopToken(token);
+  const auto stop_tokens = qwen4exp_legacy::StopTokens(*options.reader);
+  settings.is_stop = [tokenizer, stop_tokens](ext::TextRunnerToken token) {
+    return tokenizer->IsStopToken(token) ||
+           std::find(stop_tokens.begin(), stop_tokens.end(),
+                     static_cast<std::int32_t>(token)) != stop_tokens.end();
   };
   sampling::TextSamplingValues values;
   values.temperature = 1.0F;

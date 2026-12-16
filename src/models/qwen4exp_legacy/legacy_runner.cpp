@@ -45,6 +45,33 @@ void MergeLoaded(std::vector<std::pair<std::size_t, std::size_t>>& loaded,
 
 }  // namespace
 
+std::vector<std::int32_t> StopTokens(const core::GgufReader& reader) {
+  std::vector<std::int32_t> tokens;
+  for (const char* key :
+       {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id",
+        "tokenizer.ggml.eom_token_id"}) {
+    if (const auto id = reader.GetMetadataUint32(key)) {
+      tokens.push_back(static_cast<std::int32_t>(*id));
+    }
+  }
+  const auto* meta = reader.FindMetadata("tokenizer.ggml.eog_token_ids");
+  if (meta == nullptr) {
+    return tokens;
+  }
+  const auto append = [&tokens](const auto& ids) {
+    for (const auto id : ids) {
+      tokens.push_back(static_cast<std::int32_t>(id));
+    }
+  };
+  if (const auto* ids = std::get_if<std::vector<std::int64_t>>(&meta->value)) {
+    append(*ids);
+  } else if (const auto* ids =
+                 std::get_if<std::vector<std::uint64_t>>(&meta->value)) {
+    append(*ids);
+  }
+  return tokens;
+}
+
 std::vector<std::uint8_t> LegacyCompatibilityIdentity(
     std::string_view state_abi, std::uint32_t max_context,
     std::string_view artifact_fingerprint, std::string_view draft_fingerprint,

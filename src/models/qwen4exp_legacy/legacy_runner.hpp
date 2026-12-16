@@ -86,6 +86,10 @@ struct LegacyRunnerSettings {
       sampling::TextModelPreset::kUnspecified};
 };
 
+/// EOS, EOT, EOM and the EOG list the artifact declares as stop tokens.
+[[nodiscard]] std::vector<std::int32_t> StopTokens(
+    const core::GgufReader& reader);
+
 /// Canonical opaque identity for a legacy runner's checkpoints: the state
 /// ABI, context, artifact fingerprints and draft policy that change restored
 /// semantics.

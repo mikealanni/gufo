@@ -92,19 +92,15 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return nullptr;
   }
   std::shared_ptr<tokenization::QwenTokenizer> tokenizer = std::move(created);
-  auto model = Model::Load(options.model_path, {}, error);
+  const std::uint32_t max_context =
+      options.max_context != 0 ? options.max_context : 65536;
+  gpu::EngineOptions engine_options;
+  engine_options.max_context = max_context;
+  auto model = Model::Load(options.model_path, engine_options, error);
   if (!model) {
     return nullptr;
   }
   const auto& config = model->config();
-  const std::uint32_t max_context =
-      options.max_context != 0 ? options.max_context : config.context_length;
-  if (max_context == 0) {
-    if (error != nullptr) {
-      *error = "Laguna context length is unknown";
-    }
-    return nullptr;
-  }
 
   qwen4exp_legacy::LegacyRunnerSettings settings;
   settings.model_id = "Laguna";
@@ -136,8 +132,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                ? ext::InitialOutputState::kReasoning
                : ext::InitialOutputState::kContent;
   };
-  settings.is_stop = [tokenizer](ext::TextRunnerToken token) {
-    return tokenizer->IsStopToken(token);
+  const auto stop_tokens = qwen4exp_legacy::StopTokens(*options.reader);
+  settings.is_stop = [tokenizer, stop_tokens](ext::TextRunnerToken token) {
+    return tokenizer->IsStopToken(token) ||
+           std::find(stop_tokens.begin(), stop_tokens.end(),
+                     static_cast<std::int32_t>(token)) != stop_tokens.end();
   };
 
   return std::make_shared<qwen4exp_legacy::LegacyTextRunner>(
