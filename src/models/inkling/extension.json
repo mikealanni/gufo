@@ -20,9 +20,6 @@
       "model_ids": [
         "inkling"
       ],
-      "speculative": [
-        "dflash2"
-      ],
       "target": "gufo_inkling_hip",
       "entry": "inkling_provider_register"
     }

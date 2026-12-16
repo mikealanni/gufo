@@ -20,6 +20,7 @@ gufo_extension_target(
   NAME gufo_raon1_hip
   SOURCES
     provider.cpp
+    runner.cpp
   LINK_LIBRARIES
     gufo_raon1
     gufo_qwen_legacy_rocm
@@ -36,6 +37,7 @@ if(TARGET gufo_raon1_hip)
     SOURCES
       kernels/rocm/raon.hip.cpp
       kernels/rocm/executor.cpp
+      engine.cpp
   )
   target_compile_options(gufo_raon1_hip PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)

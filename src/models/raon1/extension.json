@@ -20,9 +20,6 @@
       "model_ids": [
         "raon-1-mini"
       ],
-      "speculative": [
-        "dflash2"
-      ],
       "target": "gufo_raon1_hip",
       "entry": "raon1_provider_register"
     }

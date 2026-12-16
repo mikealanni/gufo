@@ -1,0 +1,362 @@
+#include "src/models/raon1/runner.hpp"
+
+#include <algorithm>
+#include <cstdint>
+#include <limits>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <hip/hip_runtime.h>
+
+#include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
+#include "src/families/qwen/legacy_rocm/legacy_text.hpp"
+#include "src/families/qwen/text/chat_template.hpp"
+#include "src/families/qwen/text/tokenizer.hpp"
+#include "src/models/raon1/engine.hpp"
+#include "src/models/raon1/runtime/config.hpp"
+#include "src/runtime/cache/adapter.hpp"
+#include "src/runtime/cache/component_resources.hpp"
+#include "src/runtime/sampling/sampling.hpp"
+
+namespace gufo::models::raon1 {
+namespace {
+
+using ext::ChatRequest;
+using ext::TextDecodeSelection;
+using ext::TextExecutionPlan;
+using ext::TextExecutionPlanKind;
+using ext::TextPrefillStep;
+using ext::TextRunnerDescriptor;
+using ext::TextRunnerResourceClaim;
+using ext::TextRunnerState;
+using ext::TextRunnerToken;
+
+constexpr std::string_view kStateAbi = "raon1-rocm-session-v1";
+constexpr std::size_t kPrefillChunk = 8192;
+
+std::vector<std::int32_t> EngineTokens(
+    std::span<const TextRunnerToken> tokens) {
+  std::vector<std::int32_t> converted;
+  converted.reserve(tokens.size());
+  for (const auto token : tokens) {
+    if (token > static_cast<TextRunnerToken>(
+                    std::numeric_limits<std::int32_t>::max())) {
+      throw std::invalid_argument("Raon-1 token ID exceeds engine range");
+    }
+    converted.push_back(static_cast<std::int32_t>(token));
+  }
+  return converted;
+}
+
+class Raon1State final : public TextRunnerState {
+public:
+  explicit Raon1State(const std::shared_ptr<Model>& model) {
+    std::string error;
+    session_ = model->CreateSession(&error);
+    if (session_ == nullptr) {
+      throw std::runtime_error("Failed to create Raon-1 session: " + error);
+    }
+  }
+
+  void Invalidate() noexcept override {
+    session_->Reset();
+    position_ = 0;
+  }
+
+  [[nodiscard]] Session& session() const noexcept { return *session_; }
+  [[nodiscard]] std::size_t position() const noexcept { return position_; }
+  void set_position(std::size_t position) noexcept { position_ = position; }
+
+private:
+  std::unique_ptr<Session> session_;
+  std::size_t position_{0};
+};
+
+Raon1State& Require(TextRunnerState& state) {
+  auto* raon1 = dynamic_cast<Raon1State*>(&state);
+  if (raon1 == nullptr) {
+    throw std::logic_error("text runner state is not Raon-1");
+  }
+  return *raon1;
+}
+
+const Raon1State& Require(const TextRunnerState& state) {
+  const auto* raon1 = dynamic_cast<const Raon1State*>(&state);
+  if (raon1 == nullptr) {
+    throw std::logic_error("text runner state is not Raon-1");
+  }
+  return *raon1;
+}
+
+class Raon1Runner final : public ext::HipTextModelRunner {
+public:
+  Raon1Runner(std::shared_ptr<Model> model,
+              std::unique_ptr<tokenization::QwenTokenizer> tokenizer,
+              std::vector<std::int32_t> stop_tokens, std::uint32_t max_context,
+              cache::Identity identity)
+      : model_(std::move(model)),
+        tokenizer_(std::move(tokenizer)),
+        stop_tokens_(std::move(stop_tokens)),
+        max_context_(max_context),
+        identity_(std::move(identity)) {}
+
+  [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
+    sampling::TextSamplingValues values;
+    values.temperature = 1.0F;
+    values.top_k = 0;
+    values.top_p = 0.95F;
+    return {
+        .model_id = "KRAON Raon-1 mini",
+        .state_abi = std::string(kStateAbi),
+        .max_context = max_context_,
+        .capabilities =
+            ext::TextRunnerCapabilities{
+                .incremental_prefill = true,
+                .final_token_advance_required = false,
+                .incremental_text_is_exact = true,
+                .prefix_reuse = false,
+            },
+        .sampling_defaults = sampling::TextSamplingDefaults{values, values,
+                                                            values},
+        .scheduling = ext::TextSchedulingProfile{
+            .pass_tokens = kPrefillChunk,
+            .max_layer_groups = 1,
+            .max_yield_decode_width = 1},
+    };
+  }
+
+  [[nodiscard]] TextRunnerResourceClaim ResourceClaim() const override {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    std::optional<std::size_t> capacity;
+    if (hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess) {
+      capacity = free_bytes;
+    }
+    return {
+        .resident_weights_bytes = model_->ResidentBytes(),
+        .state_capacity_bytes = capacity,
+        .per_request_state_bytes = 0,
+        .temporary_scratch_bytes = 0,
+        .requires_device_runtime_lock = true,
+    };
+  }
+
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans()
+      const override {
+    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+  }
+
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override {
+    return std::make_shared<const sampling::ConstraintVocabulary>(
+        tokenizer_->GetVocabSize(), [this](std::uint32_t id) {
+          return sampling::ConstraintVocabulary::Piece{
+              tokenizer_->DecodeTokenCopy(id), IsStop(id)};
+        });
+  }
+
+  [[nodiscard]] std::vector<TextRunnerToken> Tokenize(
+      std::string_view text) const override {
+    return tokenizer_->Encode(text);
+  }
+
+  [[nodiscard]] std::optional<std::vector<TextRunnerToken>> RenderAndTokenize(
+      const ChatRequest& request) const override {
+    tokenization::ChatTemplateOptions options;
+    options.dialect = tokenization::QwenChatDialect::kQwen38;
+    options.enable_thinking = ThinkingEnabled(request);
+    if (request.reasoning.effort) {
+      switch (*request.reasoning.effort) {
+        case ReasoningEffort::kMinimal:
+        case ReasoningEffort::kLow:
+          options.reasoning_effort = tokenization::QwenReasoningEffort::kLow;
+          break;
+        case ReasoningEffort::kMedium:
+          options.reasoning_effort =
+              tokenization::QwenReasoningEffort::kMedium;
+          break;
+        case ReasoningEffort::kHigh:
+          options.reasoning_effort = tokenization::QwenReasoningEffort::kHigh;
+          break;
+        case ReasoningEffort::kXHigh:
+        case ReasoningEffort::kMax:
+          options.reasoning_effort = tokenization::QwenReasoningEffort::kXHigh;
+          break;
+      }
+    }
+    options.add_vision_id = false;
+    std::string error;
+    const auto tools =
+        request.tool_choice == ChatRequest::ToolChoice::kNone
+            ? std::span<const tokenization::ChatTool>{}
+            : std::span<const tokenization::ChatTool>{request.tools};
+    auto tokens = tokenization::QwenChatTemplate::RenderAndTokenize(
+        *tokenizer_, request.messages, tools, options, &error);
+    if (!tokens) {
+      throw std::invalid_argument(error);
+    }
+    return std::vector<TextRunnerToken>(tokens->begin(), tokens->end());
+  }
+
+  [[nodiscard]] sampling::JsonConstraint::ToolFormat ToolFormat()
+      const override {
+    return sampling::JsonConstraint::ToolFormat::kQwen;
+  }
+
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ChatRequest& request) const override {
+    return ThinkingEnabled(request) ? ext::InitialOutputState::kThought
+                                    : ext::InitialOutputState::kText;
+  }
+
+  [[nodiscard]] ReasoningTags ReasoningBudgetTags() const override {
+    return {" thinking", "</think>", {"</think>", "<tool_call>"}};
+  }
+
+  [[nodiscard]] std::string Decode(
+      std::span<const TextRunnerToken> tokens) const override {
+    return tokenizer_->Decode(tokens);
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
+  CreateComponentCacheResources(cache::ResourceLedger&,
+                                std::size_t) const override {
+    return legacy::NoCacheResources(identity_);
+  }
+
+  [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
+      cache::Adapter&, cache::Slot&) const override {
+    return std::make_unique<Raon1State>(model_);
+  }
+
+  void ReconcileComponentState(TextRunnerState& state,
+                               std::size_t position) const override {
+    if (Require(state).position() != position) {
+      throw std::logic_error(
+          "Raon-1 restored position does not match the cache frontier");
+    }
+  }
+
+  void PreparePrefixReuse(TextRunnerState&,
+                          std::span<const TextRunnerToken>) const override {}
+
+  [[nodiscard]] TextPrefillStep Prefill(
+      TextRunnerState& state, std::span<const TextRunnerToken> prompt,
+      std::size_t offset, std::size_t max_input_tokens) const override {
+    auto& raon1 = Require(state);
+    if (offset != raon1.position()) {
+      throw std::logic_error("Raon-1 prefill offset does not match state");
+    }
+    if (offset >= prompt.size()) {
+      throw std::logic_error("Raon-1 prefill has no remaining input");
+    }
+    const std::size_t consumed = std::min<std::size_t>(
+        {max_input_tokens, prompt.size() - offset, kPrefillChunk});
+    std::string error;
+    raon1.session().SetPromptEnd(static_cast<std::uint32_t>(prompt.size()));
+    if (!raon1.session().Sync(EngineTokens(prompt.subspan(offset, consumed)),
+                              &error)) {
+      raon1.Invalidate();
+      throw std::runtime_error("Raon-1 prefill failed: " + error);
+    }
+    raon1.set_position(offset + consumed);
+    return {.consumed_tokens = consumed,
+            .decode_ready = offset + consumed == prompt.size()};
+  }
+
+  [[nodiscard]] TextDecodeSelection SelectNext(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    auto& raon1 = Require(state);
+    if (raon1.position() >= max_context_) {
+      return {.stop = true, .piece = {}};
+    }
+    const auto logits = raon1.session().Logits();
+    if (logits.empty()) {
+      throw std::runtime_error("Raon-1 token selection has no logits");
+    }
+    const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
+    if (raon1.stop_at_eos() && IsStop(token)) {
+      return {.stop = true, .token = 0, .piece = {}};
+    }
+    return {.stop = false,
+            .token = static_cast<TextRunnerToken>(token),
+            .piece = std::string(tokenizer_->DecodeToken(token))};
+  }
+
+  void Advance(TextRunnerState& state, TextRunnerToken token) const override {
+    auto& raon1 = Require(state);
+    const std::int32_t input = EngineTokens({&token, 1}).front();
+    std::string error;
+    if (!raon1.session().Evaluate(input, &error)) {
+      raon1.Invalidate();
+      throw std::runtime_error("Raon-1 decode failed: " + error);
+    }
+    raon1.set_position(raon1.position() + 1);
+  }
+
+  [[nodiscard]] std::optional<TextDecodeSelection> PreviewFirstToken(
+      TextRunnerState& state, sampling::SamplerState& sampler) const override {
+    return SelectNext(state, sampler);
+  }
+
+  [[nodiscard]] std::size_t CheckpointPosition(
+      const TextRunnerState& state) const override {
+    return Require(state).position();
+  }
+
+private:
+  [[nodiscard]] static bool ThinkingEnabled(const ChatRequest& request) {
+    return request.reasoning.enabled.value_or(true);
+  }
+
+  [[nodiscard]] bool IsStop(std::int32_t token) const {
+    return std::find(stop_tokens_.begin(), stop_tokens_.end(), token) !=
+           stop_tokens_.end();
+  }
+
+  std::shared_ptr<Model> model_;
+  std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
+  std::vector<std::int32_t> stop_tokens_;
+  std::uint32_t max_context_;
+  cache::Identity identity_;
+};
+
+}  // namespace
+
+std::shared_ptr<ext::TextModelRunner> CreateRaon1TextRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  const auto config = ParseConfig(*options.reader, error);
+  if (!config) {
+    return nullptr;
+  }
+  EngineOptions engine_options;
+  engine_options.max_context =
+      options.max_context == 0
+          ? std::min<std::uint32_t>(config->context_length, 32768)
+          : std::min(options.max_context, config->context_length);
+  auto model = Model::Load(options.model_path, engine_options, error);
+  if (model == nullptr) {
+    return nullptr;
+  }
+  auto tokenizer =
+      tokenization::QwenTokenizer::CreateFromGguf(*options.reader, error);
+  if (tokenizer == nullptr) {
+    return nullptr;
+  }
+  cache::Identity identity = [] {
+    static constexpr std::string_view kIdentity =
+        "schema=gufo-text-continuation-v2\nmodel_kind=raon1\n"
+        "state_abi=raon1-rocm-session-v1\nposition_policy=absolute-v1\n"
+        "adapters=none\n";
+    return cache::Identity(kIdentity.begin(), kIdentity.end());
+  }();
+  return std::make_shared<Raon1Runner>(
+      std::move(model), std::move(tokenizer),
+      legacy::StopTokens(*options.reader), engine_options.max_context,
+      std::move(identity));
+}
+
+}  // namespace gufo::models::raon1

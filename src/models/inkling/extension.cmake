@@ -25,6 +25,7 @@ gufo_extension_target(
   NAME gufo_inkling_hip
   SOURCES
     provider.cpp
+    runner.cpp
   LINK_LIBRARIES
     gufo_inkling
     gufo_qwen_legacy_rocm

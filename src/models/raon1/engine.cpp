@@ -10,8 +10,6 @@
 #include <utility>
 
 #include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/models/qwen/dflash_weights.hpp"
-#include "src/models/qwen/hip/dflash.hpp"
 
 namespace gufo::models::raon1 {
 
@@ -27,16 +25,6 @@ constexpr std::uint32_t kProbeEvery = 6;
 void AssignError(std::string* error, std::string_view message) {
   if (error != nullptr)
     *error = message;
-}
-
-models::QwenTensorRef Ref(const rocm::DeviceTensor& t) {
-  models::QwenTensorRef ref;
-  ref.data = t.data;
-  ref.type = t.type == 12  ? core::GgmlType::kQ4_K
-             : t.type == 8 ? core::GgmlType::kQ8_0
-                           : core::GgmlType::kQ6_K;
-  ref.num_elements = static_cast<std::size_t>(t.cols) * t.rows;
-  return ref;
 }
 
 qfn::MtpProposal MakeProposal(std::span<const sampling::TokenId> ids,
@@ -98,54 +86,11 @@ qfn::MtpProposal PointMass(std::int32_t token) {
 
 }  // namespace
 
-struct Session::DflashState {
-  std::unique_ptr<hip::QwenDFlashGpuExecutor> executor;
-};
-
 Session::Session(std::shared_ptr<rocm::Executor> executor,
                  std::unique_ptr<rocm::Executor::Session> impl)
     : executor_(std::move(executor)), impl_(std::move(impl)) {}
 
 Session::~Session() = default;
-
-bool Session::InjectPart(const float* features, std::uint32_t position,
-                         std::uint32_t rows, std::uint32_t end,
-                         std::string* error) {
-  if (!dflash_ || rows == 0)
-    return true;
-  auto& drafter = *dflash_->executor;
-  end = std::max(end, prompt_end_);
-  constexpr std::uint32_t tail = 1024;
-  const std::uint32_t window = std::min(drafter.ContextWindowRows(), tail);
-  if (position + rows + window < end) {
-    if (!drafter.SkipTargetContext(position, rows)) {
-      AssignError(error, "drafter context skip failed");
-      return false;
-    }
-    return true;
-  }
-  hipStreamSynchronize(executor_->stream());
-  if (!drafter.InjectTargetContextDevice(features, position, rows)) {
-    AssignError(error, "drafter context injection failed");
-    return false;
-  }
-  return true;
-}
-
-bool Session::DflashInject(std::uint32_t rows, std::string* error) {
-  if (!dflash_ || rows == 0)
-    return true;
-  const float* features = executor_->DflashCapture();
-  if (features == nullptr || executor_->DflashRows() < rows)
-    return true;
-  hipStreamSynchronize(executor_->stream());
-  if (!dflash_->executor->InjectTargetContextDevice(
-          features, executor_->DflashPosition(), rows)) {
-    AssignError(error, "drafter context injection failed");
-    return false;
-  }
-  return true;
-}
 
 void Session::SyncLookup() {
   if (lookup_.size() > tokens_.size())
@@ -167,16 +112,6 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error) {
                                         error)) {
         return false;
       }
-      for (std::size_t part = 0; part < executor_->PipelineParts(); ++part) {
-        if (!InjectPart(
-                executor_->PipelineCapture(part),
-                executor_->PipelinePosition(part),
-                executor_->PipelineRows(part),
-                static_cast<std::uint32_t>(tokens_.size() + tokens.size()),
-                error)) {
-          return false;
-        }
-      }
       last_rows = total / banks;
       i += total;
       continue;
@@ -184,13 +119,6 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error) {
     const auto chunk = tokens.subspan(i, std::min(kBatch, remaining));
     if (!executor_->EvaluateBatch(*impl_, chunk, error))
       return false;
-    if (dflash_ &&
-        !InjectPart(executor_->DflashCapture(), executor_->DflashPosition(),
-                    static_cast<std::uint32_t>(chunk.size()),
-                    static_cast<std::uint32_t>(tokens_.size() + tokens.size()),
-                    error)) {
-      return false;
-    }
     last_rows = chunk.size();
     i += chunk.size();
   }
@@ -283,14 +211,6 @@ bool Session::RestoreSnapshot(std::span<const std::uint8_t> in,
   lookup_ = qfn::LookupIndex{};
   plain_steps_ = 0;
   accepted_ema_ = static_cast<float>(kMaxDraftTokens);
-  if (dflash_) {
-    dflash_->executor->Reset();
-    if (header.position > 0 &&
-        !dflash_->executor->SkipTargetContext(0, header.position)) {
-      AssignError(error, "drafter context reset failed");
-      return false;
-    }
-  }
   return true;
 }
 
@@ -327,8 +247,6 @@ void Session::Reset() noexcept {
   prompt_end_ = 0;
   accepted_ema_ = static_cast<float>(kMaxDraftTokens);
   plain_steps_ = 0;
-  if (dflash_)
-    dflash_->executor->Reset();
 }
 
 bool Session::DecodeStep(std::size_t max_tokens,
@@ -376,7 +294,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
   bool history = false;
   bool drafted_by_model = false;
 
-  if (cap > 1 && dflash_) {
+  if (cap > 1) {
     SyncLookup();
     lookup_.Append(anchor);
     const auto draft = lookup_.Draft(
@@ -388,58 +306,6 @@ bool Session::DecodeStep(std::size_t max_tokens,
         chain.push_back(token);
         if (sampled)
           proposals.push_back(PointMass(token));
-      }
-    } else if (dflash_->executor->GetInjectedContextLength() == base &&
-               (accepted_ema_ >= kPlainBelow ||
-                ++plain_steps_ % kProbeEvery == 0)) {
-      const auto wanted = std::clamp<std::uint32_t>(
-          static_cast<std::uint32_t>(std::ceil(accepted_ema_)) + 1, 2,
-          static_cast<std::uint32_t>(cap - 1));
-      const auto selector =
-          model_->dflash_model_->GetDFlashConfig().selector_top_k;
-      std::uint64_t draft_rng = 0;
-      std::vector<float> uniforms;
-      std::vector<sampling::TokenId> candidate_ids;
-      std::vector<float> candidate_probabilities;
-      std::vector<tokenization::TokenId> drafted;
-      if (sampled) {
-        draft_rng = sampling::NextRandom(sampler.mutable_rng_state());
-        for (std::uint32_t row = 0; row < wanted; ++row) {
-          uniforms.push_back(sampling::Uniform(&draft_rng));
-        }
-      }
-      try {
-        drafted = dflash_->executor->ForwardBlock(
-            anchor, base, wanted, sampled ? sampler.config().temperature : 0.0F,
-            uniforms, nullptr, sampled ? &candidate_ids : nullptr,
-            sampled ? &candidate_probabilities : nullptr);
-      } catch (const std::exception&) {
-        drafted.clear();
-      }
-      bool complete = !drafted.empty() && (!sampled || selector != 0);
-      std::vector<qfn::MtpProposal> block;
-      if (complete && sampled) {
-        complete = drafted.size() * selector == candidate_ids.size() &&
-                   candidate_ids.size() == candidate_probabilities.size();
-        for (std::size_t row = 0; complete && row < drafted.size(); ++row) {
-          auto proposal = MakeProposal(
-              std::span(candidate_ids).subspan(row * selector, selector),
-              std::span(candidate_probabilities)
-                  .subspan(row * selector, selector),
-              static_cast<sampling::TokenId>(drafted[row]));
-          complete =
-              proposal.size != 0 &&
-              proposal.token == static_cast<sampling::TokenId>(drafted[row]);
-          if (complete)
-            block.push_back(proposal);
-        }
-      }
-      if (complete) {
-        for (const auto token : drafted) {
-          chain.push_back(static_cast<std::int32_t>(token));
-        }
-        proposals = std::move(block);
-        drafted_by_model = true;
       }
     }
   }
@@ -539,8 +405,6 @@ bool Session::DecodeStep(std::size_t max_tokens,
           0.7F * accepted_ema_ + 0.3F * static_cast<float>(keep - 1);
     }
   }
-  if (!DflashInject(keep, error))
-    return false;
   if (timing) {
     const auto t_end = lap();
     auto ms = [](auto a, auto b) {
@@ -569,20 +433,6 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
     executor_options.layers = static_cast<std::uint32_t>(std::atoi(layers));
   }
   executor_options.max_context = options.max_context;
-  if (!options.dflash_model_path.empty()) {
-    auto reader = core::GgufReader::OpenFile(options.dflash_model_path, error);
-    if (!reader)
-      return nullptr;
-    auto weights = speculative::QwenDFlashWeights::LoadFromGguf(*reader, error);
-    if (!weights)
-      return nullptr;
-    const auto& df = weights->dflash_config;
-    if (df.block_size < 2 || options.max_draft_tokens + 1 > df.block_size) {
-      AssignError(error, "draft limit exceeds the drafter's block size");
-      return nullptr;
-    }
-    executor_options.dflash_layers = df.target_layer_ids;
-  }
   auto executor = rocm::Executor::Create(path, executor_options, error);
   if (!executor)
     return nullptr;
@@ -590,24 +440,6 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
   model->options_ = options;
   model->executor_ = std::move(executor);
   model->resident_bytes_ = model->executor_->ResidentBytes();
-  if (!options.dflash_model_path.empty()) {
-    const auto* embedding = model->executor_->TokenEmbedding();
-    const auto* output = model->executor_->Output();
-    if (embedding == nullptr || output == nullptr) {
-      AssignError(error, "drafter needs the embedding and output tensors");
-      return nullptr;
-    }
-    std::shared_ptr<const core::GgufReader> reader =
-        core::GgufReader::OpenFile(options.dflash_model_path, error);
-    if (!reader)
-      return nullptr;
-    const auto& config = model->executor_->config();
-    model->dflash_model_ = hip::QwenDFlashGpuModel::Create(
-        std::move(reader), config.hidden_size, config.vocab_size,
-        config.num_layers, Ref(*embedding), Ref(*output), error);
-    if (!model->dflash_model_)
-      return nullptr;
-  }
   return model;
 }
 
@@ -627,14 +459,6 @@ std::unique_ptr<Session> Model::CreateSession(std::string* error,
   auto session =
       std::unique_ptr<Session>(new Session(executor_, std::move(impl)));
   session->model_ = shared_from_this();
-  if (speculative && dflash_model_ != nullptr) {
-    auto drafter = hip::QwenDFlashGpuExecutor::Create(
-        dflash_model_, options_.max_context, error);
-    if (!drafter)
-      return nullptr;
-    session->dflash_ = std::make_unique<Session::DflashState>();
-    session->dflash_->executor = std::move(drafter);
-  }
   return session;
 }
 
