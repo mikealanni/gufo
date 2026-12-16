@@ -408,6 +408,14 @@ std::string LegacyTextRunner::Decode(
   return settings_.decode(tokens);
 }
 
+ext::InitialOutputState LegacyTextRunner::InitialOutputState(
+    const ext::ChatRequest& request) const {
+  if (settings_.initial_output_state) {
+    return settings_.initial_output_state(request);
+  }
+  return ext::InitialOutputState::kAuto;
+}
+
 std::unique_ptr<ext::ComponentCacheResources>
 LegacyTextRunner::CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                                 std::size_t) const {
@@ -496,6 +504,11 @@ ext::TextDecodeSelection LegacyTextRunner::SelectNext(
               std::span<const ext::TextRunnerToken>(&selected, 1))};
 }
 
+std::optional<ext::TextDecodeSelection> LegacyTextRunner::PreviewFirstToken(
+    ext::TextRunnerState& state, sampling::SamplerState& sampler) const {
+  return SelectNext(state, sampler);
+}
+
 void LegacyTextRunner::Advance(ext::TextRunnerState& state,
                                ext::TextRunnerToken token) const {
   auto& legacy = dynamic_cast<State&>(state);
@@ -520,9 +533,9 @@ ext::TextDecodeStep LegacyTextRunner::DecodeStep(
     sampling::SamplerState& sampler) const {
   if (settings_.speculative_decode) {
     auto& legacy = dynamic_cast<State&>(state);
-    if (auto step = settings_.speculative_decode(
-            legacy.slot().session(), max_tokens, sampler,
-            state.stop_at_eos())) {
+    if (auto step =
+            settings_.speculative_decode(legacy.slot().session(), max_tokens,
+                                         sampler, state.stop_at_eos())) {
       legacy.slot().set_position(legacy.slot().session().Position());
       legacy.slot().InvalidateSnapshot();
       return std::move(*step);

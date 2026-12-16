@@ -62,6 +62,8 @@ struct LegacyRunnerSettings {
       const ext::ChatRequest&)>
       render;
   std::function<bool(ext::TextRunnerToken)> is_stop;
+  std::function<ext::InitialOutputState(const ext::ChatRequest&)>
+      initial_output_state;
   /// Optional speculative decode over the session; nullopt falls back to the
   /// ordinary one-token step.
   std::function<std::optional<ext::TextDecodeStep>(
@@ -90,6 +92,8 @@ public:
   RenderAndTokenize(const ext::ChatRequest& request) const override;
   [[nodiscard]] std::string Decode(
       std::span<const ext::TextRunnerToken> tokens) const override;
+  [[nodiscard]] ext::InitialOutputState InitialOutputState(
+      const ext::ChatRequest& request) const override;
 
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
@@ -103,6 +107,9 @@ public:
       ext::TextRunnerState& state, std::span<const ext::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
   [[nodiscard]] ext::TextDecodeSelection SelectNext(
+      ext::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override;
+  [[nodiscard]] std::optional<ext::TextDecodeSelection> PreviewFirstToken(
       ext::TextRunnerState& state,
       sampling::SamplerState& sampler) const override;
   void Advance(ext::TextRunnerState& state,

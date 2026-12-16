@@ -367,6 +367,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.render = [tokenizer](const ext::ChatRequest& request) {
     return RenderChatTokens(tokenizer, request);
   };
+  settings.initial_output_state = [](const ext::ChatRequest& request) {
+    return request.reasoning.enabled.value_or(false)
+               ? ext::InitialOutputState::kReasoning
+               : ext::InitialOutputState::kContent;
+  };
   settings.is_stop = [tokenizer](ext::TextRunnerToken token) {
     return tokenizer->IsStopToken(token);
   };

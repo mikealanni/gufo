@@ -82,9 +82,9 @@ public:
     return session_->RestoreSnapshot(payload, error);
   }
 
-  std::optional<ext::TextDecodeStep> DecodeStep(
-      std::size_t max_tokens, sampling::SamplerState& sampler,
-      bool stop_at_eos) {
+  std::optional<ext::TextDecodeStep> DecodeStep(std::size_t max_tokens,
+                                                sampling::SamplerState& sampler,
+                                                bool stop_at_eos) {
     if (max_tokens == 1)
       return std::nullopt;
     if (max_tokens == 0)
@@ -116,7 +116,7 @@ public:
     step.draft_rounds = after.cycles - before.cycles;
     step.draft_tokens = after.drafted - before.drafted;
     step.draft_accepted_tokens = after.accepted - before.accepted;
-        after.history_accepted - before.history_accepted;
+    after.history_accepted - before.history_accepted;
     return step;
   }
 
@@ -179,6 +179,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     const auto tokens = tokenizer->Encode(text);
     return std::vector<ext::TextRunnerToken>(tokens.begin(), tokens.end());
   };
+  settings.initial_output_state = [](const ext::ChatRequest& request) {
+    return request.reasoning.enabled.value_or(false)
+               ? ext::InitialOutputState::kReasoning
+               : ext::InitialOutputState::kContent;
+  };
   settings.is_stop = [model](ext::TextRunnerToken token) {
     return model->IsStopToken(static_cast<std::int32_t>(token));
   };
@@ -191,8 +196,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.speculative_decode =
       [](qwen4exp_legacy::LegacySession& session, std::size_t max_tokens,
          sampling::SamplerState& sampler, bool stop_at_eos) {
-        return static_cast<GlmSession&>(session).DecodeStep(
-            max_tokens, sampler, stop_at_eos);
+        return static_cast<GlmSession&>(session).DecodeStep(max_tokens, sampler,
+                                                            stop_at_eos);
       };
 
   return std::make_shared<qwen4exp_legacy::LegacyTextRunner>(
