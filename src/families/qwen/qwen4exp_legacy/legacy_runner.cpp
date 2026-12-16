@@ -374,19 +374,16 @@ ext::TextRunnerResourceClaim LegacyTextRunner::ResourceClaim() const {
     capacity = free_bytes;
   }
   const bool snapshots = settings_.max_snapshot_bytes != 0;
-  return {
-      .state_capacity_bytes = capacity,
-      .per_request_state_bytes = settings_.max_snapshot_bytes,
-      .temporary_scratch_bytes = 0,
-      .retained_snapshot_capacity_bytes =
-          snapshots ? std::optional<std::size_t>(ext::HostSnapshotBudgetBytes())
-                    : std::nullopt,
-      .retained_snapshot_ceiling_bytes =
-          snapshots
-              ? std::optional<std::size_t>(ext::HostSnapshotCeilingBytes())
-              : std::nullopt,
-      .requires_device_runtime_lock = true,
-  };
+  ext::TextRunnerResourceClaim claim;
+  claim.state_capacity_bytes = capacity;
+  claim.per_request_state_bytes = settings_.max_snapshot_bytes;
+  claim.temporary_scratch_bytes = 0;
+  if (snapshots) {
+    claim.retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes();
+    claim.retained_snapshot_ceiling_bytes = ext::HostSnapshotCeilingBytes();
+  }
+  claim.requires_device_runtime_lock = true;
+  return claim;
 }
 
 std::vector<ext::TextExecutionPlan> LegacyTextRunner::SupportedPlans() const {

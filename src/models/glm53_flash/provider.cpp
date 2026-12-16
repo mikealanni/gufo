@@ -116,7 +116,6 @@ public:
     step.draft_rounds = after.cycles - before.cycles;
     step.draft_tokens = after.drafted - before.drafted;
     step.draft_accepted_tokens = after.accepted - before.accepted;
-    after.history_accepted - before.history_accepted;
     return step;
   }
 
