@@ -729,6 +729,9 @@ std::size_t QuantizedRowBytes(GgmlType type, std::size_t elements) noexcept {
     case GgmlType::kIQ3_S:
       block_bytes = 110;
       break;
+    case GgmlType::kNVFP4:
+      block_bytes = 36;
+      break;
     default:
       return 0;
   }
