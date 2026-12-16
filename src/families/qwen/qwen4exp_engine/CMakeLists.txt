@@ -95,6 +95,7 @@ target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
   gufo_qwen_text
   gufo_qwen_draft_vocab
   gufo_qwen_hip_common
+  $<TARGET_NAME_IF_EXISTS:gufo_qwen4exp_legacy>
   gufo_cache_hip
   gufo_compare
   hip::host

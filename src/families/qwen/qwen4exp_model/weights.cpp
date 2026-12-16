@@ -32,6 +32,10 @@ struct Format {
       return {32, 24};
     case GgmlType::kIQ4_NL:
       return {32, 18};
+    case GgmlType::kIQ3_S:
+      return {256, 110};
+    case GgmlType::kIQ4_XS:
+      return {256, 136};
     case GgmlType::kQ4_K:
       return {256, 144};
     case GgmlType::kQ5_K:
@@ -184,7 +188,8 @@ struct Binder {
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16};
+                          GgmlType::kQ5_1, GgmlType::kQ8_0, GgmlType::kBF16,
+                          GgmlType::kIQ4_NL, GgmlType::kIQ4_XS, GgmlType::kIQ3_S};
 
     l.hc_attn = Mixer(p + "hc_attn", c, true);
     l.hc_ffn = Mixer(p + "hc_ffn", c, true);

@@ -1,5 +1,6 @@
 #include <cstdio>
 
+#include "src/models/qwen4exp_legacy/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
 
@@ -456,6 +457,18 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
         rc = qwen4exp_mmq_q6_K_moe_raw(w.data, x, ids, out, M, K, T, E, U,
                                        stream_);
         break;
+      case GgmlType::kIQ3_S:
+        rc = qwen4exp_mmq_iq3_s_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                       stream_);
+        break;
+      case GgmlType::kIQ4_NL:
+        rc = qwen4exp_mmq_iq4_nl_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                       stream_);
+        break;
+      case GgmlType::kIQ4_XS:
+        rc = qwen4exp_mmq_iq4_xs_moe_raw(w.data, x, ids, out, M, K, T, E, U,
+                                       stream_);
+        break;
       default:
         break;
     }
@@ -481,7 +494,10 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
     return true;
   }
   const bool same_shape = a.type == b.type && a.rows == b.rows &&
-                          a.cols == b.cols && a.experts == b.experts;
+                          a.cols == b.cols && a.experts == b.experts &&
+                          a.type != GgmlType::kIQ3_S &&
+                          a.type != GgmlType::kIQ4_XS &&
+                          a.type != GgmlType::kIQ4_NL;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
        a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0)) {
@@ -2316,8 +2332,26 @@ bool Executor::JoinSide(std::string* error_msg) const {
   return Check(status, "side stream join wait", error_msg);
 }
 
+namespace {
+
+bool IsIqType(GgmlType t) {
+  return t == GgmlType::kIQ3_S || t == GgmlType::kIQ4_XS ||
+         t == GgmlType::kIQ4_NL;
+}
+
+namespace legacy = ::gufo::models::qwen4exp_legacy::rocm;
+
+}  // namespace
+
 bool Executor::WmmaExperts(const DeviceLayer& l, std::uint32_t n_tokens) const {
   const Config& c = config();
+  if (IsIqType(l.ffn_gate_exps.type) || IsIqType(l.ffn_down_exps.type)) {
+    return prefill_phase && ExpertMatrixRows(n_tokens) &&
+           IsIqType(l.ffn_gate_exps.type) &&
+           l.ffn_up_exps.type == l.ffn_gate_exps.type &&
+           IsIqType(l.ffn_down_exps.type) && c.hidden_size % 256 == 0 &&
+           l.ffn_gate_exps.rows % 128 == 0 && l.ffn_gate_exps.rows % 64 == 0;
+  }
   // Q8_0 gate/up (UD-Q8_K_XL, llama.cpp's Q8_0 conversion) pair only on
   // the 128-token tiles of prefill passes (RoutedPairQ8F16Kernel).
   const bool q8_0 = prefill_phase && l.ffn_gate_exps.type == GgmlType::kQ8_0 &&
@@ -2380,11 +2414,22 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     // materializing the gate; decode-time batches keep separate projections.
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
     const WeightType gate_type =
-        l.ffn_gate_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        IsIqType(l.ffn_gate_exps.type)
+            ? static_cast<WeightType>(static_cast<std::uint32_t>(l.ffn_gate_exps.type))
+        : l.ffn_gate_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
         : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ4_K;
+    const bool iq_experts = IsIqType(l.ffn_gate_exps.type);
     const bool gated_ok =
-        routed_wide_tiles_ != 0
+        iq_experts
+            ? legacy::RoutedGatedF16Gemm(
+                  l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                  static_cast<legacy::WeightType>(
+                      static_cast<std::uint32_t>(gate_type)),
+                  x_half, s_.routed_tiles, routed_wide_tiles_, 128,
+                  s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half,
+                  expert_ff, c.hidden_size, stream_, 1.0F, false)
+        : routed_wide_tiles_ != 0
             ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                                  gate_type, x_half, s_.routed_tiles,
                                  routed_wide_tiles_, s_.routed_bounds,
@@ -2405,7 +2450,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
       return false;
     }
     const WeightType down_type =
-        l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+        IsIqType(l.ffn_down_exps.type)
+            ? static_cast<WeightType>(static_cast<std::uint32_t>(l.ffn_down_exps.type))
+        : l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
         : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
                                                   : WeightType::kQ5_1;
@@ -2416,7 +2463,16 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     const bool q6k_down = !wide_down && down_type == WeightType::kQ6_K;
     // The down projection's rows are F16 too: the epilogue reads half the
     // bytes of the largest routed intermediate.
-    if (!RoutedF16Gemm(
+    if (IsIqType(l.ffn_down_exps.type)
+            ? !legacy::RoutedF16Gemm(
+                  l.ffn_down_exps.data,
+                  static_cast<legacy::WeightType>(
+                      static_cast<std::uint32_t>(down_type)),
+                  up_half, s_.routed_tiles, routed_wide_tiles_, 128,
+                  s_.routed_bounds, s_.rows_slot, s_.rows_slot, nullptr,
+                  nullptr, reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
+                  expert_ff, stream_)
+            : !RoutedF16Gemm(
             l.ffn_down_exps.data, down_type, up_half,
             q6k_down ? s_.routed_tiles + routed_n_tiles_ : s_.routed_tiles,
             wide_down  ? routed_wide_tiles_

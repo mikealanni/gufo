@@ -799,10 +799,13 @@ bool Executor::ForwardPair(Session& session,
   std::uint32_t nB = 0;
   if (!CanForwardPair(session, tokens.size(), n_logits, &nA, &nB, error_msg))
     return false;
-  if (!session.EnsureRows(session.position_ +
-                              static_cast<std::uint32_t>(tokens.size()) +
-                              kLazyMarginRows,
-                          error_msg))
+  if (!EnsureKv(session, session.position_ +
+                             static_cast<std::uint32_t>(tokens.size()),
+                session.mtp_enabled() ? session.mtp_.position +
+                                            static_cast<std::uint32_t>(
+                                                tokens.size())
+                                      : 0,
+                error_msg))
     return false;
   if (!session.CheckCancellation(error_msg))
     return false;
