@@ -113,6 +113,10 @@ private:
     /// is that entry (Qwen4's tiktoken encoder; tokenizer.json
     /// `ignore_merges`).
     kQwen4,
+    /// GLM-4/GLM-5 (ChatGLM4 split, whole-piece vocabulary lookup).
+    kGlm4,
+    /// Laguna: newline runs split first, then the main pattern.
+    kLaguna,
   };
 
   struct PairHash {
@@ -135,6 +139,11 @@ private:
   void InitializeByteTokens(bool eager_decoded_tokens = true);
   std::vector<TokenId> BpeMergeChunk(std::string_view chunk) const;
   std::vector<TokenId> BpeEncodeText(std::string_view text) const;
+  std::vector<TokenId> Glm4EncodeText(std::string_view text) const;
+  std::vector<TokenId> LagunaEncodeText(std::string_view text) const;
+  std::vector<TokenId> RegexEncodeText(std::string_view text,
+                                       const char* pattern,
+                                       bool ignore_merges) const;
 
   std::vector<std::string> id_to_token_;
   std::vector<std::string> id_to_decoded_token_;
