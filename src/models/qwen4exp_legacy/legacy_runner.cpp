@@ -137,11 +137,10 @@ public:
 
   [[nodiscard]] std::vector<cache::BackingClass> BackingPlan(
       std::size_t ram_bytes) const override {
-    const std::size_t block =
-        std::max<std::size_t>(StateBytes(), std::size_t{4096});
-    if (block == 0) {
-      return {};
+    if (StateBytes() == 0) {
+      return {{.block_bytes = 4096, .blocks = 1, .metadata_bytes = 4096}};
     }
+    const std::size_t block = StateBytes();
     const std::size_t blocks = std::max<std::size_t>(ram_bytes / block, 1);
     return {{.block_bytes = block, .blocks = blocks, .metadata_bytes = 4096}};
   }

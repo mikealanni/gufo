@@ -349,7 +349,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.multi_token_decode = drafting;
   settings.final_token_advance_required = false;
   settings.per_request_state_bytes =
-      model->SessionBytes(max_context) + settings.max_snapshot_bytes;
+      model->SessionBytes(max_context + Session::kMaxVerifyRows);
   settings.compatibility_identity =
       qwen4exp_legacy::LegacyCompatibilityIdentity(
           settings.state_abi, max_context,
