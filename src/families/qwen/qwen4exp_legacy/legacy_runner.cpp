@@ -444,6 +444,13 @@ std::string LegacyTextRunner::Decode(
   return settings_.decode(tokens);
 }
 
+std::string LegacyTextRunner::ToolDialectId() const {
+  if (!settings_.tool_dialect_id.empty()) {
+    return settings_.tool_dialect_id;
+  }
+  return ext::TextModelRunner::ToolDialectId();
+}
+
 ext::InitialOutputState LegacyTextRunner::InitialOutputState(
     const ext::ChatRequest& request) const {
   if (settings_.initial_output_state) {

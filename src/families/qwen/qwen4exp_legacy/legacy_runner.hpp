@@ -64,6 +64,9 @@ struct LegacyRunnerSettings {
       const ext::ChatRequest&)>
       render;
   std::function<bool(ext::TextRunnerToken)> is_stop;
+  /// Registered tool dialect this runner selects; empty keeps the built-in
+  /// identity of ToolFormat().
+  std::string tool_dialect_id;
   std::function<ext::InitialOutputState(const ext::ChatRequest&)>
       initial_output_state;
   /// Optional speculative decode over the session; nullopt falls back to the
@@ -105,6 +108,7 @@ public:
   RenderAndTokenize(const ext::ChatRequest& request) const override;
   [[nodiscard]] std::string Decode(
       std::span<const ext::TextRunnerToken> tokens) const override;
+  [[nodiscard]] std::string ToolDialectId() const override;
   [[nodiscard]] ext::InitialOutputState InitialOutputState(
       const ext::ChatRequest& request) const override;
 
