@@ -11,14 +11,15 @@
 #include <utility>
 #include <vector>
 
-#include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
 #include "src/families/qwen/legacy_rocm/legacy_text.hpp"
+#include "src/families/qwen/legacy_rocm/snapshot_cache.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/ling32/chat_template.hpp"
 #include "src/models/ling32/gpu/engine.hpp"
 #include "src/models/ling32/runtime/config.hpp"
 #include "src/runtime/cache/adapter.hpp"
 #include "src/runtime/cache/component_resources.hpp"
+#include "src/runtime/hip/component_cache_resources.hpp"
 #include "src/runtime/sampling/sampling.hpp"
 
 namespace gufo::models::ling32 {
@@ -57,34 +58,30 @@ std::vector<std::int32_t> EngineTokens(
 
 class Ling32State final : public TextRunnerState {
 public:
-  Ling32State(const std::shared_ptr<gpu::Model>& model,
-              std::uint32_t max_context, bool mtp) {
-    std::string error;
-    session_ = model->CreateSession(max_context, &error);
-    if (session_ == nullptr) {
-      throw std::runtime_error("Failed to create Ling-3.2 session: " + error);
-    }
-    mtp_ = mtp;
-    if (mtp_) {
-      session_->EnableMtp();
-    }
-  }
+  using Slot = legacy::SnapshotAdapter<gpu::Session>::Slot;
+
+  explicit Ling32State(Slot& slot) : slot_(&slot) {}
 
   void Invalidate() noexcept override {
-    session_->Reset();
-    if (mtp_) {
-      session_->EnableMtp();
+    try {
+      slot_->reset(*slot_->session);
+    } catch (...) {
     }
+    slot_->position = 0;
   }
 
-  [[nodiscard]] gpu::Session& session() const noexcept { return *session_; }
+  [[nodiscard]] gpu::Session& session() const noexcept {
+    return *slot_->session;
+  }
   [[nodiscard]] std::size_t position() const noexcept {
-    return session_->Position();
+    return slot_->position;
+  }
+  void set_position(std::size_t position) noexcept {
+    slot_->position = position;
   }
 
 private:
-  std::unique_ptr<gpu::Session> session_;
-  bool mtp_{false};
+  Slot* slot_;
 };
 
 Ling32State& Require(TextRunnerState& state) {
@@ -115,7 +112,18 @@ public:
         max_context_(max_context),
         identity_(std::move(identity)),
         mtp_(mtp),
-        mtp_drafts_(std::clamp<std::uint32_t>(mtp_drafts, 1, 7)) {}
+        mtp_drafts_(std::clamp<std::uint32_t>(mtp_drafts, 1, 7)) {
+    MeasureStateBytes();
+  }
+
+  void MeasureStateBytes() {
+    std::string error;
+    auto probe = model_->CreateSession(max_context_, &error);
+    if (probe == nullptr) {
+      throw std::runtime_error("Failed to create Ling-3.2 session: " + error);
+    }
+    state_bytes_ = probe->SnapshotBytes();
+  }
 
   [[nodiscard]] TextRunnerDescriptor Descriptor() const override {
     sampling::TextSamplingValues values;
@@ -132,7 +140,7 @@ public:
                 .final_token_advance_required = false,
                 .incremental_text_is_exact = true,
                 .multi_token_decode = mtp_,
-                .prefix_reuse = false,
+                .prefix_reuse = true,
             },
         .sampling_defaults =
             sampling::TextSamplingDefaults{values, values, values},
@@ -243,14 +251,78 @@ public:
   }
 
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
-  CreateComponentCacheResources(cache::ResourceLedger&,
-                                std::size_t) const override {
-    return legacy::NoCacheResources(identity_);
+  CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                std::size_t ram_bytes) const override {
+    return MakeResources(ledger, gufo::hip::PlanComponentTransfers(1));
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
+  CreateComponentCacheResourcesForSessions(
+      cache::ResourceLedger& ledger, std::size_t ram_bytes,
+      std::size_t sessions) const override {
+    return MakeResources(ledger, gufo::hip::PlanComponentTransfers(sessions));
+  }
+
+  [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources> MakeResources(
+      cache::ResourceLedger& ledger,
+      gufo::hip::ComponentTransferPlan transfers) const {
+    gufo::hip::ComponentCacheHooks hooks;
+    hooks.host_ceiling = [] { return ext::HostSnapshotCeilingBytes(); };
+    hooks.warn = [](std::string_view message) {
+      std::fprintf(stderr, "[ling32 cache] %.*s\n", int(message.size()),
+                   message.data());
+    };
+    hooks.info = hooks.warn;
+    hooks.transfer_streams = transfers.native_streams;
+    hooks.transfer_leases = transfers.leases;
+    typename legacy::SnapshotAdapter<gpu::Session>::Hooks state_hooks;
+    state_hooks.create = [model = model_, max_context = max_context_,
+                          mtp = mtp_] {
+      std::string error;
+      auto session = model->CreateSession(max_context, &error);
+      if (session == nullptr) {
+        throw std::runtime_error("Failed to create Ling-3.2 session: " + error);
+      }
+      if (mtp) {
+        session->EnableMtp();
+      }
+      return session;
+    };
+    state_hooks.reset = [mtp = mtp_](gpu::Session& session) {
+      session.Reset();
+      if (mtp) {
+        session.EnableMtp();
+      }
+    };
+    state_hooks.capture = [](gpu::Session& session) {
+      std::vector<std::uint8_t> payload(session.SnapshotBytes());
+      std::string error;
+      if (!session.SaveSnapshot(payload, &error)) {
+        throw std::runtime_error("Ling-3.2 snapshot failed: " + error);
+      }
+      return payload;
+    };
+    state_hooks.restore = [](gpu::Session& session,
+                             std::span<const std::uint8_t> payload) {
+      std::string error;
+      if (!session.RestoreSnapshot(payload, &error)) {
+        throw std::runtime_error("Ling-3.2 snapshot restore failed: " + error);
+      }
+      return static_cast<std::size_t>(session.Position());
+    };
+    state_hooks.state_bytes = state_bytes_;
+    state_hooks.identity = identity_;
+    return gufo::hip::CreateHipComponentCacheResources(
+        std::make_unique<legacy::SnapshotAdapter<gpu::Session>>(
+            std::move(state_hooks)),
+        ledger, std::move(hooks));
   }
 
   [[nodiscard]] std::unique_ptr<TextRunnerState> BindComponentState(
-      cache::Adapter&, cache::Slot&) const override {
-    return std::make_unique<Ling32State>(model_, max_context_, mtp_);
+      cache::Adapter& adapter, cache::Slot& slot) const override {
+    (void)dynamic_cast<legacy::SnapshotAdapter<gpu::Session>&>(adapter);
+    return std::make_unique<Ling32State>(
+        dynamic_cast<Ling32State::Slot&>(slot));
   }
 
   void ReconcileComponentState(TextRunnerState& state,
@@ -271,8 +343,9 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Ling-3.2 prefill has no remaining input");
     }
-    const std::size_t consumed = std::min<std::size_t>(
-        {std::max<std::size_t>(max_input_tokens, 1), prompt.size() - offset, kPrefillChunk});
+    const std::size_t consumed =
+        std::min<std::size_t>({std::max<std::size_t>(max_input_tokens, 1),
+                               prompt.size() - offset, kPrefillChunk});
     std::string error;
     if (!ling.session().Append(EngineTokens(prompt.subspan(offset, consumed)),
                                &error)) {
@@ -403,6 +476,7 @@ private:
   std::vector<std::int32_t> stop_tokens_;
   std::uint32_t max_context_;
   cache::Identity identity_;
+  std::size_t state_bytes_{0};
   bool mtp_;
   std::uint32_t mtp_drafts_;
 };
@@ -443,7 +517,13 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
   if (const char* env = std::getenv("LING_MTP_DRAFTS")) {
     mtp_drafts = static_cast<std::uint32_t>(std::atoi(env));
   }
-  cache::Identity identity;
+  cache::Identity identity = [] {
+    static constexpr std::string_view kIdentity =
+        "schema=gufo-text-continuation-v2\nmodel_kind=ling32\n"
+        "state_abi=ling32-rocm-session-v1\nposition_policy=absolute-v1\n"
+        "adapters=none\n";
+    return cache::Identity(kIdentity.begin(), kIdentity.end());
+  }();
   return std::make_shared<Ling32Runner>(std::move(model), std::move(tokenizer),
                                         legacy::StopTokens(*options.reader),
                                         max_context, std::move(identity), mtp,

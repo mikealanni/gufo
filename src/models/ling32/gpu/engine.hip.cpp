@@ -17,12 +17,12 @@
 #include <utility>
 #include <vector>
 
-#include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/runtime/hip/weight_upload.hpp"
-#include "src/models/ling32/gpu/kernels.hip.hpp"
 #include "src/families/qwen/legacy_rocm/kernels.hpp"
 #include "src/families/qwen/legacy_rocm/mmq/qfn_mmq.h"
 #include "src/families/qwen/legacy_rocm/npu_gemm.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/models/ling32/gpu/kernels.hip.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
 
 namespace gufo::models::ling32::gpu {
 namespace {
@@ -1400,12 +1400,12 @@ struct Session::Impl {
       static const bool kNarrow = std::getenv("LING_ROUTER_NARROW") != nullptr;
       if (!(kNarrow ? qfn::DenseHalfWeightGemm(
                           static_cast<const __half*>(w.router3.data),
-                          static_cast<const __half*>(pf_x3.data),
-                          pf_router.F(), n, experts, 3U * h, stream)
+                          static_cast<const __half*>(pf_x3.data), pf_router.F(),
+                          n, experts, 3U * h, stream)
                     : qfn::DenseHalfWeightGemmWide(
                           static_cast<const __half*>(w.router3.data),
-                          static_cast<const __half*>(pf_x3.data),
-                          pf_router.F(), n, experts, 3U * h, stream)))
+                          static_cast<const __half*>(pf_x3.data), pf_router.F(),
+                          n, experts, 3U * h, stream)))
         return Fail(error, "router GEMM failed");
     } else if (!Sgemm(w.router.data, fin, pf_router.F(), experts, n, h,
                       error)) {
@@ -1741,9 +1741,9 @@ struct Session::Impl {
           npu_act_live && npu->Healthy()) {
         NarrowRows(kda_out.F(), static_cast<__half*>(pf_fin16.data),
                    static_cast<std::size_t>(n) * di, stream);
-        qfn::NpuEncodeActivations(static_cast<const __half*>(pf_fin16.data),
-                                  di, n, di, 0, di,
-                                  npu->Device(npu_qa[qkv_bank]), stream, false);
+        qfn::NpuEncodeActivations(static_cast<const __half*>(pf_fin16.data), di,
+                                  n, di, 0, di, npu->Device(npu_qa[qkv_bank]),
+                                  stream, false);
         npu->Submit(stream, npu_qa[qkv_bank], npu_out[l].data(),
                     npu_qc[qkv_bank].data(), 4);
         npu->Wait(stream, npu->Ticket());
@@ -2389,6 +2389,173 @@ void Session::Reset() {
   hipMemset(impl_->mtp_prev_h.data, 0, impl_->mtp_prev_h.bytes);
   hipMemset(impl_->mtp_pending_h.data, 0, impl_->mtp_pending_h.bytes);
   hipMemset(impl_->mtp_draft_h.data, 0, impl_->mtp_draft_h.bytes);
+}
+
+namespace {
+
+struct Ling32SnapshotHeader {
+  char magic[4]{'L', 'N', 'G', 'S'};
+  std::uint32_t version{1};
+  std::uint32_t position{0};
+  std::uint32_t mtp_position{0};
+  std::int32_t mtp_prev_token{-1};
+  std::uint32_t mtp_has_prev{0};
+  std::uint64_t logits{0};
+  std::uint64_t mtp_logits{0};
+};
+
+bool SaveBuffer(std::uint8_t*& destination, const DevBuf& buffer,
+                hipStream_t stream) {
+  if (buffer.bytes == 0) {
+    return true;
+  }
+  if (hipMemcpyAsync(destination, buffer.data, buffer.bytes,
+                     hipMemcpyDeviceToHost, stream) != hipSuccess) {
+    return false;
+  }
+  destination += buffer.bytes;
+  return true;
+}
+
+bool LoadBuffer(const std::uint8_t*& source, DevBuf& buffer,
+                hipStream_t stream) {
+  if (buffer.bytes == 0) {
+    return true;
+  }
+  if (hipMemcpyAsync(buffer.data, source, buffer.bytes, hipMemcpyHostToDevice,
+                     stream) != hipSuccess) {
+    return false;
+  }
+  source += buffer.bytes;
+  return true;
+}
+
+std::size_t SnapshotBufferBytes(const DevBuf& buffer) {
+  return buffer.bytes;
+}
+
+}  // namespace
+
+std::size_t Session::SnapshotBytes() const {
+  const auto& i = *impl_;
+  std::size_t total = sizeof(Ling32SnapshotHeader);
+  for (const auto& layer : i.layers) {
+    total += SnapshotBufferBytes(layer.conv) +
+             SnapshotBufferBytes(layer.state) +
+             SnapshotBufferBytes(layer.cache) + SnapshotBufferBytes(layer.pool);
+  }
+  total += SnapshotBufferBytes(i.mtp_h) + SnapshotBufferBytes(i.mtp_prev_h) +
+           SnapshotBufferBytes(i.mtp_pending_h) +
+           SnapshotBufferBytes(i.mtp_draft_h);
+  total += (i.logits.size() + i.mtp_logits.size()) * sizeof(float);
+  return total;
+}
+
+bool Session::SaveSnapshot(std::span<std::uint8_t> out,
+                           std::string* error_msg) {
+  auto& i = *impl_;
+  if (out.size() != SnapshotBytes()) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot buffer size mismatch";
+    }
+    return false;
+  }
+  Ling32SnapshotHeader header;
+  header.position = i.position;
+  header.mtp_position = i.mtp_position;
+  header.mtp_prev_token = i.mtp_prev_token;
+  header.mtp_has_prev = i.mtp_has_prev ? 1U : 0U;
+  header.logits = i.logits.size();
+  header.mtp_logits = i.mtp_logits.size();
+  std::memcpy(out.data(), &header, sizeof(header));
+  auto* destination = out.data() + sizeof(header);
+  for (const auto& layer : i.layers) {
+    if (!SaveBuffer(destination, layer.conv, i.stream) ||
+        !SaveBuffer(destination, layer.state, i.stream) ||
+        !SaveBuffer(destination, layer.cache, i.stream) ||
+        !SaveBuffer(destination, layer.pool, i.stream)) {
+      if (error_msg != nullptr) {
+        *error_msg = "snapshot copy failed";
+      }
+      return false;
+    }
+  }
+  if (!SaveBuffer(destination, i.mtp_h, i.stream) ||
+      !SaveBuffer(destination, i.mtp_prev_h, i.stream) ||
+      !SaveBuffer(destination, i.mtp_pending_h, i.stream) ||
+      !SaveBuffer(destination, i.mtp_draft_h, i.stream)) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot copy failed";
+    }
+    return false;
+  }
+  std::memcpy(destination, i.logits.data(), i.logits.size() * sizeof(float));
+  destination += i.logits.size() * sizeof(float);
+  std::memcpy(destination, i.mtp_logits.data(),
+              i.mtp_logits.size() * sizeof(float));
+  if (hipStreamSynchronize(i.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot stream failed";
+    }
+    return false;
+  }
+  return true;
+}
+
+bool Session::RestoreSnapshot(std::span<const std::uint8_t> in,
+                              std::string* error_msg) {
+  auto& i = *impl_;
+  if (in.size() != SnapshotBytes()) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot payload size mismatch";
+    }
+    return false;
+  }
+  Ling32SnapshotHeader header;
+  std::memcpy(&header, in.data(), sizeof(header));
+  if (std::memcmp(header.magic, "LNGS", 4) != 0 || header.version != 1 ||
+      header.position > i.max_context || header.logits != i.logits.size() ||
+      header.mtp_logits != i.mtp_logits.size()) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot header invalid";
+    }
+    return false;
+  }
+  const auto* source = in.data() + sizeof(header);
+  for (auto& layer : i.layers) {
+    if (!LoadBuffer(source, layer.conv, i.stream) ||
+        !LoadBuffer(source, layer.state, i.stream) ||
+        !LoadBuffer(source, layer.cache, i.stream) ||
+        !LoadBuffer(source, layer.pool, i.stream)) {
+      if (error_msg != nullptr) {
+        *error_msg = "snapshot restore failed";
+      }
+      return false;
+    }
+  }
+  if (!LoadBuffer(source, i.mtp_h, i.stream) ||
+      !LoadBuffer(source, i.mtp_prev_h, i.stream) ||
+      !LoadBuffer(source, i.mtp_pending_h, i.stream) ||
+      !LoadBuffer(source, i.mtp_draft_h, i.stream)) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot restore failed";
+    }
+    return false;
+  }
+  std::memcpy(i.logits.data(), source, i.logits.size() * sizeof(float));
+  source += i.logits.size() * sizeof(float);
+  std::memcpy(i.mtp_logits.data(), source, i.mtp_logits.size() * sizeof(float));
+  i.position = header.position;
+  i.mtp_position = header.mtp_position;
+  i.mtp_prev_token = header.mtp_prev_token;
+  i.mtp_has_prev = header.mtp_has_prev != 0;
+  if (hipStreamSynchronize(i.stream) != hipSuccess) {
+    if (error_msg != nullptr) {
+      *error_msg = "snapshot stream failed";
+    }
+    return false;
+  }
+  return true;
 }
 
 Model::~Model() = default;

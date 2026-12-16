@@ -41,6 +41,13 @@ public:
   [[nodiscard]] const std::vector<float>& MtpLogits() const noexcept;
   [[nodiscard]] std::uint32_t Position() const noexcept;
   void Reset();
+  /// Serialized continuation state (KV, KDA recurrence and convolution,
+  // indexer pool, MTP chain, frontier logits) at the current position.
+  [[nodiscard]] std::size_t SnapshotBytes() const;
+  [[nodiscard]] bool SaveSnapshot(std::span<std::uint8_t> out,
+                                  std::string* error_msg = nullptr);
+  [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> in,
+                                    std::string* error_msg = nullptr);
 
 private:
   friend class Model;

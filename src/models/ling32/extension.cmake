@@ -28,6 +28,8 @@ gufo_extension_target(
     gufo_ling32
     gufo_qwen_legacy_rocm
     gufo_core
+    gufo_cache_hip
+    gufo_ext_hip
     hip::host
     roc::hipblas
 )
