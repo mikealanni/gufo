@@ -1,0 +1,75 @@
+{
+  "schema": 1,
+  "name": "flint",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "flint_register",
+  "registration_target": "gufo_flint",
+  "depends": [
+    "qwen"
+  ],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "flint",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:flint"
+      ],
+      "speculative": [
+        "dflash2"
+      ],
+      "target": "gufo_flint_hip",
+      "entry": "flint_provider_register",
+      "serving": {
+        "draft_options": {
+          "dflash2": "--dflash-model"
+        }
+      }
+    }
+  ],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "flint"
+      ],
+      "help": "DFlash2 draft model path for speculative decoding"
+    }
+  ],
+  "targets": {
+    "gufo_flint": {
+      "requires": []
+    },
+    "gufo_flint_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "vendored_paths": []
+}

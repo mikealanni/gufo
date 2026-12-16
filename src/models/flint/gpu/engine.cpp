@@ -11,14 +11,14 @@
 #include <memory>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/flint/gpu/device_model.hpp"
 #include "src/models/flint/gpu/kernels/kernels.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/blaslt.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/families/qwen/qwen4exp_legacy/blaslt.hpp"
+#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
+#include "src/families/qwen/qwen4exp_legacy/mmq/qfn_mmq.h"
 
 namespace gufo::models::flint::gpu {
 namespace {
@@ -271,7 +271,7 @@ struct Session::Impl {
   bool xh_valid[2]{false, false};
   int cbank{0};
 
-  std::unique_ptr<qwen38_flash_next::rocm::BlasLt> blaslt;
+  std::unique_ptr<qwen4exp_legacy::rocm::BlasLt> blaslt;
   struct StepGraph {
     hipGraphExec_t exec{nullptr};
     bool failed{false};
@@ -496,7 +496,7 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
   if (qfn_mmq_init(0) != 0)
     return Fail(error_msg, "mmq initialization failed");
   std::string blaslt_error;
-  blaslt = qwen38_flash_next::rocm::BlasLt::Create(stream, &blaslt_error);
+  blaslt = qwen4exp_legacy::rocm::BlasLt::Create(stream, &blaslt_error);
   if (!blaslt)
     return Fail(error_msg, "hipBLASLt: " + blaslt_error);
 
@@ -557,9 +557,9 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
        route_bounds.Allocate(kMaxExperts + 1) &&
        route_cursors.Allocate(kMaxExperts) &&
        rows_token.Allocate(
-           qwen38_flash_next::rocm::RoutedCompactRows(slots, c.expert_count)) &&
+           qwen4exp_legacy::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        rows_slot.Allocate(
-           qwen38_flash_next::rocm::RoutedCompactRows(slots, c.expert_count)) &&
+           qwen4exp_legacy::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        tiles_pair.Allocate(tile_capacity_for(slots, c.expert_count)) &&
        tiles_down.Allocate(tile_capacity_for(slots, c.expert_count)) &&
        act_half.Allocate(slots * c.expert_ff) &&
@@ -582,7 +582,7 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
                          rocm::kDecodeMaxSlots);
   const std::size_t q8_bytes = qfn_mmq_q8_1_bytes(kVecBatch, kQ8MaxK);
   const std::size_t tiled_bytes =
-      qwen38_flash_next::rocm::Q8TiledBytes(tile, kQ8MaxK);
+      qwen4exp_legacy::rocm::Q8TiledBytes(tile, kQ8MaxK);
   ok = ok && hipMalloc(&q8_tiled, tiled_bytes) == hipSuccess &&
        hipMalloc(reinterpret_cast<void**>(&xh[0]),
                  std::size_t{tile} * c.hidden_size * sizeof(__half)) ==
@@ -733,7 +733,7 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
                           std::uint32_t n, std::string* error_msg) {
   if (w.type == GgmlType::kQ8_0 && n > kVecBatch && w.cols < kW8A8MinK) {
     rocm::NarrowRows(in, x_half, n, w.cols, w.cols, stream);
-    if (!qwen38_flash_next::rocm::DenseF16Gemm(w.data, x_half, out, n, w.rows,
+    if (!qwen4exp_legacy::rocm::DenseF16Gemm(w.data, x_half, out, n, w.rows,
                                                w.cols, stream)) {
       return Fail(error_msg, "Q8 F16 GEMM failed");
     }
@@ -741,7 +741,7 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
   }
   if (w.half_data != nullptr && n > kVecBatch) {
     rocm::NarrowRows(in, x_half, n, w.cols, w.cols, stream);
-    if (!qwen38_flash_next::rocm::DenseHalfWeightGemm(
+    if (!qwen4exp_legacy::rocm::DenseHalfWeightGemm(
             static_cast<const __half*>(w.half_data), x_half, out, n, w.rows,
             w.cols, stream)) {
       return Fail(error_msg, "F16 GEMM failed");
@@ -750,8 +750,8 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
   }
   if (w.type == GgmlType::kQ8_0) {
     if (n > kVecBatch && w.rows != kStackedQkvRows) {
-      qwen38_flash_next::rocm::QuantizeQ8Tiled(in, q8_tiled, n, w.cols, stream);
-      if (qwen38_flash_next::rocm::W8A8Gemm(w.data, q8_tiled, out, n, w.rows,
+      qwen4exp_legacy::rocm::QuantizeQ8Tiled(in, q8_tiled, n, w.cols, stream);
+      if (qwen4exp_legacy::rocm::W8A8Gemm(w.data, q8_tiled, out, n, w.rows,
                                             w.cols, stream)) {
         return true;
       }
@@ -913,7 +913,7 @@ bool Session::Impl::Ffn(const DeviceLayer& layer, std::uint32_t n,
 
 bool Session::Impl::RoutedBegin(std::uint32_t n, std::string* error_msg) {
   const Config& c = model->config;
-  qwen38_flash_next::rocm::ExpertCounts(rt->ids.get(), rt->counts.get(), n,
+  qwen4exp_legacy::rocm::ExpertCounts(rt->ids.get(), rt->counts.get(), n,
                                         c.expert_count, c.expert_used, stream);
   FLINT_HIP(hipMemcpyAsync(rt->h_counts, rt->counts.get(),
                            c.expert_count * sizeof(std::uint32_t),
@@ -924,7 +924,7 @@ bool Session::Impl::RoutedBegin(std::uint32_t n, std::string* error_msg) {
 
 bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
                                   std::string* error_msg) {
-  using qwen38_flash_next::rocm::WeightType;
+  using qwen4exp_legacy::rocm::WeightType;
   const Config& c = model->config;
   const std::uint32_t used = c.expert_used;
   const std::uint32_t experts = c.expert_count;
@@ -968,13 +968,13 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   FLINT_HIP(hipMemcpyAsync(tiles_down.get(), host_down,
                            down_tiles * sizeof(std::int32_t),
                            hipMemcpyHostToDevice, stream));
-  qwen38_flash_next::rocm::RoutedCompact(
+  qwen4exp_legacy::rocm::RoutedCompact(
       rt->ids.get(), rt->counts.get(), route_bounds.get(), route_cursors.get(),
       rows_token.get(), rows_slot.get(), n, used, experts, stream);
   const __half* xh_in = XnHalf(n);
 
-  using qwen38_flash_next::rocm::RoutedF16Gemm;
-  using qwen38_flash_next::rocm::RoutedGatedF16Gemm;
+  using qwen4exp_legacy::rocm::RoutedF16Gemm;
+  using qwen4exp_legacy::rocm::RoutedGatedF16Gemm;
   bool ok;
   if (gated) {
     ok = RoutedGatedF16Gemm(
@@ -1064,7 +1064,7 @@ bool Session::Impl::MoePre(const DeviceLayer& layer, std::uint32_t n,
   const std::uint32_t used = c.expert_used;
   if (n > kVecBatch && layer.router.half_data != nullptr) {
     const __half* xh_in = XnHalf(n);
-    if (!qwen38_flash_next::rocm::DenseHalfWeightGemm(
+    if (!qwen4exp_legacy::rocm::DenseHalfWeightGemm(
             static_cast<const __half*>(layer.router.half_data), xh_in,
             router.get(), n, c.expert_count, c.hidden_size, stream)) {
       return Fail(error_msg, "router GEMM failed");
@@ -1160,11 +1160,11 @@ bool Session::Impl::Moe(const DeviceLayer& layer, std::uint32_t n,
     const DeviceTensor& dn = layer.down_shexp;
     const bool ok =
         dn.half_data != nullptr
-            ? qwen38_flash_next::rocm::DenseHalfWeightGemm(
+            ? qwen4exp_legacy::rocm::DenseHalfWeightGemm(
                   static_cast<const __half*>(dn.half_data), shexp_half.get(),
                   sh_out.get(), n, dn.rows, dn.cols, stream)
             : dn.type == GgmlType::kQ8_0 &&
-                  qwen38_flash_next::rocm::DenseF16Gemm(
+                  qwen4exp_legacy::rocm::DenseF16Gemm(
                       dn.data, shexp_half.get(), sh_out.get(), n, dn.rows,
                       dn.cols, stream);
     if (!ok)

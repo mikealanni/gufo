@@ -3,7 +3,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/json.hpp"
+#include "gufo/ext/json.hpp"
 #include "src/models/flint/tool_calls.hpp"
 
 namespace gufo::models::flint {

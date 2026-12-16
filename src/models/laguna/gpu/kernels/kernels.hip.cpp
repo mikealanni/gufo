@@ -1358,7 +1358,7 @@ void CaptureTap(float* dst, const float* x, std::uint32_t n_rows,
 // specific math - just because it lives in Flint's own namespace and this
 // port did not refactor it into the shared qwen38_flash_next NPU kernels.
 // A future port (or this one, revisited) should move these into
-// qwen38_flash_next::rocm so Flint and Laguna (and any future model) share
+// qwen4exp_legacy::rocm so Flint and Laguna (and any future model) share
 // one copy instead of three. The combine kernel here differs from Flint's
 // only in writing float directly (Laguna's Dense()/Swiglu path is F32 end to
 // end, so there is no need for Flint's F16-range scale-folding trick).
