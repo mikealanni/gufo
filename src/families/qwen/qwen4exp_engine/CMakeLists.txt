@@ -37,6 +37,7 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/kernels_gemm.hip.cpp
   rocm/kernels_small_gemm.hip.cpp
   rocm/kernels_moe.hip.cpp
+  rocm/loom_import.hip.cpp
   rocm/w8a8_wave64.hip)
 add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   continuation_adapter.cpp
@@ -96,3 +97,32 @@ target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
   hip::host
   roc::hipblas
   roc::hipblaslt)
+
+# Optional: offload part of the wide-batch dense projections to the XDNA2
+# NPU through XRT (see rocm/npu_gemm.hpp). Needs the XRT headers. The engine
+# references NpuGemm's members unconditionally, so exactly one of the real
+# rocm/npu_gemm.cpp (NPU on) or the null-object rocm/npu_gemm_stub.cpp (NPU
+# off) is compiled to define them.
+option(GUFO_ENABLE_NPU "Offload dense prefill work to the XDNA2 NPU" OFF)
+if (GUFO_ENABLE_NPU)
+  set(GUFO_XRT_INCLUDE_DIR "" CACHE PATH "Directory holding xrt/xrt_bo.h")
+  set(GUFO_XRT_LIB_DIR "/opt/xilinx/xrt/lib" CACHE PATH "XRT runtime libraries")
+  if (NOT EXISTS "${GUFO_XRT_INCLUDE_DIR}/xrt/xrt_bo.h")
+    message(FATAL_ERROR "GUFO_ENABLE_NPU needs GUFO_XRT_INCLUDE_DIR with xrt/xrt_bo.h")
+  endif()
+  target_sources(gufo_qwen_qwen4exp_engine PRIVATE rocm/npu_gemm.cpp)
+  # The 27B FFN offload binds to the model tree's NPU FFN interface; it only
+  # joins the build once that header exists here.
+  if (EXISTS "${PROJECT_SOURCE_DIR}/src/models/qwen/hip/npu_ffn.hpp")
+    target_sources(gufo_qwen_qwen4exp_engine PRIVATE
+      rocm/qwen27b_npu_ffn.cpp)
+  endif()
+  target_include_directories(gufo_qwen_qwen4exp_engine PRIVATE
+    ${GUFO_XRT_INCLUDE_DIR})
+  target_compile_definitions(gufo_qwen_qwen4exp_engine PUBLIC GUFO_NPU=1)
+  target_link_libraries(gufo_qwen_qwen4exp_engine PUBLIC
+    ${GUFO_XRT_LIB_DIR}/libxrt_coreutil.so.2
+    ${GUFO_XRT_LIB_DIR}/libxrt_core.so.2)
+else()
+  target_sources(gufo_qwen_qwen4exp_engine PRIVATE rocm/npu_gemm_stub.cpp)
+endif()
