@@ -276,6 +276,13 @@ private:
   LoomSidecar() {
     const char* helper = std::getenv("GUFO_LOOM_SIDECAR");
     enabled_ = helper != nullptr && *helper != 0;
+    const char* armed = std::getenv("GUFO_LOOM_ENGINE");
+    if (enabled_ && (armed == nullptr || *armed != '1')) {
+      std::fprintf(stderr,
+                   "[loom] sidecar left off: the Loom weight import is not "
+                   "validated on this engine (GUFO_LOOM_ENGINE=1 forces it)\n");
+      enabled_ = false;
+    }
     if (enabled_)
       helper_ = helper;
     if (const char* v = std::getenv("GUFO_LOOM_LIB"))
