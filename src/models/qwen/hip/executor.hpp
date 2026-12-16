@@ -347,7 +347,7 @@ public:
   /// Rows of one prompt pass, or the context when it is shorter.
   static constexpr std::uint32_t kMaxPromptBatch = 4096;
   /// Most layers `SetTargetLayerCapture` taps in one pass.
-  static constexpr std::size_t kMaxTargetLayerTaps = 5;
+  static constexpr std::size_t kMaxTargetLayerTaps = 9;
   /// K/V rows backed past the frontier: tile-rounded attention reads and
   /// the next steps' writes.
   static constexpr std::size_t kKvTileRows = 2048;

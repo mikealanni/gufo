@@ -855,7 +855,8 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(hipMalloc(&d_prompt_tokens, std::max<std::size_t>(batch, 2) *
                                               sizeof(std::uint32_t)));
     HIP_CHECK(
-        hipMalloc(&d_target_layer_features, 5 * hidden_size * sizeof(float)));
+        hipMalloc(&d_target_layer_features,
+                kMaxTargetLayerTaps * hidden_size * sizeof(float)));
 
     if (config_.IsMoe()) {
       const std::size_t experts = config_.num_experts;
