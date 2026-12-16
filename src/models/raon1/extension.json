@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "name": "raon1",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "raon1_register",
+  "registration_target": "gufo_raon1",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "raon1",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:raon1"
+      ],
+      "model_ids": [
+        "raon-1-mini"
+      ],
+      "speculative": [
+        "dflash2"
+      ],
+      "target": "gufo_raon1_hip",
+      "entry": "raon1_provider_register"
+    }
+  ],
+  "models": [],
+  "options": [],
+  "targets": {
+    "gufo_raon1": {
+      "requires": []
+    },
+    "gufo_raon1_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "Raon-1 mini",
+    "inputs": "Raon-1 GGUF; text",
+    "guide": "docs/models/raon-1-mini.md"
+  },
+  "test_labels": [
+    "raon1"
+  ]
+}

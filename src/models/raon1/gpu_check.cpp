@@ -4,7 +4,7 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/families/qwen/legacy_rocm/kernels.hpp"
 #include "src/models/raon1/kernels/rocm/executor.hpp"
 
 static void GemmBench() {

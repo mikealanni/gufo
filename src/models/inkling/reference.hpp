@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/inkling/runtime/config.hpp"
 
 namespace gufo::models::inkling {

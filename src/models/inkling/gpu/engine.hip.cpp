@@ -20,14 +20,14 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "src/models/inkling/gpu/gptq.hpp"
 #include "src/models/inkling/gpu/iu4_experts.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/families/qwen/legacy_rocm/kernels.hpp"
+#include "src/families/qwen/legacy_rocm/mmq/qfn_mmq.h"
+#include "src/families/qwen/legacy_rocm/npu_gemm.hpp"
 
 namespace gufo::models::inkling::gpu {
 
@@ -69,6 +69,7 @@ constexpr float kMixEps = 1e-6F;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBf16 = 1;
 constexpr int kTypeQ8 = 2;
+constexpr GgmlType kNvfp4 = static_cast<GgmlType>(40);
 constexpr int kTypeNvfp4 = 3;
 constexpr int kTypeGgml = 4;
 
@@ -3316,7 +3317,7 @@ std::shared_ptr<Model> Model::Load(const std::string& path,
           t.gtype = static_cast<int>(info.type);
         }
         break;
-      case GgmlType::kNVFP4:
+      case kNvfp4:
         t.type = kTypeNvfp4;
         break;
       default:

@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/ling32/reference.hpp"
 #include "src/models/ling32/runtime/config.hpp"
 #include "src/models/ling32/runtime/manifest.hpp"

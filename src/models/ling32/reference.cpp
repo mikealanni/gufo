@@ -8,7 +8,7 @@
 #include <limits>
 #include <numeric>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace gufo::models::ling32 {
 namespace {

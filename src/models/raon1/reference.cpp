@@ -9,7 +9,7 @@
 #include <string>
 #include <unordered_map>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace gufo::models::raon1 {
 namespace {

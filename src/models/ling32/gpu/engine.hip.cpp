@@ -17,12 +17,12 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/weight_upload.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
 #include "src/models/ling32/gpu/kernels.hip.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/families/qwen/legacy_rocm/kernels.hpp"
+#include "src/families/qwen/legacy_rocm/mmq/qfn_mmq.h"
+#include "src/families/qwen/legacy_rocm/npu_gemm.hpp"
 
 namespace gufo::models::ling32::gpu {
 namespace {

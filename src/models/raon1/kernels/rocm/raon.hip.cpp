@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdlib>
 
-#include "src/models/glm53_flash/kernels/rocm/xor_lane.hpp"
+#include "src/families/qwen/legacy_rocm/xor_lane.hpp"
 
 namespace gufo::models::raon1::rocm {
 namespace {

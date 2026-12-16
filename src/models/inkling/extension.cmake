@@ -1,0 +1,49 @@
+# Inkling model extension: configuration, chat template and CPU reference on
+# the host; the ROCm engine, its IU4 expert path and GPTQ tooling in HIP builds.
+
+gufo_extension_target(
+  NAME gufo_inkling
+  SOURCES
+    chat_template.cpp
+    extension.cpp
+    probe.cpp
+    reference.cpp
+    runtime/config.cpp
+  LINK_LIBRARIES
+    gufo_ext_runtime
+    gufo_core
+)
+if(TARGET gufo_inkling)
+  target_include_directories(gufo_inkling PUBLIC ${PROJECT_SOURCE_DIR})
+endif()
+
+if(ENGINE_ENABLE_HIP)
+  find_package(rocsolver REQUIRED)
+endif()
+
+gufo_extension_target(
+  NAME gufo_inkling_hip
+  SOURCES
+    provider.cpp
+  LINK_LIBRARIES
+    gufo_inkling
+    gufo_qwen_legacy_rocm
+    gufo_core
+    hip::host
+    roc::rocblas
+    roc::rocsolver
+)
+if(TARGET gufo_inkling_hip)
+  target_include_directories(gufo_inkling_hip PUBLIC
+    ${PROJECT_SOURCE_DIR}
+    ${GUFO_EXTENSION_BUILD_ROOT}
+  )
+  gufo_extension_hip_sources(gufo_inkling_hip
+    SOURCES
+      gpu/engine.hip.cpp
+      gpu/iu4_experts.hip.cpp
+      gpu/gptq.hip.cpp
+  )
+  target_compile_options(gufo_inkling_hip PRIVATE
+    $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
+endif()

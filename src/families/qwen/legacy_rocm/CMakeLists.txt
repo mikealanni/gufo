@@ -27,6 +27,33 @@ target_compile_options(gufo_qwen_legacy_mmq PRIVATE
 target_include_directories(gufo_qwen_legacy_mmq SYSTEM PUBLIC ${QWEN_LEGACY_MMQ_DIR})
 target_link_libraries(gufo_qwen_legacy_mmq PUBLIC hip::host roc::hipblas)
 
+set(QWEN_LEGACY_DS4_MMQ_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ds4_mmq")
+set(QWEN_LEGACY_DS4_MMQ_SOURCES
+  ${QWEN_LEGACY_DS4_MMQ_DIR}/ds4_ggml_stubs.hip.cpp
+  ${QWEN_LEGACY_DS4_MMQ_DIR}/ds4_mmq.hip.cpp
+  ${QWEN_LEGACY_DS4_MMQ_DIR}/ds4_mmq_d2r.hip.cpp
+  ${QWEN_LEGACY_DS4_MMQ_DIR}/mmid.hip.cpp
+  ${QWEN_LEGACY_DS4_MMQ_DIR}/mmvq.hip.cpp
+  ${QWEN_LEGACY_DS4_MMQ_DIR}/quantize.hip.cpp)
+
+add_library(gufo_qwen_legacy_ds4_mmq STATIC EXCLUDE_FROM_ALL
+  ${QWEN_LEGACY_DS4_MMQ_SOURCES})
+set_source_files_properties(${QWEN_LEGACY_DS4_MMQ_SOURCES}
+  PROPERTIES LANGUAGE HIP)
+set_target_properties(gufo_qwen_legacy_ds4_mmq PROPERTIES
+  HIP_STANDARD 17
+  HIP_STANDARD_REQUIRED ON
+  POSITION_INDEPENDENT_CODE ON)
+target_compile_definitions(gufo_qwen_legacy_ds4_mmq PRIVATE
+  GGML_USE_HIP
+  GGML_HIP_NO_VMM
+  DS4_ROCM_WMMA_MMQ_Y=64)
+target_compile_options(gufo_qwen_legacy_ds4_mmq PRIVATE
+  $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;${GUFO_CLANG_OPTION}-ffast-math;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-value;-Wno-unused-command-line-argument>)
+target_include_directories(gufo_qwen_legacy_ds4_mmq SYSTEM PUBLIC
+  ${QWEN_LEGACY_DS4_MMQ_DIR})
+target_link_libraries(gufo_qwen_legacy_ds4_mmq PUBLIC hip::host roc::hipblas)
+
 set(QWEN_LEGACY_NPU_SOURCES)
 if(TARGET XRT::xrt_coreutil)
   list(APPEND QWEN_LEGACY_NPU_SOURCES npu_gemm.cpp)
@@ -36,8 +63,10 @@ endif()
 
 add_library(gufo_qwen_legacy_rocm STATIC EXCLUDE_FROM_ALL
   kernels.hip.cpp
+  glm_matvec.hip.cpp
   ${QWEN_LEGACY_NPU_SOURCES})
-set_source_files_properties(kernels.hip.cpp PROPERTIES LANGUAGE HIP)
+set_source_files_properties(kernels.hip.cpp glm_matvec.hip.cpp
+  PROPERTIES LANGUAGE HIP)
 set_target_properties(gufo_qwen_legacy_rocm PROPERTIES
   HIP_STANDARD 20
   HIP_STANDARD_REQUIRED ON
@@ -53,6 +82,7 @@ target_include_directories(gufo_qwen_legacy_rocm SYSTEM PUBLIC
   ${ROCWMMA_INCLUDE_DIR})
 target_link_libraries(gufo_qwen_legacy_rocm PUBLIC
   gufo_qwen_legacy_mmq
+  gufo_qwen_legacy_ds4_mmq
   gufo_qwen_hip_common
   gufo_core
   hip::host

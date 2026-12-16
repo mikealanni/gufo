@@ -15,9 +15,9 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/families/qwen/legacy_rocm/kernels.hpp"
+#include "src/families/qwen/legacy_rocm/npu_gemm.hpp"
 
 namespace rocm = gufo::models::qwen38_flash_next::rocm;
 

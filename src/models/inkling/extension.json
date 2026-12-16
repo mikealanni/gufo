@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "name": "inkling",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "inkling_register",
+  "registration_target": "gufo_inkling",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "inkling",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:inkling2_fork"
+      ],
+      "model_ids": [
+        "inkling"
+      ],
+      "speculative": [
+        "dflash2"
+      ],
+      "target": "gufo_inkling_hip",
+      "entry": "inkling_provider_register"
+    }
+  ],
+  "models": [],
+  "options": [],
+  "targets": {
+    "gufo_inkling": {
+      "requires": []
+    },
+    "gufo_inkling_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "Inkling",
+    "inputs": "Inkling 2 GGUF; text",
+    "guide": "docs/models/inkling.md"
+  },
+  "test_labels": [
+    "inkling"
+  ]
+}

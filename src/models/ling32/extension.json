@@ -1,0 +1,64 @@
+{
+  "schema": 1,
+  "name": "ling32",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "ling32_register",
+  "registration_target": "gufo_ling32",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "ling32",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:bailingmoe3"
+      ],
+      "model_ids": [
+        "ling-3.2-air"
+      ],
+      "speculative": [
+        "mtp"
+      ],
+      "target": "gufo_ling32_hip",
+      "entry": "ling32_provider_register"
+    }
+  ],
+  "models": [],
+  "options": [],
+  "targets": {
+    "gufo_ling32": {
+      "requires": []
+    },
+    "gufo_ling32_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "Ling 3.2 Air",
+    "inputs": "BailingMoE3 GGUF",
+    "guide": "docs/models/ling-3.2-air.md"
+  },
+  "test_labels": [
+    "ling32"
+  ]
+}
