@@ -2045,7 +2045,13 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
   // GUFO_NPU_DIR names a directory holding the NPU kernel pair
   // (final_4096x2560x1024_128x64x128.xclbin and the matching insts file).
   constexpr std::uint32_t kMaxWholeSlices = 16;
-  constexpr std::uint32_t kRows = 16384;
+  std::uint32_t kRows = 16384;
+  for (const auto& l : m->layers()) {
+    if (l.ssm_in.data != nullptr) {
+      kRows = l.ssm_in.rows;
+      break;
+    }
+  }
   // GUFO_NPU_SLICES sets how many 1024-row slices the NPU computes (the
   // last rows of ssm_in); the GPU does the rest.
   std::uint32_t kSlices = 6;
@@ -2249,6 +2255,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
     }
     return false;
   }
+  std::fprintf(stderr, "NPU: whole projection of %u layers\n", whole_layers);
   std::fprintf(stderr, "NPU: z projection of %u layers, %.2f GiB staged\n",
                layers_on,
                static_cast<double>(staged) / (1024.0 * 1024.0 * 1024.0));
