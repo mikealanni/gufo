@@ -82,7 +82,46 @@ public:
     return session_->RestoreSnapshot(payload, error);
   }
 
+  std::optional<ext::TextDecodeStep> DecodeStep(
+      std::size_t max_tokens, sampling::SamplerState& sampler,
+      bool stop_at_eos) {
+    if (max_tokens == 1)
+      return std::nullopt;
+    if (max_tokens == 0)
+      throw std::invalid_argument(
+          "GLM-5.3 decode budget must be at least one token");
+    if (session_->Position() >= max_context_)
+      return ext::TextDecodeStep{.selections = {}, .stop = true};
+    const auto before = session_->Statistics();
+    sampling::SamplerState working_sampler = sampler;
+    Session::DecodeResult decoded;
+    std::string error;
+    const auto budget = std::min<std::size_t>(
+        max_tokens, std::uint64_t{model_->MaxDraftTokens()} + 1);
+    if (!session_->DecodeStep(budget, working_sampler, &decoded, &error,
+                              stop_at_eos)) {
+      throw std::runtime_error("GLM-5.3 decode failed: " + error);
+    }
+    sampler.CopyDrawStateFrom(working_sampler);
+    ext::TextDecodeStep step;
+    step.stop = decoded.stop;
+    step.selections.reserve(decoded.tokens.size());
+    for (const std::int32_t token : decoded.tokens) {
+      step.selections.push_back(
+          {.stop = false,
+           .token = static_cast<ext::TextRunnerToken>(token),
+           .piece = model_->TokenText(token)});
+    }
+    const auto after = session_->Statistics();
+    step.draft_rounds = after.cycles - before.cycles;
+    step.draft_tokens = after.drafted - before.drafted;
+    step.draft_accepted_tokens = after.accepted - before.accepted;
+        after.history_accepted - before.history_accepted;
+    return step;
+  }
+
 private:
+  std::shared_ptr<Model> model_;
   std::unique_ptr<Session> session_;
   std::uint32_t max_context_;
 };
@@ -149,6 +188,12 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   values.top_p = 0.95F;
   settings.sampling_defaults =
       sampling::TextSamplingDefaults{values, values, values};
+  settings.speculative_decode =
+      [](qwen4exp_legacy::LegacySession& session, std::size_t max_tokens,
+         sampling::SamplerState& sampler, bool stop_at_eos) {
+        return static_cast<GlmSession&>(session).DecodeStep(
+            max_tokens, sampler, stop_at_eos);
+      };
 
   return std::make_shared<qwen4exp_legacy::LegacyTextRunner>(
       std::move(settings));

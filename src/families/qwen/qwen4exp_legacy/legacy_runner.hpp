@@ -64,8 +64,8 @@ struct LegacyRunnerSettings {
   std::function<bool(ext::TextRunnerToken)> is_stop;
   /// Optional speculative decode over the session; nullopt falls back to the
   /// ordinary one-token step.
-  std::function<std::optional<ext::TextDecodeStep>(LegacySession&, std::size_t,
-                                                   sampling::SamplerState&)>
+  std::function<std::optional<ext::TextDecodeStep>(
+      LegacySession&, std::size_t, sampling::SamplerState&, bool stop_at_eos)>
       speculative_decode;
   std::optional<sampling::TextSamplingDefaults> sampling_defaults;
   sampling::TextModelPreset sampling_preset{

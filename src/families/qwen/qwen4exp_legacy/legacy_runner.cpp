@@ -520,8 +520,9 @@ ext::TextDecodeStep LegacyTextRunner::DecodeStep(
     sampling::SamplerState& sampler) const {
   if (settings_.speculative_decode) {
     auto& legacy = dynamic_cast<State&>(state);
-    if (auto step = settings_.speculative_decode(legacy.slot().session(),
-                                                 max_tokens, sampler)) {
+    if (auto step = settings_.speculative_decode(
+            legacy.slot().session(), max_tokens, sampler,
+            state.stop_at_eos())) {
       legacy.slot().set_position(legacy.slot().session().Position());
       legacy.slot().InvalidateSnapshot();
       return std::move(*step);

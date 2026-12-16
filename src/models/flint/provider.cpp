@@ -355,7 +355,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   };
   settings.speculative_decode = [](qwen4exp_legacy::LegacySession& session,
                                    std::size_t max_tokens,
-                                   sampling::SamplerState& sampler) {
+                                   sampling::SamplerState& sampler, bool) {
     return static_cast<FlintSession&>(session).DecodeStep(max_tokens, sampler);
   };
   settings.tokenize = [tokenizer](std::string_view text) {
