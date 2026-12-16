@@ -7,6 +7,13 @@
 namespace gufo::models::inkling2 {
 
 bool ProbeInkling2Gguf(const core::GgufReader& reader, std::string* reason) {
+  // Looped artifacts run on the Inkling engine of src/models/inkling.
+  if (reader.GetMetadataString("general.architecture") ==
+      std::optional<std::string_view>{"inkling2_loop"}) {
+    if (reason != nullptr)
+      *reason = "looped artifacts are served by the inkling engine";
+    return false;
+  }
   // Binding is the probe: a file this accepts is a file the loader accepts.
   // It only indexes the mapping, so it stays cheap and GPU-free.
   return Inkling2Weights::Bind(reader, reason).has_value();
