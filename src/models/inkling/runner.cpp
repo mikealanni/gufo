@@ -38,9 +38,9 @@ using ext::TextExecutionPlan;
 using ext::TextExecutionPlanKind;
 using ext::TextModelRunner;
 using ext::TextPrefillStep;
+using ext::TextRunnerAdvance;
 using ext::TextRunnerDescriptor;
 using ext::TextRunnerResourceClaim;
-using ext::TextRunnerAdvance;
 using ext::TextRunnerState;
 using ext::TextRunnerToken;
 
@@ -439,7 +439,7 @@ public:
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram_bytes) const override {
-    return MakeResources(ledger, std::nullopt);
+    return MakeResources(ledger, gufo::hip::PlanComponentTransfers(1));
   }
 
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
@@ -535,8 +535,9 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Inkling prefill has no remaining input");
     }
-    const std::size_t consumed = std::min<std::size_t>(
-        {max_input_tokens, prompt.size() - offset, kPrefillChunk});
+    const std::size_t consumed =
+        std::min<std::size_t>({std::max<std::size_t>(max_input_tokens, 1),
+                               prompt.size() - offset, kPrefillChunk});
     std::string error;
     if (!inkling.session().Append(
             EngineTokens(prompt.subspan(offset, consumed)), &error)) {

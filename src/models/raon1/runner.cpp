@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,6 +31,7 @@ using ext::TextDecodeSelection;
 using ext::TextExecutionPlan;
 using ext::TextExecutionPlanKind;
 using ext::TextPrefillStep;
+using ext::TextRunnerAdvance;
 using ext::TextRunnerDescriptor;
 using ext::TextRunnerResourceClaim;
 using ext::TextRunnerState;
@@ -164,8 +166,62 @@ public:
     };
   }
 
+  static constexpr std::size_t kMaxConcurrentDecodes = 2;
+
   [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
-    return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    std::vector<TextExecutionPlan> plans{
+        {.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
+    for (std::size_t width = 2; width <= kMaxConcurrentDecodes; ++width) {
+      plans.push_back(
+          {.kind = TextExecutionPlanKind::kBatched, .physical_width = width});
+    }
+    return plans;
+  }
+
+  template<typename Work>
+  [[nodiscard]] bool RunOnBanks(std::size_t count, Work&& work) const {
+    std::string error;
+    if (count < 2 || count > kMaxConcurrentDecodes ||
+        !model_->EnsureBanks(static_cast<int>(count), &error)) {
+      return false;
+    }
+    std::vector<std::thread> workers;
+    workers.reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+      workers.emplace_back([&work, index] { work(index); });
+    }
+    for (auto& worker : workers) {
+      worker.join();
+    }
+    return true;
+  }
+
+  void AdvanceBatch(
+      std::span<const TextRunnerAdvance> advances) const override {
+    std::vector<std::exception_ptr> errors(advances.size());
+    const bool ran = RunOnBanks(advances.size(), [&](std::size_t index) {
+      const auto& advance = advances[index];
+      auto& session = Require(advance.state.get()).session();
+      session.BindBank(static_cast<int>(index));
+      try {
+        Advance(advance.state.get(), advance.token);
+      } catch (...) {
+        errors[index] = std::current_exception();
+        if (advance.failure) {
+          *advance.failure = errors[index];
+        }
+      }
+      session.BindBank(-1);
+    });
+    if (!ran) {
+      TextModelRunner::AdvanceBatch(advances);
+      return;
+    }
+    for (std::size_t index = 0; index < advances.size(); ++index) {
+      if (errors[index] && !advances[index].failure) {
+        std::rethrow_exception(errors[index]);
+      }
+    }
   }
 
   [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
@@ -242,7 +298,7 @@ public:
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
   CreateComponentCacheResources(cache::ResourceLedger& ledger,
                                 std::size_t ram_bytes) const override {
-    return MakeResources(ledger, std::nullopt);
+    return MakeResources(ledger, gufo::hip::PlanComponentTransfers(1));
   }
 
   [[nodiscard]] std::unique_ptr<ext::ComponentCacheResources>
@@ -327,8 +383,9 @@ public:
     if (offset >= prompt.size()) {
       throw std::logic_error("Raon-1 prefill has no remaining input");
     }
-    const std::size_t consumed = std::min<std::size_t>(
-        {max_input_tokens, prompt.size() - offset, kPrefillChunk});
+    const std::size_t consumed =
+        std::min<std::size_t>({std::max<std::size_t>(max_input_tokens, 1),
+                               prompt.size() - offset, kPrefillChunk});
     std::string error;
     raon1.session().SetPromptEnd(static_cast<std::uint32_t>(prompt.size()));
     if (!raon1.session().Sync(EngineTokens(prompt.subspan(offset, consumed)),

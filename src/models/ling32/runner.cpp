@@ -272,7 +272,7 @@ public:
       throw std::logic_error("Ling-3.2 prefill has no remaining input");
     }
     const std::size_t consumed = std::min<std::size_t>(
-        {max_input_tokens, prompt.size() - offset, kPrefillChunk});
+        {std::max<std::size_t>(max_input_tokens, 1), prompt.size() - offset, kPrefillChunk});
     std::string error;
     if (!ling.session().Append(EngineTokens(prompt.subspan(offset, consumed)),
                                &error)) {
