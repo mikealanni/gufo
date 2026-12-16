@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/lfm3/npu/engine.hpp"
 #include "src/models/lfm3/tokenizer.hpp"
 

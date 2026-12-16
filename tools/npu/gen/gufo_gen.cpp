@@ -22,14 +22,14 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "src/models/lfm3/weights.hpp"
 #include "src/models/lfm3/npu/engine.hpp"
 #include "src/models/d1/judge.hpp"
 #include "src/models/lfm3/decision_forward.hpp"
 #include "src/models/lfm3/tokenizer.hpp"
-#include "src/models/qwen/tokenizer.hpp"
+#include "src/families/qwen/text/tokenizer.hpp"
 #include "src/npu/runtime/runtime.hpp"
 
 static double UnevictableGb();
