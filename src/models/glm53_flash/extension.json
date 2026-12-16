@@ -1,0 +1,103 @@
+{
+  "schema": 1,
+  "name": "glm53_flash",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "glm53_flash_register",
+  "registration_target": "gufo_glm53_flash",
+  "depends": [
+    "qwen"
+  ],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "glm53-flash",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:glm5-next",
+        "gguf:glm5next"
+      ],
+      "speculative": [
+        "dflash2",
+        "mtp"
+      ],
+      "target": "gufo_glm53_flash_engine",
+      "entry": "glm53_flash_provider_register",
+      "serving": {
+        "draft_options": {
+          "dflash2": "--dflash-model",
+          "mtp": "--mtp-model"
+        }
+      }
+    }
+  ],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "glm53-flash"
+      ],
+      "help": "DFlash2 draft model path for speculative decoding"
+    },
+    {
+      "name": "--mtp-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "glm53-flash"
+      ],
+      "help": "MTP draft model path for speculative decoding"
+    }
+  ],
+  "targets": {
+    "gufo_glm53_flash": {
+      "requires": []
+    },
+    "gufo_glm53_flash_mmq": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_glm53_flash_rocm": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_glm53_flash_engine": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "vendored_paths": [
+    "kernels/rocm/mmq/"
+  ]
+}

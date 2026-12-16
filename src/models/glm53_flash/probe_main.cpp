@@ -1,7 +1,7 @@
 #include <cstdio>
 #include <string>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/glm53_flash/runtime/config.hpp"
 #include "src/models/glm53_flash/runtime/layout.hpp"
 #include "src/models/glm53_flash/runtime/manifest.hpp"

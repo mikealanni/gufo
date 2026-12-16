@@ -10,11 +10,11 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/sampling.hpp"
-#include "src/core/session_mode.hpp"
+#include "gufo/ext/sampling.hpp"
+#include "gufo/ext/session_mode.hpp"
 #include "src/models/glm53_flash/kernels/rocm/executor.hpp"
-#include "src/models/qwen/tokenizer.hpp"
-#include "src/models/qwen38_flash_next/lookup_draft.hpp"
+#include "src/families/qwen/text/tokenizer.hpp"
+#include "src/families/qwen/qwen4exp_legacy/lookup_draft.hpp"
 
 namespace gufo::hip {
 class QwenDFlashGpuExecutor;
@@ -218,7 +218,7 @@ private:
   std::vector<std::int32_t> tokens_;
   std::vector<float> logits_;
   std::vector<float> verify_logits_;
-  qwen38_flash_next::LookupIndex lookup_;
+  qwen4exp_legacy::LookupIndex lookup_;
   bool speculative_{false};
   float accepted_ema_{static_cast<float>(kMaxDraftTokens)};
   std::uint32_t plain_steps_{0};

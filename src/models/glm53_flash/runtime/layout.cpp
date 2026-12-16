@@ -4,7 +4,7 @@
 #include <limits>
 #include <utility>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "gufo/ext/experimental/ggml_dequant.hpp"
 
 namespace gufo::models::glm53_flash {
 namespace {
@@ -40,7 +40,7 @@ std::optional<Layout> BuildLayout(const Manifest& manifest,
   for (const auto& entry : manifest.entries) {
     const auto* tensor = entry.tensor;
     const auto elements = tensor->ElementCount();
-    const auto encoded = quant::EncodedSizeBytes(
+    const auto encoded = core::EncodedSizeBytes(
         tensor->type, static_cast<std::size_t>(elements));
     if (encoded == 0) {
       return fail("cannot size " + std::string(tensor->name) + " as " +

@@ -5,7 +5,7 @@
 #include <unordered_map>
 #include <utility>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 
 namespace gufo::models::glm53_flash {
 namespace {

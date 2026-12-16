@@ -5,9 +5,9 @@
 #include <string>
 #include <string_view>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/reasoning.hpp"
-#include "src/models/qwen/chat_template.hpp"
+#include "gufo/ext/gguf_reader.hpp"
+#include "gufo/ext/reasoning.hpp"
+#include "src/families/qwen/text/chat_template.hpp"
 
 namespace gufo::models::glm53_flash {
 

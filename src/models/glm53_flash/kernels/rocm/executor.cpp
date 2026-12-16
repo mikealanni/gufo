@@ -13,8 +13,8 @@
 #include <limits>
 #include <vector>
 
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "gufo/ext/experimental/weight_upload.hpp"
+#include "gufo/ext/experimental/ggml_dequant.hpp"
 #include "src/models/glm53_flash/kernels/rocm/embed.hpp"
 #include "src/models/glm53_flash/kernels/rocm/kda.hpp"
 #include "src/models/glm53_flash/kernels/rocm/matvec.hpp"
@@ -23,9 +23,9 @@
 #include "src/models/glm53_flash/kernels/rocm/mtp.hpp"
 #include "src/models/glm53_flash/kernels/rocm/npu_decode.hpp"
 #include "src/models/glm53_flash/kernels/rocm/router.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
-#include "src/models/qwen38_flash_next/mtp_sampling.hpp"
+#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
+#include "src/families/qwen/qwen4exp_legacy/npu_gemm.hpp"
+#include "src/families/qwen/qwen4exp_legacy/mtp_sampling.hpp"
 
 extern "C" int ds4_mmq_init(int device);
 extern "C" int ds4_mmq_q4_K_dense_preq(const void*, const void*, std::size_t,
@@ -41,8 +41,8 @@ namespace gufo::models::glm53_flash::rocm {
 namespace {
 
 using core::GgmlType;
-namespace qfn = gufo::models::qwen38_flash_next::rocm;
-namespace qfnk = gufo::models::qwen38_flash_next;
+namespace qfn = gufo::models::qwen4exp_legacy::rocm;
+namespace qfnk = gufo::models::qwen4exp_legacy;
 
 constexpr std::size_t kTailMargin = 4096;
 constexpr std::size_t kUploadChunk = std::size_t{128} << 20;
@@ -456,7 +456,7 @@ bool Executor::UploadImpl(const std::string& name, const std::string& key,
       gtt_bytes[static_cast<int>(Gtt::kMirrors)] += bytes;
       if (hipMalloc(&d.q8, bytes + kTailMargin) == hipSuccess) {
         d.q8_owned = true;
-        gufo::models::qwen38_flash_next::rocm::RequantToQ8_0(
+        gufo::models::qwen4exp_legacy::rocm::RequantToQ8_0(
             d.data, static_cast<std::uint32_t>(t->type), d.k, d.rows, d.q8,
             stream_);
         hipStreamSynchronize(stream_);
@@ -1127,7 +1127,7 @@ bool Executor::AllocScratch(std::string* error) {
   take(&s.shared, c * kHidden);
   const std::size_t slots = c * kMoeUsed;
   const std::size_t compact_rows =
-      gufo::models::qwen38_flash_next::rocm::RoutedCompactRows(slots,
+      gufo::models::qwen4exp_legacy::rocm::RoutedCompactRows(slots,
                                                                n_experts);
   s.tile_capacity = static_cast<std::uint32_t>(
       (slots + n_experts * (kPadRows - 1)) / kPadRows + n_experts + 1);
@@ -1225,7 +1225,7 @@ Executor::Act Executor::Prep(const float* x, int tokens, int k) const {
   if (tokens < kWideBatch) {
     return {x, nullptr};
   }
-  namespace qfn = gufo::models::qwen38_flash_next::rocm;
+  namespace qfn = gufo::models::qwen4exp_legacy::rocm;
   const std::size_t bytes = (qfn::Q8TiledBytes(tokens, k) + 255) / 256 * 256;
   if (arena_used_ + bytes > scratch_->q8_arena_bytes) {
     return {x, nullptr};
@@ -1238,7 +1238,7 @@ Executor::Act Executor::Prep(const float* x, int tokens, int k) const {
 
 void Executor::Proj(const DeviceTensor& w, const Act& x, float* out,
                     int tokens) const {
-  namespace qfn = gufo::models::qwen38_flash_next::rocm;
+  namespace qfn = gufo::models::qwen4exp_legacy::rocm;
   if (x.q != nullptr && w.q8 != nullptr &&
       qfn::W8A8Gemm(w.q8, x.q, out, tokens, w.rows, w.k, stream_)) {
     return;
@@ -1451,7 +1451,7 @@ void Executor::DsaBlock(std::uint32_t layer, Session& s, int T) const {
 // paired gate/up F16 GEMM with clamped SwiGLU, then the down GEMM, whose F16
 // rows MoeCombineF16 sums with the shared expert.
 void Executor::RoutedExpertsF16(const LayerWeights& w, int T) const {
-  namespace qfn = gufo::models::qwen38_flash_next::rocm;
+  namespace qfn = gufo::models::qwen4exp_legacy::rocm;
   const Scratch& b = *scratch_;
   const std::uint32_t slots = static_cast<std::uint32_t>(T) * kMoeUsed;
   const int n_experts = experts();
@@ -1727,7 +1727,7 @@ bool Executor::EmbedRowsFrom(const DeviceTensor& embd,
   const std::uint32_t embd_type =
       q4_embd ? kTypeQ8_0 : static_cast<std::uint32_t>(embd.type);
   const void* const embd_data = q4_embd ? embd.q8 : embd.data;
-  const std::size_t row_bytes = gufo::quant::QuantizedRowBytes(
+  const std::size_t row_bytes = gufo::core::QuantizedRowBytes(
       static_cast<gufo::core::GgmlType>(embd_type), embd.k);
   for (int t = 0; t < T; ++t) {
     if (tokens[t] < 0 || static_cast<std::uint64_t>(tokens[t]) >= embd.rows) {
