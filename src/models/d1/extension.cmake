@@ -24,7 +24,7 @@ gufo_extension_target(
   SOURCES
     ${PROJECT_SOURCE_DIR}/tests/models/d1/decide_check.cpp
   LINK_LIBRARIES
-    gufo::d1_prompt
+    gufo::d1
     gufo::lfm3_reference
     gufo_ext_runtime
 )
@@ -33,7 +33,7 @@ gufo_extension_target(
   SOURCES
     ${PROJECT_SOURCE_DIR}/tests/models/d1/judge_check.cpp
   LINK_LIBRARIES
-    gufo::d1_prompt
+    gufo::d1
     gufo::lfm3_reference
     gufo_ext_runtime
 )
@@ -42,7 +42,7 @@ gufo_extension_target(
   SOURCES
     ${PROJECT_SOURCE_DIR}/tests/models/d1/trace_check.cpp
   LINK_LIBRARIES
-    gufo::d1_prompt
+    gufo::d1
     gufo::lfm3_reference
     gufo_ext_runtime
 )
