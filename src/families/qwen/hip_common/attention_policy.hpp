@@ -128,6 +128,19 @@ inline constexpr std::array<AcceleratedAttentionShape, 1>
   return false;
 }
 
+/// The WMMA prefill attention is instantiated for 24 query heads over 4 KV
+/// heads and for 16 over 2.
+[[nodiscard]] constexpr bool IsWmmaAttentionSupported(
+    const AttentionSupportParams& params) noexcept {
+  const bool geometry = (params.num_heads == 24 && params.num_kv_heads == 4) ||
+                        (params.num_heads == 16 && params.num_kv_heads == 2);
+  return params.batch_size != 0 && geometry &&
+         params.head_dim == kTiledAttentionHeadDim &&
+         static_cast<std::size_t>(params.start_pos) + params.batch_size <=
+             params.max_context &&
+         params.has_k_cache_f16 && params.has_v_cache_f16;
+}
+
 [[nodiscard]] constexpr bool IsTiledAttentionSupported(
     const AttentionSupportParams& params) noexcept {
   return params.batch_size != 0 &&

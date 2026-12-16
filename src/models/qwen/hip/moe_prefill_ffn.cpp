@@ -1,5 +1,6 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 
 #include <gufo/ext/experimental/hip_utils.hpp>
@@ -28,6 +29,11 @@ bool QwenGpuExecutor::MoePrefillFfn(const models::QwenLayerWeights& layer,
   QwenMoePrefill* const backend = model_->MoePrefill(arena_.GetMaxBatch());
   if (backend == nullptr || batch_size < kMinGroupedRows ||
       batch_size > backend->MaxTokens() || !backend->Supports(layer_index)) {
+    static bool once = false;
+    if (!once && std::getenv("GUFO_MOE_DEBUG")) {
+      once = true;
+      std::fprintf(stderr, "moe-prefill off: backend=%p batch=%zu max=%u sup=%d\n", (void*)backend, batch_size, backend ? backend->MaxTokens() : 0, backend ? (int)backend->Supports(layer_index) : -1);
+    }
     return false;
   }
   const std::size_t hidden = config.hidden_size;

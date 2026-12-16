@@ -46,6 +46,7 @@ gufo_extension_target(
   NAME gufo_qwen4exp_legacy
   SOURCES
     blaslt.cpp
+    qwen35moe_prefill.cpp
   LINK_LIBRARIES
     gufo_qwen4exp_legacy_mmq
     gufo_qwen_kernels

@@ -20,6 +20,11 @@
 #include "src/families/qwen/kernels/ops/moe.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
+namespace gufo::models::qwen4exp_legacy::rocm {
+void RegisterQwen27bNpuFfn();
+void RegisterQwenMoePrefill();
+}
+
 namespace gufo::hip {
 namespace {
 
@@ -450,6 +455,7 @@ QwenMoePrefill* QwenGpuModel::MoePrefill(std::uint32_t max_tokens) const {
   std::call_once(moe_prefill_once_, [this, max_tokens] {
     if (!weights_.config.IsMoe())
       return;
+    models::qwen4exp_legacy::rocm::RegisterQwenMoePrefill();
     std::string error;
     moe_prefill_ = CreateQwenMoePrefill(weights_, max_tokens, &error);
     if (moe_prefill_ == nullptr && !error.empty())
@@ -494,10 +500,6 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::CreateFromGguf(
 
 }  // namespace gufo::hip
 #endif  // defined(ENGINE_ENABLE_HIP)
-
-namespace gufo::models::qwen4exp_legacy::rocm {
-void RegisterQwen27bNpuFfn();
-}
 
 namespace gufo::hip {
 
