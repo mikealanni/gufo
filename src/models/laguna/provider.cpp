@@ -113,8 +113,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.vocab_size = config.vocab_size;
   settings.prefill_chunk = 4096;
   settings.max_snapshot_bytes = 0;
-  settings.compatibility_identity = std::vector<std::uint8_t>(
-      settings.state_abi.begin(), settings.state_abi.end());
+  settings.compatibility_identity =
+      qwen4exp_legacy::LegacyCompatibilityIdentity(
+          settings.state_abi, max_context,
+          options.disk_cache.model_artifact_fingerprint, {}, false, 0);
   settings.make_session = [model, max_context] {
     return std::make_unique<LagunaSession>(model, max_context);
   };

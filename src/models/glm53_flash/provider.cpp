@@ -158,8 +158,14 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.prefill_chunk = std::max<std::uint32_t>(1, model->PrefillCapacity());
   settings.max_snapshot_bytes =
       model->SessionBytes(SessionMode::kAutoregressive, max_context);
-  settings.compatibility_identity = std::vector<std::uint8_t>(
-      settings.state_abi.begin(), settings.state_abi.end());
+  settings.compatibility_identity =
+      qwen4exp_legacy::LegacyCompatibilityIdentity(
+          settings.state_abi, max_context,
+          options.disk_cache.model_artifact_fingerprint,
+          options.disk_cache.draft_model_artifact_fingerprint,
+          !model_options.dflash_model_path.empty() ||
+              !model_options.mtp_model_path.empty(),
+          model_options.max_draft_tokens);
   settings.make_session = [model, max_context] {
     return std::make_unique<GlmSession>(model, max_context);
   };

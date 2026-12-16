@@ -74,6 +74,14 @@ struct LegacyRunnerSettings {
       sampling::TextModelPreset::kUnspecified};
 };
 
+/// Canonical opaque identity for a legacy runner's checkpoints: the state
+/// ABI, context, artifact fingerprints and draft policy that change restored
+/// semantics.
+[[nodiscard]] std::vector<std::uint8_t> LegacyCompatibilityIdentity(
+    std::string_view state_abi, std::uint32_t max_context,
+    std::string_view artifact_fingerprint, std::string_view draft_fingerprint,
+    bool has_draft, std::uint32_t max_draft_tokens);
+
 /// Text runner over a LegacySession: AR prefill/decode plus whole-state
 /// continuation through the component cache when the session snapshots.
 class LegacyTextRunner final : public ext::HipTextModelRunner {

@@ -346,8 +346,12 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.vocab_size = config.vocab_size;
   settings.prefill_chunk = 8192;
   settings.max_snapshot_bytes = model->SnapshotBytes(max_context);
-  settings.compatibility_identity = std::vector<std::uint8_t>(
-      settings.state_abi.begin(), settings.state_abi.end());
+  settings.compatibility_identity =
+      qwen4exp_legacy::LegacyCompatibilityIdentity(
+          settings.state_abi, max_context,
+          options.disk_cache.model_artifact_fingerprint,
+          options.disk_cache.draft_model_artifact_fingerprint, drafting,
+          max_draft_tokens);
   settings.make_session = [model, tokenizer, max_context, max_draft_tokens,
                            drafting] {
     return std::make_unique<FlintSession>(model, tokenizer, max_context,

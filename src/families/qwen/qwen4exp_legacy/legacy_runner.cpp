@@ -45,6 +45,26 @@ void MergeLoaded(std::vector<std::pair<std::size_t, std::size_t>>& loaded,
 
 }  // namespace
 
+std::vector<std::uint8_t> LegacyCompatibilityIdentity(
+    std::string_view state_abi, std::uint32_t max_context,
+    std::string_view artifact_fingerprint, std::string_view draft_fingerprint,
+    bool has_draft, std::uint32_t max_draft_tokens) {
+  std::string identity;
+  identity += "state_abi=";
+  identity += state_abi;
+  identity += "\ncontext=";
+  identity += std::to_string(max_context);
+  identity += "\nartifact=";
+  identity += artifact_fingerprint;
+  if (has_draft) {
+    identity += "\ndraft_backend=legacy-dflash2-history-v1\ndraft_artifact=";
+    identity += draft_fingerprint;
+    identity += "\ndraft_max_tokens=";
+    identity += std::to_string(max_draft_tokens);
+  }
+  return {identity.begin(), identity.end()};
+}
+
 struct LegacyTextRunner::Impl {
   explicit Impl(LegacyRunnerSettings s) : settings(std::move(s)) {}
   LegacyRunnerSettings settings;
