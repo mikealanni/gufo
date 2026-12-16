@@ -4143,7 +4143,13 @@ ComponentTextCache::Lease::PlannedCaptures(
        impl_->cached,
        stable,
        0,
-       true,
+       []() {
+         static const bool grid = [] {
+           const char* v = std::getenv("GUFO_CACHE_GRID");
+           return v == nullptr || v[0] != '0';
+         }();
+         return grid;
+       }(),
        false,
        {},
        cache::GridLimit(impl_->cache->budget, private_bytes),

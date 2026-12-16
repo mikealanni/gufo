@@ -1,6 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <cstdlib>
 #include <gufo/ext/experimental/dispatch_telemetry.hpp>
 #include <gufo/ext/experimental/hip_utils.hpp>
@@ -66,19 +67,78 @@ double QwenGpuExecutor::PrefillPassCost(std::size_t rows) const {
 tokenization::TokenId QwenGpuExecutor::ForwardPromptChunk(
     std::span<const tokenization::TokenId> prompt_tokens,
     std::uint32_t start_pos, bool compute_logits) {
-  if (lora_) {
-    DeviceLoraPlan::Submission submission{*lora_, arena_.stream};
-    return ForwardPromptChunkImpl<true>(prompt_tokens, start_pos,
-                                        compute_logits);
-  }
-  return ForwardPromptChunkImpl<false>(prompt_tokens, start_pos,
-                                       compute_logits);
+  std::optional<DeviceLoraPlan::Submission> submission;
+  if (lora_)
+    submission.emplace(*lora_, arena_.stream);
+  auto task = PrefillChunkTask(prompt_tokens, start_pos, compute_logits, 0);
+  while (!task.Done())
+    task.Resume();
+  return task.Result();
 }
 
-template<bool Adapted>
-tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
+detail::PrefillTask QwenGpuExecutor::PrefillChunkTask(
     std::span<const tokenization::TokenId> prompt_tokens,
+    std::uint32_t start_pos, bool compute_logits, int bank) {
+  if (lora_)
+    return PrefillChunkTaskImpl<true>(prompt_tokens, start_pos, compute_logits,
+                                      bank);
+  return PrefillChunkTaskImpl<false>(prompt_tokens, start_pos, compute_logits,
+                                     bank);
+}
+
+tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkPair(
+    std::span<const tokenization::TokenId> first_tokens,
+    std::span<const tokenization::TokenId> second_tokens,
     std::uint32_t start_pos, bool compute_logits) {
+  const QwenPrefillBank* const spare = arena_.SecondBank();
+  if (spare == nullptr || lora_) {
+    (void)ForwardPromptChunk(first_tokens, start_pos, false);
+    return ForwardPromptChunk(
+        second_tokens,
+        start_pos + static_cast<std::uint32_t>(first_tokens.size()),
+        compute_logits);
+  }
+  const QwenPrefillBank primary = arena_.CurrentBank();
+  struct Restore {
+    QwenGpuArena& arena;
+    const QwenPrefillBank& bank;
+    ~Restore() { arena.UseBank(bank); }
+  } restore{arena_, primary};
+  QwenNpuFfn* const pair_npu = model_->NpuFfn();
+  struct PairedFlag {
+    QwenNpuFfn* npu;
+    explicit PairedFlag(QwenNpuFfn* n) : npu(n) {
+      if (npu != nullptr)
+        npu->SetPaired(true);
+    }
+    ~PairedFlag() {
+      if (npu != nullptr)
+        npu->SetPaired(false);
+    }
+  } paired_flag{pair_npu};
+  arena_.UseBank(*spare);
+  auto first = PrefillChunkTask(first_tokens, start_pos, false, 1);
+  arena_.UseBank(primary);
+  auto second = PrefillChunkTask(
+      second_tokens,
+      start_pos + static_cast<std::uint32_t>(first_tokens.size()),
+      compute_logits, 0);
+  while (!first.Done() || !second.Done()) {
+    if (!first.Done()) {
+      arena_.UseBank(*spare);
+      first.Resume();
+    }
+    if (!second.Done()) {
+      arena_.UseBank(primary);
+      second.Resume();
+    }
+  }
+  return second.Result();
+}
+template<bool Adapted>
+detail::PrefillTask QwenGpuExecutor::PrefillChunkTaskImpl(
+    std::span<const tokenization::TokenId> prompt_tokens,
+    std::uint32_t start_pos, bool compute_logits, int bank) {
   CheckReset();
   const auto& config = weights_.config;
   const std::size_t hidden_size = config.hidden_size;
@@ -95,7 +155,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   const float eps = 1e-6F;
 
   if (batch_size == 0) {
-    return 0;
+    co_return 0;
   }
   if (batch_size > arena_.GetMaxBatch()) {
     throw std::length_error("prompt chunk exceeds the GPU batch length");
@@ -131,7 +191,6 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   vision_input_.Inject(scratch.decode.hidden.data(), start_pos, batch_size,
                        hidden_size, 1, arena_.stream);
 
-  const int bank = 0;
   Iu4Weights* const iu4_weights = model_->Iu4();
   const bool iu4 =
       iu4_weights != nullptr && batch_size >= 256 && !config.IsMoe() &&
@@ -158,6 +217,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       iu4_scale_bytes_[bank] = scale_need;
     }
   }
+  if (iu4 && model_->NpuFfn() != nullptr) {
+    const std::size_t need = iu4_padded * 17408 * 2;
+    if (iu4_npu_half_bytes_[bank] < need) {
+      if (iu4_npu_half_[bank] != nullptr)
+        HIP_CHECK(hipFree(iu4_npu_half_[bank]));
+      iu4_npu_half_[bank] = nullptr;
+      HIP_CHECK(hipMalloc(&iu4_npu_half_[bank], need));
+      iu4_npu_half_bytes_[bank] = need;
+    }
+  }
   const auto iu4_gemm = [&](const Iu4Projection& p, float* output,
                             bool accumulate, std::size_t row_begin = 0) {
     LaunchIu4Gemm(p.tiles, p.scales, iu4_tiles_[bank], iu4_scales_[bank],
@@ -171,10 +240,21 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                       arena_.stream);
   };
   const bool half_prefill = iu4 || UseQwen27bFp16Prefill(weights_, batch_size);
-  QwenNpuFfn* const npu_ffn =
-      (half_prefill && !iu4 && !Adapted) ? model_->NpuFfn() : nullptr;
-  if (npu_ffn != nullptr && npu_ffn->Accepts(static_cast<std::uint32_t>(batch_size)))
-    npu_ffn->SetRows(static_cast<std::uint32_t>(batch_size));
+  QwenNpuFfn* const npu_ffn = [&]() -> QwenNpuFfn* {
+    if (!half_prefill || Adapted)
+      return nullptr;
+    QwenNpuFfn* const candidate = model_->NpuFfn();
+    return iu4 && candidate != nullptr && !candidate->Paired() ? nullptr
+                                                               : candidate;
+  }();
+  const auto set_rows = [&] {
+    if (npu_ffn != nullptr &&
+        npu_ffn->Accepts(static_cast<std::uint32_t>(batch_size))) {
+      npu_ffn->SetRows(static_cast<std::uint32_t>(batch_size));
+    }
+  };
+  set_rows();
+  const bool lockstep_yield = npu_ffn != nullptr && npu_ffn->Paired();
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
                                const void* bf16_input, const float* fp32_input,
                                float* output, std::size_t m, std::size_t k,
@@ -716,7 +796,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
           arena_.d_hidden, static_cast<const float*>(layer.ffn_norm.data),
           iu4_weights->Find(l, Iu4Role::kFfnGate).awq, iu4_weights->signs(),
           eps, batch_size, iu4_padded, hidden_size, iu4_tiles_[bank],
-          iu4_scales_[bank], arena_.stream, nullptr);
+          iu4_scales_[bank], arena_.stream,
+          (npu_ffn != nullptr && npu_ffn->Accepts(batch_size) &&
+           npu_ffn->Columns(l) != 0)
+              ? arena_.d_scratch_bf16
+              : nullptr);
     } else if (half_prefill) {
       LaunchBatchedRMSNormFp16(output_hidden, nullptr,
                                static_cast<const float*>(layer.ffn_norm.data),
@@ -778,14 +862,34 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
               layer.ffn_gate.type, batch_size, intermediate_size,
               batch_size * intermediate_size * sizeof(float));
       if (iu4) {
+        std::uint32_t npu_columns = 0;
+        if (npu_ffn != nullptr && npu_ffn->Accepts(batch_size) &&
+            npu_ffn->Columns(l) != 0 &&
+            npu_ffn->Begin(l, bank, arena_.d_scratch_bf16, arena_.stream)) {
+          npu_columns = npu_ffn->Columns(l);
+          co_yield 0;
+          set_rows();
+        }
         iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnGate), arena_.d_ffn_gate,
-                 false);
-        iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnUp), arena_.d_ffn_up, false);
+                 false, npu_columns);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnUp), arena_.d_ffn_up, false,
+                 npu_columns);
+        Iu4NpuSwigluSource streams;
+        const bool have_streams =
+            npu_columns != 0 &&
+            npu_ffn->FfnStreams(l, bank, arena_.stream, &streams);
+        if (npu_columns != 0 && !have_streams) {
+          npu_ffn->Finish(l, bank, iu4_npu_half_[bank], intermediate_size,
+                          arena_.stream);
+        }
         LaunchIu4SwiGluQuantize(
-            arena_.d_ffn_gate, arena_.d_ffn_up, nullptr, nullptr, 0,
+            arena_.d_ffn_gate, arena_.d_ffn_up, iu4_npu_half_[bank],
+            have_streams ? &streams : nullptr, npu_columns,
             iu4_weights->Find(l, Iu4Role::kFfnDown).awq, iu4_weights->signs(),
             batch_size, iu4_padded, intermediate_size, iu4_tiles_[bank],
             iu4_scales_[bank], arena_.stream);
+        if (have_streams)
+          npu_ffn->ReleaseFfnStreams(bank, arena_.stream);
       } else if (half_prefill && adapted_ffn_inputs) {
         LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
                                    arena_.d_scratch_bf16, arena_.d_ffn_gate,
@@ -804,8 +908,12 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                 layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
                 batch_size, intermediate_size, hidden_size, arena_.stream, 0, 0,
                 /*dry_run=*/true) &&
-            npu_ffn->Begin(l, 0, arena_.d_scratch_bf16, arena_.stream)) {
+            npu_ffn->Begin(l, bank, arena_.d_scratch_bf16, arena_.stream)) {
           npu_columns = npu_ffn->Columns(l);
+          if (lockstep_yield) {
+            co_yield 0;
+            set_rows();
+          }
         }
         const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
             layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
@@ -813,7 +921,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
             output_rows, intermediate_size, hidden_size, arena_.stream,
             npu_columns, npu_columns != 0 ? intermediate_size : 0);
         if (npu_columns != 0)
-          npu_ffn->Finish(l, 0, arena_.d_ffn_up, intermediate_size,
+          npu_ffn->Finish(l, bank, arena_.d_ffn_up, intermediate_size,
                           arena_.stream);
         if (!paired) {
           LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
@@ -895,13 +1003,17 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnDown), arena_.d_hidden, true);
     } else if (half_prefill && npu_ffn != nullptr &&
                npu_ffn->Accepts(batch_size) && npu_ffn->DownColumns(l) != 0 &&
-               npu_ffn->BeginDown(l, 0, ffn_down_input, arena_.stream)) {
+               npu_ffn->BeginDown(l, bank, ffn_down_input, arena_.stream)) {
       const std::uint32_t npu_down = npu_ffn->DownColumns(l);
+      if (lockstep_yield) {
+        co_yield 0;
+        set_rows();
+      }
       LaunchBatchedQuantGEMMResidualFp16Rows(
           layer.ffn_down.type, layer.ffn_down.data, ffn_down_input,
           arena_.d_hidden, batch_size, hidden_size, intermediate_size, npu_down,
           arena_.stream);
-      npu_ffn->FinishDown(l, 0, arena_.d_hidden, hidden_size, arena_.stream);
+      npu_ffn->FinishDown(l, bank, arena_.d_hidden, hidden_size, arena_.stream);
     } else if (half_prefill) {
       half_output(LoraSite(l, kLoraFfnDown), layer.ffn_down, ffn_down_input,
                   arena_.d_ffn_out, output_hidden, output_rows,
@@ -959,7 +1071,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
 
   if (!compute_logits) {
     write.Commit(start_pos + static_cast<std::uint32_t>(batch_size), false);
-    return 0;
+    co_return 0;
   }
 
   // 4. Output Norm for final token
@@ -990,7 +1102,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
 
   const auto result = CheckedSampleToken(next_token_id, config.vocab_size);
   write.Commit(start_pos + static_cast<std::uint32_t>(batch_size), true);
-  return result;
+  co_return result;
 }
 
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardVerificationChunk(

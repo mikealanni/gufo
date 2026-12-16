@@ -821,7 +821,10 @@ public:
         .scheduling =
             TextSchedulingProfile{
                 .pass_tokens = std::min<std::size_t>(
-                    max_context_, hip::QwenGpuArena::kMaxPromptBatch),
+                    max_context_,
+                    std::getenv("GUFO_NPU_DIR") != nullptr
+                        ? 2 * std::size_t{hip::QwenGpuArena::kMaxPromptBatch}
+                        : std::size_t{hip::QwenGpuArena::kMaxPromptBatch}),
                 .max_layer_groups = kMaxPrefillLayerGroups,
                 .max_yield_decode_width = MaximumDecodeBatchWidth(),
             },
@@ -1103,7 +1106,7 @@ public:
         throw std::logic_error("Qwen prefill has no remaining input");
       }
       max_input_tokens = std::min<std::size_t>(
-          max_input_tokens, qwen.executor().GetMaxPromptBatch());
+          max_input_tokens, qwen.executor().GetMaxPromptCall());
       if (max_input_tokens != 0 && offset != 0 &&
           qwen.ResumeGeneratedToken(prompt[offset],
                                     offset + 1 == prompt.size())) {
@@ -1437,7 +1440,7 @@ private:
         (offset != 0 && qwen.ResumesWith(prompt[offset])))
       return std::nullopt;
     const auto count =
-        std::min({budget, std::size_t{qwen.executor().GetMaxPromptBatch()},
+        std::min({budget, qwen.executor().GetMaxPromptCall(),
                   prompt.size() - offset});
     if (count == 0)
       return std::nullopt;

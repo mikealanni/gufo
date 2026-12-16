@@ -35,6 +35,7 @@
 #include "src/families/qwen/hip_common/execution_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/ops/ssm.hpp"
+#include "src/models/qwen/hip/detail/prefill_task.hpp"
 #include "src/models/qwen/hip/iu4_weights.hpp"
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/npu_ffn.hpp"
@@ -277,6 +278,33 @@ void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
                 hipMemcpyKind kind, hipStream_t stream);
 
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
+/// The per-chunk prefill scratch of an arena. A second set lets two chunks
+/// advance layer by layer in one stream; persistent KV and recurrent state are
+/// shared and never part of a bank.
+struct QwenPrefillBank {
+  float* hidden{nullptr};
+  float* normed{nullptr};
+  float* q{nullptr};
+  float* k{nullptr};
+  float* v{nullptr};
+  float* attn_out{nullptr};
+  float* ffn_gate{nullptr};
+  float* ffn_up{nullptr};
+  float* ffn_act{nullptr};
+  float* ffn_out{nullptr};
+  float* ssm_qkv{nullptr};
+  float* conv_out{nullptr};
+  float* ssm_gate{nullptr};
+  float* ssm_out{nullptr};
+  float* alpha_buf{nullptr};
+  float* beta_buf{nullptr};
+  float* ssm_kq_scales{nullptr};
+  float* ssm_alpha_beta{nullptr};
+  std::uint32_t* prompt_tokens{nullptr};
+  void* scratch_bf16{nullptr};
+  void* scratch_q8_act{nullptr};
+};
+
 class QwenGpuArena {
 public:
   /// Rows of one prompt pass, or the context when it is shorter.
@@ -373,6 +401,10 @@ public:
   hip_bfloat16* d_weights_bf16{nullptr};
   void* d_scratch_q8_act{nullptr};
 
+  [[nodiscard]] QwenPrefillBank CurrentBank() const noexcept;
+  void UseBank(const QwenPrefillBank& bank) noexcept;
+  [[nodiscard]] const QwenPrefillBank* SecondBank();
+
   [[nodiscard]] std::uint32_t GetMaxBatch() const noexcept {
     return max_batch_;
   }
@@ -449,6 +481,7 @@ private:
     return config.FullAttentionLayerCount() == 0 ? 0 : 1;
   }
   /// The declared state (DeclareState); account_ and kv_region_ are its.
+  std::unique_ptr<QwenPrefillBank> second_bank_;
   std::unique_ptr<gufo::mem::SessionState> state_;
   std::shared_ptr<gufo::mem::StateAccount> account_;
   std::shared_ptr<gufo::mem::Region> kv_region_;
@@ -635,6 +668,7 @@ public:
   /// Copies the final-layer hidden state from the most recent forward pass.
   [[nodiscard]] std::span<const float> CopyLastHidden();
 
+  [[nodiscard]] std::size_t GetMaxPromptCall();
   [[nodiscard]] std::uint32_t GetMaxPromptBatch() const noexcept {
     return arena_.GetMaxBatch();
   }
@@ -713,7 +747,12 @@ private:
                                                 std::uint32_t, bool);
   decltype(&ForwardTokenImpl<false>) forward_token_ = &ForwardTokenImpl<false>;
   template<bool Adapted>
-  tokenization::TokenId ForwardPromptChunkImpl(
+  detail::PrefillTask PrefillChunkTaskImpl(
+      std::span<const tokenization::TokenId>, std::uint32_t, bool, int);
+  [[nodiscard]] detail::PrefillTask PrefillChunkTask(
+      std::span<const tokenization::TokenId>, std::uint32_t, bool, int);
+  [[nodiscard]] tokenization::TokenId ForwardPromptChunkPair(
+      std::span<const tokenization::TokenId>,
       std::span<const tokenization::TokenId>, std::uint32_t, bool);
   template<bool Adapted>
   static std::vector<tokenization::TokenId> ForwardTokenBatchImpl(
