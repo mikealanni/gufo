@@ -5,7 +5,7 @@
 #include <unordered_map>
 
 #include "src/models/lfm3/weights.hpp"
-#include "src/models/qwen/control_tokens.hpp"
+#include "gufo/ext/families/qwen/control_tokens/control_tokens.hpp"
 
 namespace gufo::models::d1 {
 namespace {

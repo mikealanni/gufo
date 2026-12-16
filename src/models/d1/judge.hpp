@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/d1/model.hpp"
 
 namespace gufo::models::d1 {

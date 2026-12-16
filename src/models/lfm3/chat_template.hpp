@@ -1,6 +1,6 @@
 #ifndef GUFO_MODELS_LFM3_CHAT_TEMPLATE_HPP_
 #define GUFO_MODELS_LFM3_CHAT_TEMPLATE_HPP_
-#include "src/models/qwen/chat_template.hpp"
+#include "gufo/ext/families/qwen/text/chat_template.hpp"
 namespace gufo::models::lfm3 {
 class Tokenizer;
 struct ImageExpansion {

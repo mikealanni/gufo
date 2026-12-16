@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/json.hpp"
+#include "gufo/ext/json.hpp"
 #include "src/models/lfm3/tokenizer.hpp"
 namespace gufo::models::d1 {
 struct Question {

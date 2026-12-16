@@ -1,7 +1,7 @@
 #include <iostream>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/lfm3/reference.hpp"
 #include "src/models/lfm3/tokenizer.hpp"
 

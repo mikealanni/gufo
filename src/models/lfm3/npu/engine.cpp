@@ -20,7 +20,7 @@
 #include <stdexcept>
 #include <thread>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/lfm3/weights.hpp"
 #include "src/npu/model_spec.hpp"
 #include "src/npu/runtime/ffn_atb.hpp"

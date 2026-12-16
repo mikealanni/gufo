@@ -5,14 +5,14 @@
 #include <type_traits>
 #include <utility>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "gufo/ext/experimental/ggml_dequant.hpp"
 #include "src/models/lfm3/hip/ops.hpp"
 #include "src/models/lfm3/hip/q8_prefill.hpp"
-#include "src/models/qwen/hip/kernels/prefill_quant_gemm.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/norm_residual.hpp"
-#include "src/models/qwen/hip/ops/swiglu.hpp"
-#include "src/models/qwen/hip/quant_ops.hpp"
+#include "gufo/ext/families/qwen/kernels/prefill_quant_gemm.hpp"
+#include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/kernels/ops/norm_residual.hpp"
+#include "src/families/qwen/kernels/ops/swiglu.hpp"
+#include "src/families/qwen/hip_common/quant_ops.hpp"
 namespace gufo::models::lfm3::gpu {
 namespace {
 __device__ float Value(const Tensor& w, std::size_t i) {
@@ -749,7 +749,7 @@ void Dense(const Tensor& w, const float* x, float* out, int n, hipStream_t s,
     F16Dense<<<dim3((w.rows + 3) / 4, n), 128, 0, s>>>(w, x, out, n);
   else if (n == 1)
     gufo::hip::LaunchGEMV(w.data, w.type, x, out, w.rows, w.cols, s);
-  else if (quant::QuantizedBlockElements(w.type))
+  else if (core::QuantizedBlockElements(w.type))
     gufo::hip::LaunchBatchedQuantGEMMFp32(w.type, w.data, x, out, n, w.rows,
                                           w.cols, s);
   else if (w.type == core::GgmlType::kBF16)

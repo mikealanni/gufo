@@ -2,7 +2,7 @@
 #include <stdexcept>
 
 #include "src/models/d1/model.hpp"
-#include "src/models/qwen/control_tokens.hpp"
+#include "gufo/ext/families/qwen/control_tokens/control_tokens.hpp"
 namespace gufo::models::d1 {
 std::string Suffix(const lfm3::Tokenizer& tok, const Question& q,
                    std::string body) {
