@@ -389,6 +389,11 @@ struct Uploader {
     const std::size_t size = t.SizeBytes();
     constexpr std::size_t kMinSharedBytes = 256 * 1024;
     const bool experts = t.name.find("_exps.") != std::string_view::npos;
+    static const char* only = std::getenv("GUFO_SHARE_ONLY");
+    if (only != nullptr && (std::string(only) == "none" ||
+                            (std::string(only) == "experts" && !experts) ||
+                            (std::string(only) == "dense" && experts)))
+      return TrySecond(t, d) || TryTiled(t, d);
     if (shard_base == 0 && External().base != nullptr &&
         (experts || size >= kMinSharedBytes)) {
       const auto it = External().ranges.find(std::string(t.name));

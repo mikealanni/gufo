@@ -1656,11 +1656,20 @@ bool Executor::RestoreSnapshot(Session& session,
                  error_msg);
   };
 
+  std::uint32_t loom_linear = 0;
+  std::uint32_t loom_ordinal = 0;
+  const std::uint8_t* const loom_img = loom_gpu_image_;
+  loom_gpu_image_ = nullptr;
   if (WalkSnapshot(
           h, &session,
           [&](void* device, std::uint64_t offset, std::uint64_t bytes,
               const char* what, std::uint64_t row_bytes, bool draft,
               bool pooled) {
+            if (loom_img != nullptr) {
+              ImportLoomRegion(loom_img, h, device, bytes, what, loom_linear,
+                               loom_ordinal);
+              return true;
+            }
             const auto original_offset = offset;
             const auto original_bytes = bytes;
             if (deferred && row_bytes != 0) {
@@ -1759,6 +1768,11 @@ bool Executor::RestoreSnapshot(Session& session,
       fork_transfer->Finish();
     if (snapshot_lock.owns_lock())
       snapshot_lock.unlock();
+    session.Reset();
+    return false;
+  }
+  if (loom_img != nullptr &&
+      !Check(hipStreamSynchronize(stream_), "loom import sync", error_msg)) {
     session.Reset();
     return false;
   }

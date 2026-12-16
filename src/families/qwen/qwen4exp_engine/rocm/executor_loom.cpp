@@ -2,6 +2,7 @@
 
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/loom_import.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -214,6 +215,53 @@ bool Executor::BuildLoomPayload(const Session& session,
   for (auto& t : pool)
     t.join();
   return true;
+}
+
+void Executor::ImportLoomRegion(const std::uint8_t* image,
+                                const SnapshotHeader& h, void* device,
+                                std::uint64_t bytes, const char* what,
+                                std::uint32_t& linear,
+                                std::uint32_t& ordinal) const {
+  const std::string_view w(what);
+  const bool draft_layout = g_loom_draft_layout.load(std::memory_order_relaxed);
+  if (w == "conv state") {
+    LoomImportConv(image + linear * kLoomLinearStride + kLoomConvOffset,
+                   static_cast<float*>(device), h.conv_elems, stream_);
+  } else if (w == "recurrent state") {
+    LoomImportCopy(image + linear * kLoomLinearStride, device,
+                   std::uint64_t{h.state_elems} * sizeof(float), stream_);
+    ++linear;
+  } else if (w == "K cache" || w == "V cache") {
+    LoomImportKv(image, device, h.kv_row, h.position, LoomFixedBytes(),
+                 LoomPageBytes(), kLoomPlaneBytes, ordinal, w == "K cache",
+                 stream_);
+  } else if (w == "indexer keys") {
+    const auto rows = h.position - h.blocks * h.compress_ratio;
+    LoomImportIndexer(image + kLoomRawTailBase + ordinal * kLoomRawTailStride,
+                      static_cast<float*>(device),
+                      std::uint64_t{rows} * h.indexer_head_dim, stream_);
+  } else if (w == "pooled block keys") {
+    LoomImportPooled(image, device, h.indexer_head_dim, h.blocks,
+                     LoomFixedBytes(), LoomPageBytes(),
+                     kLoomMainPlanes * kLoomPlaneBytes,
+                     ordinal * kLoomIndexPlaneBytes, stream_);
+    ++ordinal;
+  } else if (draft_layout && (w == "draft K cache" || w == "draft V cache")) {
+    LoomImportKv(image, device, h.kv_row, h.mtp_position,
+                 LoomFixedBytes() + kLoomDraftPlaneOffset, LoomPageBytes(),
+                 kLoomPlaneBytes, 0, w == "draft K cache", stream_);
+  } else if (draft_layout && w == "draft indexer keys") {
+    const auto rows = h.mtp_position - h.mtp_blocks * h.compress_ratio;
+    LoomImportIndexer(image + kLoomRawTailBase + ordinal * kLoomRawTailStride,
+                      static_cast<float*>(device),
+                      std::uint64_t{rows} * h.indexer_head_dim, stream_);
+  } else if (draft_layout && w == "draft pooled keys") {
+    LoomImportPooled(image, device, h.indexer_head_dim, h.mtp_blocks,
+                     LoomFixedBytes(), LoomPageBytes(), kLoomDraftIndexOffset,
+                     0, stream_);
+  } else if (bytes != 0) {
+    (void)hipMemsetAsync(device, 0, bytes, stream_);
+  }
 }
 
 bool Executor::PrepareLoomGpuImport(const Session& session,

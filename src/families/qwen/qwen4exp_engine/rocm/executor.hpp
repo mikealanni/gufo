@@ -809,6 +809,9 @@ public:
                                     float* logits,
                                     std::string* error_msg) const;
   void ClearLoomGpuImport() const { loom_gpu_image_ = nullptr; }
+  void ImportLoomRegion(const std::uint8_t* image, const SnapshotHeader& h,
+                        void* device, std::uint64_t bytes, const char* what,
+                        std::uint32_t& linear, std::uint32_t& ordinal) const;
   /// Reuse at most the rollback rows needed by the restored operation;
   /// restoration never grows scratch. Callers derive this bound from the
   /// restored policy (or the concrete verifier width in a diagnostic).
