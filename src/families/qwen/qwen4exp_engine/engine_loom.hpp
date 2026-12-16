@@ -8,6 +8,7 @@ namespace gufo::models::qwen4exp {
 /// persistent shared-memory image.
 void WarmLoomSidecar();
 void ShareLoomWeights();
+void ShareLoomWeightsLate();
 void SetLoomDraft(bool draft);
 bool LoomShareEnabled();
 
