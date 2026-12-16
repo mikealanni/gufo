@@ -1,6 +1,6 @@
 #ifndef GUFO_MODELS_LFM3_TOKENIZER_HPP_
 #define GUFO_MODELS_LFM3_TOKENIZER_HPP_
-#include "src/models/qwen/tokenizer.hpp"
+#include "gufo/ext/families/qwen/text/tokenizer.hpp"
 namespace gufo::models::lfm3 {
 class Tokenizer {
 public:

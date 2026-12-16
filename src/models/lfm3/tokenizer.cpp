@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/lfm3/chat_template.hpp"
 namespace gufo::models::lfm3 {
 namespace {

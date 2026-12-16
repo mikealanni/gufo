@@ -4,7 +4,7 @@
 #include <sstream>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/lfm3/decision_forward.hpp"
 
 // Usage: lfm3_rowcheck MODEL.gguf  (reads /tmp/rowtest_*.{txt,f32} from the NPU

@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/d1/judge.hpp"
 #include "src/models/lfm3/decision_forward.hpp"
 

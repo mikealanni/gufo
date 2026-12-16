@@ -1,0 +1,43 @@
+{
+  "schema": 1,
+  "name": "lfm3",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "kind": "library",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "targets": {
+    "gufo_lfm3": {
+      "requires": []
+    },
+    "gufo_lfm3_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_lfm3_reference": {
+      "requires": []
+    },
+    "gufo_lfm3_decision_forward_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_lfm3_generate_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_lfm3_rowcheck": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    }
+  }
+}

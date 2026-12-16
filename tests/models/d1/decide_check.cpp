@@ -4,11 +4,11 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/json.hpp"
+#include "gufo/ext/gguf_reader.hpp"
+#include "gufo/ext/json.hpp"
 #include "src/models/d1/model.hpp"
 #include "src/models/lfm3/decision_forward.hpp"
-#include "src/models/qwen/control_tokens.hpp"
+#include "gufo/ext/families/qwen/control_tokens/control_tokens.hpp"
 
 // Usage: d1_decide_check MODEL.gguf REQUEST.json [pack|single]
 // Host oracle for the text-only d1 decision path: packs the questions,

@@ -5,8 +5,8 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/core/quant/ggml_gemm.hpp"
+#include "gufo/ext/experimental/ggml_dequant.hpp"
+#include "gufo/ext/experimental/ggml_gemm.hpp"
 namespace gufo::models::lfm3 {
 using core::GgmlType;
 std::optional<Weights> Weights::Bind(const core::GgufReader& r,
@@ -42,10 +42,10 @@ std::optional<Weights> Weights::Bind(const core::GgufReader& r,
         default:
           throw std::runtime_error("unsupported tensor format: " + name);
       }
-      auto block = quant::QuantizedBlockElements(t->type);
+      auto block = core::QuantizedBlockElements(t->type);
       if (block && cols % block)
         throw std::runtime_error("unaligned quantized row: " + name);
-      auto bytes = quant::EncodedSizeBytes(t->type, std::size_t(cols) * rows);
+      auto bytes = core::EncodedSizeBytes(t->type, std::size_t(cols) * rows);
       if (!bytes || bytes != t->size_bytes)
         throw std::runtime_error("invalid tensor bytes: " + name);
       return {t->data, t->type, cols, rows, bytes};

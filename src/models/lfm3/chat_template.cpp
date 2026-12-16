@@ -3,9 +3,9 @@
 #include <algorithm>
 #include <stdexcept>
 
-#include "src/core/json.hpp"
+#include "gufo/ext/json.hpp"
 #include "src/models/lfm3/tokenizer.hpp"
-#include "src/models/qwen/control_tokens.hpp"
+#include "gufo/ext/families/qwen/control_tokens/control_tokens.hpp"
 namespace gufo::models::lfm3 {
 namespace {
 using tokenization::ChatRole;

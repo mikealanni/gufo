@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 namespace gufo::models::lfm3 {
 enum class LayerType { kConvolution, kFullAttention, kSlidingAttention };
 struct Config {
