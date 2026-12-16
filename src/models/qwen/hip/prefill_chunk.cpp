@@ -171,6 +171,10 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                       arena_.stream);
   };
   const bool half_prefill = iu4 || UseQwen27bFp16Prefill(weights_, batch_size);
+  QwenNpuFfn* const npu_ffn =
+      (half_prefill && !iu4 && !Adapted) ? model_->NpuFfn() : nullptr;
+  if (npu_ffn != nullptr && npu_ffn->Accepts(static_cast<std::uint32_t>(batch_size)))
+    npu_ffn->SetRows(static_cast<std::uint32_t>(batch_size));
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
                                const void* bf16_input, const float* fp32_input,
                                float* output, std::size_t m, std::size_t k,
@@ -792,10 +796,25 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                    output_rows, intermediate_size, hidden_size,
                                    arena_.stream);
       } else if (half_prefill) {
+        std::uint32_t npu_columns = 0;
+        if (npu_ffn != nullptr && npu_ffn->Accepts(batch_size) &&
+            npu_ffn->Columns(l) != 0 &&
+            TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
+                layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
+                layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
+                batch_size, intermediate_size, hidden_size, arena_.stream, 0, 0,
+                /*dry_run=*/true) &&
+            npu_ffn->Begin(l, 0, arena_.d_scratch_bf16, arena_.stream)) {
+          npu_columns = npu_ffn->Columns(l);
+        }
         const bool paired = TryLaunchBatchedDualQuantGEMMSwiGLUFp16(
             layer.ffn_gate.type, layer.ffn_up.type, layer.ffn_gate.data,
             layer.ffn_up.data, arena_.d_scratch_bf16, arena_.d_ffn_up,
-            output_rows, intermediate_size, hidden_size, arena_.stream);
+            output_rows, intermediate_size, hidden_size, arena_.stream,
+            npu_columns, npu_columns != 0 ? intermediate_size : 0);
+        if (npu_columns != 0)
+          npu_ffn->Finish(l, 0, arena_.d_ffn_up, intermediate_size,
+                          arena_.stream);
         if (!paired) {
           LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
                                      arena_.d_scratch_bf16, arena_.d_ffn_gate,
@@ -874,6 +893,15 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
 
     if (iu4) {
       iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnDown), arena_.d_hidden, true);
+    } else if (half_prefill && npu_ffn != nullptr &&
+               npu_ffn->Accepts(batch_size) && npu_ffn->DownColumns(l) != 0 &&
+               npu_ffn->BeginDown(l, 0, ffn_down_input, arena_.stream)) {
+      const std::uint32_t npu_down = npu_ffn->DownColumns(l);
+      LaunchBatchedQuantGEMMResidualFp16Rows(
+          layer.ffn_down.type, layer.ffn_down.data, ffn_down_input,
+          arena_.d_hidden, batch_size, hidden_size, intermediate_size, npu_down,
+          arena_.stream);
+      npu_ffn->FinishDown(l, 0, arena_.d_hidden, hidden_size, arena_.stream);
     } else if (half_prefill) {
       half_output(LoraSite(l, kLoraFfnDown), layer.ffn_down, ffn_down_input,
                   arena_.d_ffn_out, output_hidden, output_rows,
