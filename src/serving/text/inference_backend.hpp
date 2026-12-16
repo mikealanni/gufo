@@ -153,6 +153,12 @@ public:
   [[nodiscard]] std::optional<PromptAdmissionBudget> prompt_admission_budget()
       const override;
   [[nodiscard]] ReasoningOptions reasoning_defaults() const override;
+  [[nodiscard]] bool jev_gate_enabled() const override;
+  [[nodiscard]] bool jev_gate_agent_enabled() const override;
+  [[nodiscard]] bool jev_finish_enabled() const override;
+  [[nodiscard]] bool jev_goal_enabled() const override;
+  [[nodiscard]] std::optional<std::pair<float, float>> JevPreAnswer(
+      std::string_view question, std::string_view context) const override;
   [[nodiscard]] InitialOutputState initial_output_state(
       const ChatRequest& request) const override;
   /// The first name is primary; the rest are additional served names.
@@ -164,6 +170,12 @@ public:
                              sampling::SamplingOverrides supplied =
                                  sampling::SamplingOverrides::All());
   void set_reasoning_defaults(const ReasoningOptions& reasoning);
+  /// Written once during startup, before the first request is admitted.
+  void set_jev_gate_enabled(bool enabled);
+  void set_jev_gate_agent_enabled(bool enabled);
+  void set_jev_pre_enabled(bool enabled);
+  void set_jev_finish_enabled(bool enabled);
+  void set_jev_goal_enabled(bool enabled);
 
   /// Plain text completion (no chat framing).
   Result complete(std::string_view prompt, std::size_t max_tokens,

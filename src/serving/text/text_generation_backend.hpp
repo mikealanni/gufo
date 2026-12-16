@@ -390,6 +390,26 @@ public:
   [[nodiscard]] virtual ReasoningOptions reasoning_defaults() const {
     return {};
   }
+  /// The Flash-Next reasoning pre-gate may fill the effort default of a
+  /// request that carries no explicit reasoning control. Only the model family
+  /// it was tuned for, with the server option enabled, returns true.
+  [[nodiscard]] virtual bool jev_gate_enabled() const { return false; }
+  /// When true, a tool-loop turn whose pending tool results are all routine is
+  /// lowered to low reasoning effort (never raised, never for failures).
+  [[nodiscard]] virtual bool jev_gate_agent_enabled() const { return false; }
+  /// When true, a chat turn that stops with no tool call and a rule-detected
+  /// unfinished ending is resumed with a continuation turn.
+  [[nodiscard]] virtual bool jev_finish_enabled() const { return false; }
+  /// When true, the magic phrase in a user message is stripped before the
+  /// model sees it and the goal tracker may continue a finished-looking turn.
+  [[nodiscard]] virtual bool jev_goal_enabled() const { return false; }
+  /// Yes/No probabilities from the resident judge for a pre-route check, or
+  /// nullopt when no judge is enabled and loaded. A high-confidence verdict
+  /// on a small yes/no request answers it without decoding the main model.
+  [[nodiscard]] virtual std::optional<std::pair<float, float>> JevPreAnswer(
+      std::string_view /*question*/, std::string_view /*context*/) const {
+    return std::nullopt;
+  }
   /// The loaded tokenizer's control tokens, or null when it owns none. The
   /// parser treats a pipe-wrapped spelling as call framing only when this trie
   /// knows it; every other lookalike stays literal argument data (#383).

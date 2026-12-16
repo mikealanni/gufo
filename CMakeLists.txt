@@ -740,6 +740,15 @@ target_link_libraries(gufo PRIVATE gufo_cache gufo_diagnostics gufo_core
 # they are added.
 include(CTest)
 gufo_build_discovered_extensions()
+# The jev serving rules and resident judge ship as an extension: the serving
+# tiers link them, and compile their code in, only when the extension is
+# selected.
+if (TARGET gufo::jev)
+  target_link_libraries(gufo_serving PUBLIC gufo::jev)
+  target_compile_definitions(gufo_serving PUBLIC GUFO_HAS_JEV=1)
+  target_link_libraries(gufo_http PUBLIC gufo::jev)
+  target_compile_definitions(gufo_http PUBLIC GUFO_HAS_JEV=1)
+endif()
 get_property(gufo_selected_extensions GLOBAL PROPERTY GUFO_SELECTED_EXTENSIONS)
 if (GUFO_EXTENSION_MODULES)
   list(REMOVE_ITEM gufo_selected_extensions ${GUFO_EXTENSION_MODULES})
