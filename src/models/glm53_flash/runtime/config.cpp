@@ -5,7 +5,7 @@
 #include <utility>
 #include <variant>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 
 namespace gufo::models::glm53_flash {
 namespace {

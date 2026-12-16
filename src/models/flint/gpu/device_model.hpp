@@ -8,9 +8,9 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/flint/runtime/config.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
 
 namespace gufo::models::flint::gpu {
 
@@ -63,7 +63,7 @@ public:
   const DeviceTensor& output_norm() const noexcept { return output_norm_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
   std::size_t resident_bytes() const noexcept { return bytes_; }
-  qwen38_flash_next::rocm::NpuGemm* npu() const noexcept { return npu_.get(); }
+  qwen4exp_legacy::rocm::NpuGemm* npu() const noexcept { return npu_.get(); }
   /// Program id of the K = 4096 instruction stream, or -1.
   int npu_out_program() const noexcept { return npu_out_program_; }
   /// Instruction program and token count of an NPU run covering `n` tokens:
@@ -85,7 +85,7 @@ private:
   Config config_;
   DeviceTensor token_embd_, output_, output_norm_;
   std::vector<DeviceLayer> layers_;
-  std::unique_ptr<qwen38_flash_next::rocm::NpuGemm> npu_;
+  std::unique_ptr<qwen4exp_legacy::rocm::NpuGemm> npu_;
   int npu_out_program_{-1};
   bool npu_m_runtime_{false};
   int npu_m_program_[9]{};

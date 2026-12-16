@@ -286,6 +286,10 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     }
     df_cfg.target_layer_ids.push_back(normalized);
   }
+  if (const auto target_hidden =
+          reader.GetMetadataUint32(prefix + "target_hidden_size")) {
+    df_cfg.target_hidden_size = *target_hidden;
+  }
 
   const std::size_t hidden = config.hidden_size;
   const std::size_t intermediate = config.intermediate_size;
@@ -338,7 +342,9 @@ std::optional<QwenDFlashWeights> QwenDFlashWeights::LoadFromGguf(
     return std::nullopt;
   }
 
-  const std::size_t encoder_input = df_cfg.target_layer_ids.size() * hidden;
+  const std::size_t encoder_input =
+      df_cfg.target_layer_ids.size() *
+      (df_cfg.target_hidden_size != 0 ? df_cfg.target_hidden_size : hidden);
   if (!BindRequiredTensor(reader, "fc.weight", hidden * encoder_input, true,
                           weights.fc_projection, error_msg) ||
       !BindRequiredTensor(reader, "enc.output_norm.weight", hidden, false,

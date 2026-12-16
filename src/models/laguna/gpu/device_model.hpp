@@ -7,9 +7,9 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/laguna/runtime/config.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
 
 namespace gufo::models::laguna::gpu {
 
@@ -75,7 +75,7 @@ public:
   // sweep - see laguna-port-state.md for why this is scoped down from
   // Flint's full runtime-M/ping-pong-bank version). nullptr when
   // GUFO_NPU_DIR is unset or the K=3072 program failed to load.
-  qwen38_flash_next::rocm::NpuGemm* npu() const noexcept { return npu_.get(); }
+  qwen4exp_legacy::rocm::NpuGemm* npu() const noexcept { return npu_.get(); }
 
 private:
   DeviceModel() = default;
@@ -87,7 +87,7 @@ private:
   RopeTables rope_full_, rope_swa_;
   std::vector<void*> allocations_;
   std::size_t bytes_{0};
-  std::unique_ptr<qwen38_flash_next::rocm::NpuGemm> npu_;
+  std::unique_ptr<qwen4exp_legacy::rocm::NpuGemm> npu_;
 };
 
 }  // namespace gufo::models::laguna::gpu

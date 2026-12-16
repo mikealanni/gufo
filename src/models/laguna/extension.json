@@ -1,0 +1,76 @@
+{
+  "schema": 1,
+  "name": "laguna",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "laguna_register",
+  "registration_target": "gufo_laguna",
+  "depends": [
+    "qwen",
+    "qwen4exp_legacy"
+  ],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "laguna",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:laguna"
+      ],
+      "speculative": [
+        "dflash2"
+      ],
+      "target": "gufo_laguna_hip",
+      "entry": "laguna_provider_register",
+      "serving": {
+        "draft_options": {
+          "dflash2": "--dflash-model"
+        }
+      }
+    }
+  ],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "laguna"
+      ],
+      "help": "DFlash2 draft model path for speculative decoding"
+    }
+  ],
+  "targets": {
+    "gufo_laguna": {
+      "requires": []
+    },
+    "gufo_laguna_hip": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "vendored_paths": []
+}

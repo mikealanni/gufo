@@ -12,12 +12,12 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/sampling.hpp"
+#include "gufo/ext/gguf_reader.hpp"
+#include "gufo/ext/sampling.hpp"
 #include "src/models/glm53_flash/kernels/rocm/dsa.hpp"
 #include "src/models/glm53_flash/runtime/config.hpp"
 
-namespace gufo::models::qwen38_flash_next::rocm {
+namespace gufo::models::qwen4exp_legacy::rocm {
 class NpuGemm;
 }
 
@@ -361,7 +361,7 @@ private:
     float *y{}, *post{}, *comb{}, *hc_mixes{};
   };
   BankFields bank_b_;
-  std::unique_ptr<gufo::models::qwen38_flash_next::rocm::NpuGemm> npu_;
+  std::unique_ptr<gufo::models::qwen4exp_legacy::rocm::NpuGemm> npu_;
   std::vector<std::vector<int>> npu_qkv_;
   // Q8_0 re-encode buffer for projections whose resident Q8 copy the NPU
   // staging released; passes that do not run on the NPU rebuild it per use.

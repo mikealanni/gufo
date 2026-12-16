@@ -219,7 +219,9 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   const std::size_t attention = cfg.AttentionSize();
   const std::size_t kv =
       static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden;
+  const std::size_t enc_in_dim =
+      df_cfg.target_layer_ids.size() *
+      (df_cfg.target_hidden_size != 0 ? df_cfg.target_hidden_size : hidden);
 
   // Feature Fusion Encoder
   weights.fc_norm =
@@ -307,13 +309,11 @@ QwenDFlashGpuModel::QwenDFlashGpuModel(
   const auto& head = weights_.output;
   const std::size_t row_bytes =
       core::EncodedSizeBytes(head.type, config.hidden_size);
-  if (head.data == nullptr ||
+  if (head.data == nullptr || target_model_ == nullptr ||
       config.vocab_size <= speculative::kDraftVocabPrefix || row_bytes == 0 ||
       row_bytes % sizeof(std::uint32_t) != 0 ||
       core::EncodedSizeBytes(head.type, head.num_elements) !=
           row_bytes * config.vocab_size)
-    return;
-  if (target_model_ == nullptr)
     return;
   std::vector<std::int32_t> specials;
   for (std::uint32_t id = speculative::kDraftVocabPrefix;
@@ -422,8 +422,8 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
     // Pack all private DFlash matrices and vectors into GPU device memory
     PackDFlashWeights(weights, allocations, packed_bytes);
 
-    // Unconditionally bind GPU device pointers from the target model for tied
-    // weights
+    // Bind the target's tied embedding and output head, which the draft does
+    // not carry.
     weights.token_embedding = token_embedding;
     weights.output = output;
     if (weights.output.type == core::GgmlType::kBF16 &&

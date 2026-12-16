@@ -10,10 +10,10 @@
 #include <filesystem>
 #include <unordered_map>
 
-#include "src/core/hip/weight_upload.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "gufo/ext/experimental/weight_upload.hpp"
+#include "gufo/ext/experimental/ggml_dequant.hpp"
 #include "src/models/flint/gpu/kernels/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
 
 namespace gufo::models::flint::gpu {
 namespace {
@@ -156,7 +156,7 @@ public:
     if (t->type == core::GgmlType::kQ8_0) {
       rocm::ExpandQ8ToHalf(t->data, static_cast<__half*>(t->half_data), count,
                            nullptr);
-    } else if (!qwen38_flash_next::rocm::DequantizeHalf(
+    } else if (!qwen4exp_legacy::rocm::DequantizeHalf(
                    t->data, t->type, static_cast<__half*>(t->half_data), count,
                    nullptr)) {
       t->half_data = nullptr;
@@ -289,7 +289,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(const core::GgufReader& reader,
   // SMU and PSP, which the GPU shares.
   if (const char* dir = std::getenv("GUFO_NPU_DIR");
       dir != nullptr && dir[0] != '\0') {
-    qwen38_flash_next::rocm::NpuGemm::Config cfg;
+    qwen4exp_legacy::rocm::NpuGemm::Config cfg;
     namespace fs = std::filesystem;
     const std::string root = dir;
     // The runtime-M kernel serves any token count with the same XCLBIN; the
@@ -301,7 +301,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(const core::GgufReader& reader,
     cfg.insts = root + kdir + "insts_4096x2048x1024_128x64x128.txt";
     cfg.k = config.hidden_size;
     std::string npu_error;
-    model->npu_ = qwen38_flash_next::rocm::NpuGemm::Create(cfg, &npu_error);
+    model->npu_ = qwen4exp_legacy::rocm::NpuGemm::Create(cfg, &npu_error);
     if (model->npu_ == nullptr) {
       std::fprintf(stderr, "NPU off: %s\n", npu_error.c_str());
     } else {
@@ -394,7 +394,7 @@ std::unique_ptr<DeviceModel> DeviceModel::Upload(const core::GgufReader& reader,
 }
 
 bool DeviceModel::StageNpuWeights() {
-  namespace rocm = qwen38_flash_next::rocm;
+  namespace rocm = qwen4exp_legacy::rocm;
   rocm::NpuGemm* npu = npu_.get();
   std::string error;
   std::uint32_t staged = 0;

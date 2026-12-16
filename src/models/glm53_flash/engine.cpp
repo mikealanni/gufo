@@ -6,17 +6,17 @@
 #include <cstring>
 #include <limits>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/glm53_flash/kernels/rocm/matvec.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen38_flash_next/mtp_sampling.hpp"
+#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 
 namespace gufo::models::glm53_flash {
 
 namespace {
 
-namespace qfn = qwen38_flash_next;
+namespace qfn = qwen4exp_legacy;
 
 // Two 4096-row banks of the NPU pair path; larger chunks were slower.
 constexpr std::uint32_t kPrefillChunk = 4096;

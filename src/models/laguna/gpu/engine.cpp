@@ -11,13 +11,13 @@
 #include <memory>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/laguna/gpu/device_model.hpp"
 #include "src/models/laguna/gpu/kernels/kernels.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/mmq/qfn_mmq.h"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/mmq/qfn_mmq.h"
 
 namespace gufo::models::laguna::gpu {
 namespace {
@@ -471,9 +471,9 @@ bool Session::Impl::Init(std::uint32_t max_context, std::string* error_msg) {
        route_bounds.Allocate(kMaxExperts + 1) &&
        route_cursors.Allocate(kMaxExperts) &&
        rows_token.Allocate(
-           qwen38_flash_next::rocm::RoutedCompactRows(slots, c.expert_count)) &&
+           qwen4exp_legacy::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        rows_slot.Allocate(
-           qwen38_flash_next::rocm::RoutedCompactRows(slots, c.expert_count)) &&
+           qwen4exp_legacy::rocm::RoutedCompactRows(slots, c.expert_count)) &&
        tiles_pair.Allocate(TileCapacityFor(slots, c.expert_count)) &&
        tiles_down.Allocate(TileCapacityFor(slots, c.expert_count)) &&
        act_half.Allocate(slots * c.expert_ff) &&
@@ -610,10 +610,10 @@ bool Session::Impl::QuantizedTiled(const float* in, std::uint32_t n,
   if (q8_tiled_quant_src == in && q8_tiled_quant_n == n &&
       q8_tiled_quant_k == k)
     return true;
-  const std::size_t bytes = qwen38_flash_next::rocm::Q8TiledBytes(n, k);
+  const std::size_t bytes = qwen4exp_legacy::rocm::Q8TiledBytes(n, k);
   if (q8_tiled_quant.bytes() < bytes && !q8_tiled_quant.Allocate(bytes))
     return false;
-  qwen38_flash_next::rocm::QuantizeQ8Tiled(in, q8_tiled_quant.get(), n, k,
+  qwen4exp_legacy::rocm::QuantizeQ8Tiled(in, q8_tiled_quant.get(), n, k,
                                            stream);
   q8_tiled_quant_src = in;
   q8_tiled_quant_n = n;
@@ -772,7 +772,7 @@ bool Session::Impl::Dense(const DeviceTensor& w, const float* in, float* out,
     // Falls through to the MMQ path if W8A8Gemm declines (k not a multiple
     // of 32). See laguna-port-state.md.
     if (QuantizedTiled(in, n, w.cols) &&
-        qwen38_flash_next::rocm::W8A8Gemm(w.data, q8_tiled_quant.get(), out, n,
+        qwen4exp_legacy::rocm::W8A8Gemm(w.data, q8_tiled_quant.get(), out, n,
                                           w.rows, w.cols, stream)) {
       return true;
     }
@@ -1004,7 +1004,7 @@ bool Session::Impl::DenseFfn(const DeviceLayer& layer, std::uint32_t n,
 bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
                                   int bank, bool* scaled,
                                   std::string* error_msg) {
-  using qwen38_flash_next::rocm::WeightType;
+  using qwen4exp_legacy::rocm::WeightType;
   const Config& c = model->config;
   const std::uint32_t used = c.expert_used;
   const std::uint32_t experts = c.expert_count;
@@ -1024,7 +1024,7 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   const std::uint32_t down_rows =
       de.type == GgmlType::kQ8_0 ? kQ8TileRows : kPlainTileRows;
 
-  qwen38_flash_next::rocm::ExpertCounts(ids.get(), counts.get(), n, experts,
+  qwen4exp_legacy::rocm::ExpertCounts(ids.get(), counts.get(), n, experts,
                                         used, stream);
   LAGUNA_HIP(hipMemcpyAsync(h_counts, counts.get(),
                             experts * sizeof(std::uint32_t),
@@ -1070,13 +1070,13 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   LAGUNA_HIP(hipMemcpyAsync(tiles_down.get(), host_down,
                             down_tiles * sizeof(std::int32_t),
                             hipMemcpyHostToDevice, stream));
-  qwen38_flash_next::rocm::RoutedCompact(
+  qwen4exp_legacy::rocm::RoutedCompact(
       ids.get(), counts.get(), route_bounds.get(), route_cursors.get(),
       rows_token.get(), rows_slot.get(), n, used, experts, stream);
   rocm::NarrowRows(cxn, xh, n, c.hidden_size, c.hidden_size, stream);
 
-  using qwen38_flash_next::rocm::RoutedF16Gemm;
-  using qwen38_flash_next::rocm::RoutedGatedF16Gemm;
+  using qwen4exp_legacy::rocm::RoutedF16Gemm;
+  using qwen4exp_legacy::rocm::RoutedGatedF16Gemm;
   const auto gate_type = static_cast<WeightType>(ge.type);
   const auto down_type = static_cast<WeightType>(de.type);
   bool ok;
@@ -1101,7 +1101,7 @@ bool Session::Impl::RoutedExperts(const DeviceLayer& layer, std::uint32_t n,
   const bool down_wide = kQ8WideDownTile && down_type == WeightType::kQ8_0;
   const bool down_ok =
       down_wide
-          ? qwen38_flash_next::rocm::RoutedF16GemmQ8Wide(
+          ? qwen4exp_legacy::rocm::RoutedF16GemmQ8Wide(
                 de.data, act_half.get(), tiles_down.get(), down_tiles,
                 route_bounds.get(), rows_slot.get(), rows_slot.get(), nullptr,
                 down_e[bank].get(), nullptr, de.rows, de.cols, stream)

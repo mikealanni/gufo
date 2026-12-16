@@ -496,4 +496,29 @@ bool WeightUpload::Finish(std::string* error) {
   return s.Status(error);
 }
 
+TensorUpload::TensorUpload(const core::GgufReader& reader) {
+  const auto regions = reader.GetMappedRegions();
+  shards_.assign(regions.begin(), regions.end());
+}
+
+TensorUpload::~TensorUpload() = default;
+
+bool TensorUpload::Upload(const core::GgufTensorInfo& tensor, void* device,
+                          std::size_t dst_offset, std::string* error) {
+  if (tensor.data == nullptr || tensor.size_bytes == 0) {
+    if (error != nullptr)
+      *error = "weight upload tensor has no storage";
+    return false;
+  }
+  if (!stager_) {
+    stager_ = WeightUpload::Create(shards_, error);
+    if (!stager_)
+      return false;
+  }
+  if (!stager_->CopyMapped(tensor.data, tensor.size_bytes,
+                           static_cast<char*>(device) + dst_offset, error))
+    return false;
+  return stager_->Finish(error);
+}
+
 }  // namespace gufo::hip

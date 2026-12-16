@@ -6,8 +6,8 @@
 #include <optional>
 #include <vector>
 
-#include "src/core/crypto/sha256.hpp"
-#include "src/core/json.hpp"
+#include "gufo/ext/sha256.hpp"
+#include "gufo/ext/json.hpp"
 
 namespace gufo::models::glm53_flash {
 

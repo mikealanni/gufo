@@ -6,7 +6,7 @@
 #include <string>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "gufo/ext/gguf_reader.hpp"
 #include "src/models/glm53_flash/runtime/manifest.hpp"
 
 namespace gufo::models::glm53_flash {
