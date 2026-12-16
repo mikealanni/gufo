@@ -66,6 +66,14 @@ target_link_libraries(gufo_qwen_qwen4exp_legacy PUBLIC
   gufo_core
   hip::host roc::hipblas roc::hipblaslt)
 
+add_library(gufo_qwen_qwen4exp_legacy_runner STATIC legacy_runner.cpp)
+target_link_libraries(gufo_qwen_qwen4exp_legacy_runner PUBLIC
+  gufo_qwen_qwen4exp_legacy_host
+  gufo_ext_runtime
+  gufo_ext_hip
+  gufo_cache_hip
+  gufo_core)
+
 # Optional XDNA2 offload of wide-batch dense projections, as in the fork's
 # qwen38 engine (npu_gemm.hpp). The stub above defines the null object when
 # this is off; exactly one of the two is compiled.
