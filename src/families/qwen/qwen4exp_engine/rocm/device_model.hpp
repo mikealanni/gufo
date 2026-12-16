@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "src/families/qwen/qwen4exp_engine/primitives.hpp"
@@ -26,6 +27,24 @@ struct TpPartition;
 }  // namespace gufo::models::qwen4exp::distributed
 
 namespace gufo::models::qwen4exp::rocm {
+class NpuGemm;
+
+struct ExternalWeightRange {
+  std::uint64_t offset{0};
+  std::uint64_t length{0};
+};
+
+/// Maps one exported weight image into this process; routed-expert tensors
+/// named in `ranges` then bind to it instead of being uploaded.
+bool SetExternalWeights(
+    int dmabuf_fd, std::uint64_t total_bytes,
+    std::unordered_map<std::string, ExternalWeightRange> ranges,
+    std::string* error);
+
+/// Maps Loom's embedding root, which keeps `token_embd.weight` and layer 0
+/// in their GGUF encoding; matching tensors bind to it by content.
+bool SetExternalSecondRoot(int dmabuf_fd, std::uint64_t total_bytes,
+                           std::string* error);
 
 /// One weight resident in device memory, still in its GGUF encoding, or in
 /// the encoding its weight source describes by `format_state` (Tensor).
@@ -45,6 +64,9 @@ struct DeviceTensor {
   /// allow it.
   void* c12{nullptr};
   void* c12_side{nullptr};
+  /// `data` is Loom's 4-row-grouped Q8_0 layout, bound from its weight image;
+  /// readers rewrite it to GGUF rows first (Executor::Untiled).
+  bool tiled4{false};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {
@@ -121,6 +143,20 @@ struct DeviceLayer {
   /// both are Q8_0, or both BF16 (stacked as F16); then ssm_qkv/ssm_gate are
   /// empty.
   DeviceTensor ssm_in;
+  /// NPU buffer ids of the six 1024-row slices of the z half of ssm_in (rows
+  /// 10240..16383) in block-float tile layout; empty when the NPU is off.
+  std::vector<int> npu_z;
+  /// NPU buffer ids of the 1024-row slices of the attention gate rows (four
+  /// heads each) of attn_qkv; empty when unused.
+  std::vector<int> npu_gate;
+  /// NPU buffer ids of the shared expert gate and up weights (640 rows each,
+  /// in 1024-row slices with the unused rows left unwritten); empty when
+  /// unused.
+  std::vector<int> npu_shexp;
+  /// Whole ssm_in slices (16) staged only when GUFO_NPU_WHOLE=1.
+  std::vector<int> npu_ssm_all;
+  /// Whole attn_qkv slices (13) staged only when GUFO_NPU_WHOLE=1.
+  std::vector<int> npu_qkv_all;
   /// alpha and beta rows stacked: [hidden -> 2 * v_heads] F16.
   DeviceTensor ssm_alpha_beta;
   DeviceTensor attn_q, attn_k, attn_v, attn_out, attn_q_norm, attn_k_norm,
@@ -271,6 +307,14 @@ public:
       std::vector<std::vector<std::int32_t>> extension, std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
+  /// The NPU GEMM engine, or null when the NPU is not in use.
+  NpuGemm* npu() const noexcept { return npu_.get(); }
+  /// Instruction program and padded token count of an NPU group of `rows`
+  /// rows (at most one full group). With the runtime-M program the group runs
+  /// at the smallest multiple of 512 that fits (at least 1024); otherwise only
+  /// a full group is served and the program id is -1.
+  int NpuProgramFor(std::uint32_t rows,
+                    std::uint32_t* run_tokens) const noexcept;
   [[nodiscard]] bool has_mtp() const noexcept { return has_mtp_; }
   const DeviceLayer& mtp() const noexcept { return mtp_; }
   /// The heads of every trunk layer; the session state of the trunk's GDN and
@@ -292,9 +336,18 @@ public:
   [[nodiscard]] std::size_t max_half_cols() const noexcept {
     return max_half_cols_;
   }
+  /// Largest Loom-tiled Q8_0 tensor bound by sharing; sizes the rewrite
+  /// scratch.
+  [[nodiscard]] std::size_t max_tiled_bytes() const noexcept {
+    return max_tiled_bytes_;
+  }
   /// Widest K among the Q8_0 matrices (decode activation quantization).
   [[nodiscard]] std::size_t max_q8_cols() const noexcept {
     return max_q8_cols_;
+  }
+  /// Largest dense Q4_K/Q5_K/Q5_1 matrix, in elements (0 when there is none).
+  [[nodiscard]] std::size_t max_dequant_elems() const noexcept {
+    return max_dequant_elems_;
   }
 
 private:
@@ -328,9 +381,16 @@ private:
   std::uint32_t tp_rank_{0};
   std::uint32_t tp_world_size_{1};
   std::vector<void*> allocations_;
+  std::unique_ptr<NpuGemm> npu_;
+  /// Program id per padded group size / 512 (-1 when the runtime-M streams
+  /// are not loaded); index 8 is the full 4096-row group, program 0.
+  int npu_m_program_[9]{-1, -1, -1, -1, -1, -1, -1, -1, 0};
+  bool npu_m_runtime_{false};
   std::size_t bytes_{0};
   std::size_t max_half_cols_{1};
   std::size_t max_q8_cols_{32};
+  std::size_t max_tiled_bytes_{0};
+  std::size_t max_dequant_elems_{0};
 };
 
 }  // namespace gufo::models::qwen4exp::rocm
