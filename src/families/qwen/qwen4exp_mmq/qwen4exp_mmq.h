@@ -25,6 +25,19 @@ int qwen4exp_mmq_q8_0_dense(
     int           K,
     hipStream_t  stream);
 
+// Dense MMQ projection for any instantiated GGML weight type: out[n][M] =
+// sum_k W[m][k] x[n][k].  weight_type is a ggml_type value.
+int qwen4exp_mmq_dense_q(int weight_type, const void* W, const float* X_f32,
+                         float* out_f32, int M, int N, int K,
+                         hipStream_t stream);
+
+// Routed MMQ projection: out[t][j] = sum_k W[ids[t]][j][k] x[t][k], with
+// out laid out [n_tokens][n_expert_used][M].
+int qwen4exp_mmq_moe_q(int weight_type, const void* W, const float* X_f32,
+                       const int32_t* ids, float* out, int M, int K,
+                       int n_tokens, int n_experts, int n_expert_used,
+                       hipStream_t stream);
+
 int qwen4exp_mmq_q4_K_moe_pair_unique(const void* W_a, const void* W_b,
                                  const float* X_f32, const int32_t* ids,
                                  float* out_a, float* out_b, int M, int K,
@@ -124,6 +137,20 @@ size_t qwen4exp_mmq_q8_1_bytes(int N, int K);
 int qwen4exp_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
                           hipStream_t stream);
 
+// qwen4exp_mmq_q8_0_dense split into quantize + GEMM, in mul_mat_q's own MMQ
+// tile layout (distinct from qwen4exp_mmq_quantize_q8_1's vec layout below).
+// Lets a caller issuing several dense projections against the same X_f32
+// (e.g. a shared row-normed activation feeding Q/K/V or a gate/up pair)
+// quantize once and reuse the buffer across calls.
+size_t qwen4exp_mmq_q8_1_mmq_bytes(int N, int K);
+
+int qwen4exp_mmq_quantize_q8_1_mmq(const float* X_f32, void* X_q8_1_mmq, int N,
+                                   int K, hipStream_t stream);
+
+int qwen4exp_mmq_q8_0_dense_gemm_preq(const void* W_q8_0,
+                                      const void* X_q8_1_mmq, float* out_f32,
+                                      int M, int N, int K, hipStream_t stream);
+
 // Exact decode arithmetic for 1–8 rows, or up to 32 ungated rows.
 // Wide projections (M >= 8192, K = 2560) accept up to 48 ungated rows.
 // The 320×10240 HC projection also accepts larger multiples of eight.
@@ -131,6 +158,13 @@ int qwen4exp_mmq_quantize_q8_1(const float* X_f32, void* X_q8, int N, int K,
 int qwen4exp_mmq_q8_0_dense_vec_preq(const void* W_q8_0, const void* W_gate,
                                 const void* X_q8, float* out_f32, int M, int N,
                                 int K, hipStream_t stream);
+
+/// The one-to-eight-token Q8_0 GEMV over Loom's 4-row-grouped layout; same
+/// arithmetic and reduction order as qwen4exp_mmq_q8_0_dense_vec_preq.
+int qwen4exp_mmq_q8_0_dense_vec_preq_tiled(const void* W_tiled,
+                                           const void* X_q8, float* out_f32,
+                                           int M, int N, int K,
+                                           hipStream_t stream);
 
 int qwen4exp_mmq_build_ids_maps(
         const int32_t * ids, int32_t * ids_src1, int32_t * ids_dst, int32_t * expert_bounds,

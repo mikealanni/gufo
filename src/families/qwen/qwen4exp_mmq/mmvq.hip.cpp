@@ -5,11 +5,17 @@ namespace qwen4exp_mmq {
 #include "vecdotq.hpp"
 
 // Each wave handles up to eight dense inputs for one weight row on gfx1151.
+// row_waves packs several output rows into one block. A wave still owns one row
+// and keeps that row's exact kbx sequence and reduction tree, so grouping only
+// changes which rows a block covers. It pays off on tall, narrow matrices whose
+// K loop is too short to fill a wave: the per-row warp reduction then costs more
+// than the dot products, and one block per row leaves the SM with one load in
+// flight per wave.
 // `scatter` reduces the inputs' sums together and stores them from one lane
 // each (same bits as reducing each sum on every lane and storing from lane 0).
 template<int ncols_dst, bool has_gate, int token_waves = 1, bool ragged = false,
-         bool scatter = false>
-__launch_bounds__(32 * token_waves, 1) static __global__
+         int row_waves = 1, bool scatter = false, bool tiled = false>
+__launch_bounds__(32 * token_waves * row_waves, 1) static __global__
     void mul_mat_vec_q8(const void* __restrict__ weights,
                         const void* __restrict__ gate,
                         const block_q8_1* __restrict__ input,
@@ -19,9 +25,18 @@ __launch_bounds__(32 * token_waves, 1) static __global__
   constexpr int qi = QI8_0;
   constexpr int vdr = VDR_Q8_0_Q8_1_MMVQ;
   constexpr int blocks_per_iter = vdr * 32 / qi;
-  const int lane = token_waves > 1 ? threadIdx.x % 32 : threadIdx.x;
-  const int first_token = token_waves > 1 ? threadIdx.x / 32 * ncols_dst : 0;
-  const int row = blockIdx.x;
+  constexpr bool split = token_waves * row_waves > 1;
+  const int wave = split ? static_cast<int>(threadIdx.x) / 32 : 0;
+  const int lane =
+      split ? static_cast<int>(threadIdx.x) % 32 : static_cast<int>(threadIdx.x);
+  const int first_token =
+      token_waves > 1 ? (wave % token_waves) * ncols_dst : 0;
+  const int row = blockIdx.x * row_waves + (row_waves > 1 ? wave / token_waves : 0);
+  if constexpr (row_waves > 1) {
+    if (row >= static_cast<int>(nrows_x)) {
+      return;
+    }
+  }
   const int blocks_per_row = ncols_x / QK8_0;
   const int row_offset = row * blocks_per_row;
   const int kqs = vdr * (lane % (qi / vdr));
@@ -35,9 +50,15 @@ __launch_bounds__(32 * token_waves, 1) static __global__
       // columns reuse a valid row; their results are never stored.
       const int token =
           ragged ? min(first_token + j, int(valid_tokens) - 1) : first_token + j;
-      sum[j] += vec_dot_q8_0_q8_1(
-          weights, input + token * stride_col_y + kbx,
-          row_offset + kbx, kqs);
+      if constexpr (tiled) {
+        static_assert(!has_gate);
+        sum[j] +=
+            vec_dot_q8_0_q8_1_tiled(weights, input + token * stride_col_y + kbx,
+                                    row, kbx, kqs, blocks_per_row);
+      } else {
+        sum[j] += vec_dot_q8_0_q8_1(weights, input + token * stride_col_y + kbx,
+                                    row_offset + kbx, kqs);
+      }
       if constexpr (has_gate) {
         gate_sum[j] += vec_dot_q8_0_q8_1(
             gate, input + token * stride_col_y + kbx, row_offset + kbx, kqs);
@@ -1135,14 +1156,16 @@ static void launch_moe_grouped(const void* gate, const void* up,
   }
 }
 
-template <int tokens>
+template <int tokens, int row_waves = 1>
 static void launch_q8(const void* weights, const void* gate, const block_q8_1* input,
                       float* output, int k, int rows, int input_stride, hipStream_t stream) {
+    const dim3 grid((rows + row_waves - 1) / row_waves);
+    const dim3 block(32 * row_waves);
     if (gate && tokens > 1) {
-        mul_mat_vec_q8<tokens, true, 1, false, true><<<rows, 32, 0, stream>>>(
+        mul_mat_vec_q8<tokens, true, 1, false, 1, true><<<rows, 32, 0, stream>>>(
             weights, gate, input, output, k, rows, input_stride);
     } else if (gate) {
-        mul_mat_vec_q8<tokens, true><<<rows, 32, 0, stream>>>(
+        mul_mat_vec_q8<tokens, true, 1, false, row_waves><<<grid, block, 0, stream>>>(
             weights, gate, input, output, k, rows, input_stride);
     } else if (tokens == 1 && rows <= 64 && k % (32 * 8 * 20) == 0) {
         // Few rows cannot hide a lane's load latency behind other waves.
@@ -1158,10 +1181,10 @@ static void launch_q8(const void* weights, const void* gate, const block_q8_1* i
         mul_mat_vec_q8_ahead<4><<<rows, 32, 0, stream>>>(weights, input,
                                                          output, k);
     } else if (tokens > 1) {
-        mul_mat_vec_q8<tokens, false, 1, false, true><<<rows, 32, 0, stream>>>(
+        mul_mat_vec_q8<tokens, false, 1, false, 1, true><<<rows, 32, 0, stream>>>(
             weights, nullptr, input, output, k, rows, input_stride);
     } else {
-        mul_mat_vec_q8<tokens, false><<<rows, 32, 0, stream>>>(
+        mul_mat_vec_q8<tokens, false, 1, false, row_waves><<<grid, block, 0, stream>>>(
             weights, nullptr, input, output, k, rows, input_stride);
     }
 }
@@ -1829,6 +1852,35 @@ void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
       weights, input, output, counters, counters + 1, k, rows, margin);
 }
 
+// Tall narrow matrices get several rows per block. A wave is 32 lanes, so the
+// grouped launch below is 32*row_waves threads covering row_waves rows.
+static inline int q8_row_waves(int k, int rows) {
+    // blocks_per_row below 2*blocks_per_iter (8) leaves a mostly idle second
+    // trip, which is the signature of a launch-bound rather than a
+    // bandwidth-bound projection. Only that shape is grouped: extending the
+    // rule to the 248320-row Q8_0 head was measured and regressed both tg and
+    // pp, and sixteen waves per block measured the same as eight, so tall and
+    // wide shapes keep one block per row.
+    return (rows >= 2048 && k <= 512) ? 8 : 1;
+}
+
+template<int tokens, int row_waves>
+static void launch_q8_tiled(const void* weights, const block_q8_1* input,
+                            float* output, int k, int rows, int input_stride,
+                            hipStream_t stream) {
+  const dim3 grid((rows + row_waves - 1) / row_waves);
+  const dim3 block(32 * row_waves);
+  if (tokens > 1) {
+    mul_mat_vec_q8<tokens, false, 1, false, 1, true, true>
+        <<<rows, 32, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                  input_stride);
+  } else {
+    mul_mat_vec_q8<tokens, false, 1, false, row_waves, false, true>
+        <<<grid, block, 0, stream>>>(weights, nullptr, input, output, k, rows,
+                                     input_stride);
+  }
+}
+
 void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
                              const block_q8_1* input, float* output, int k,
                              int rows, int tokens, int input_stride,
@@ -1888,33 +1940,63 @@ void mul_mat_vec_q8_dispatch(const void* weights, const void* gate,
     }
     return;
   }
+  // Tall narrow rows pack several rows per block; the wave count per row is
+  // unchanged, so each row keeps its own kbx order and warp reduction.
+  const int row_waves = gate ? 1 : q8_row_waves(k, rows);
+#define Q8_LAUNCH(N)                                                            \
+  case N:                                                                        \
+    if (row_waves == 8) {                                                        \
+      launch_q8<N, 8>(weights, gate, input, output, k, rows, input_stride,       \
+                      stream);                                                   \
+    } else {                                                                     \
+      launch_q8<N, 1>(weights, gate, input, output, k, rows, input_stride,       \
+                      stream);                                                   \
+    }                                                                            \
+    break;
   switch (tokens) {
-    case 1:
-      launch_q8<1>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 2:
-      launch_q8<2>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 3:
-      launch_q8<3>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 4:
-      launch_q8<4>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 5:
-      launch_q8<5>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 6:
-      launch_q8<6>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 7:
-      launch_q8<7>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
-    case 8:
-      launch_q8<8>(weights, gate, input, output, k, rows, input_stride, stream);
-      break;
+    Q8_LAUNCH(1)
+    Q8_LAUNCH(2)
+    Q8_LAUNCH(3)
+    Q8_LAUNCH(4)
+    Q8_LAUNCH(5)
+    Q8_LAUNCH(6)
+    Q8_LAUNCH(7)
+    Q8_LAUNCH(8)
+#undef Q8_LAUNCH
     default:
       GGML_ABORT("invalid vector batch width");
+  }
+}
+
+// mul_mat_vec_q8_dispatch's one-to-eight-token path over Loom's 4-row-grouped
+// Q8_0 layout (rows and K/64 whole).
+void mul_mat_vec_q8_tiled_dispatch(const void* weights, const block_q8_1* input,
+                                   float* output, int k, int rows, int tokens,
+                                   int input_stride, hipStream_t stream) {
+  GGML_ASSERT(k % 64 == 0 && rows % 4 == 0 && rows > 0);
+  const int row_waves = q8_row_waves(k, rows);
+#define Q8_TILED_LAUNCH(N)                                                 \
+  case N:                                                                  \
+    if (row_waves == 8) {                                                  \
+      launch_q8_tiled<N, 8>(weights, input, output, k, rows, input_stride, \
+                            stream);                                       \
+    } else {                                                               \
+      launch_q8_tiled<N, 1>(weights, input, output, k, rows, input_stride, \
+                            stream);                                       \
+    }                                                                      \
+    break;
+  switch (tokens) {
+    Q8_TILED_LAUNCH(1)
+    Q8_TILED_LAUNCH(2)
+    Q8_TILED_LAUNCH(3)
+    Q8_TILED_LAUNCH(4)
+    Q8_TILED_LAUNCH(5)
+    Q8_TILED_LAUNCH(6)
+    Q8_TILED_LAUNCH(7)
+    Q8_TILED_LAUNCH(8)
+#undef Q8_TILED_LAUNCH
+    default:
+      GGML_ABORT("invalid tiled vector batch width");
   }
 }
 
