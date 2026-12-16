@@ -16,7 +16,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "src/runtime/quant/ggml_dequant.hpp"
+#include "gufo/ext/experimental/ggml_dequant.hpp"
 #include "src/families/qwen/hip_common/quant_ops.hpp"
 #include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 

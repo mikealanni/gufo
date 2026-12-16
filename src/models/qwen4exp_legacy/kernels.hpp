@@ -8,8 +8,8 @@
 #include <cstdint>
 #include <string_view>
 
-#include "src/formats/gguf/cpp/gguf_reader.hpp"
-#include "src/runtime/sampling/sampling.hpp"
+#include "gufo/ext/gguf_reader.hpp"
+#include "gufo/ext/sampling.hpp"
 #include "src/families/qwen/hip_common/rope.hpp"
 
 /// Model-private HIP launchers for everything outside the quantized GEMM

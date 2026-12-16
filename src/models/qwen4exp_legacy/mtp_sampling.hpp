@@ -8,7 +8,7 @@
 #include <span>
 #include <stdexcept>
 
-#include "src/runtime/sampling/sampling.hpp"
+#include "gufo/ext/sampling.hpp"
 
 namespace gufo::models::qwen4exp_legacy {
 
