@@ -1,12 +1,15 @@
 #ifndef GUFO_MODELS_JEV_JEV_JUDGE_HPP_
 #define GUFO_MODELS_JEV_JEV_JUDGE_HPP_
 
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#include "src/models/d1/judge.hpp"
 
 namespace gufo::models::jev {
 
@@ -21,6 +24,13 @@ struct JevVerdict {
 /// second model; otherwise `GUFO_JEV_MODEL` (a d1 decision GGUF, lfm3
 /// architecture) loads locally and the host decision oracle runs the pass. Null
 /// when no judge could be loaded.
+/// Builds the NPU backbone forward for a d1 decision model; empty on failure.
+using JevForwardFactory = std::function<d1::Judge::ForwardFn(
+    const core::GgufReader&, std::string*)>;
+/// Registers the NPU forward the local judge runs on; without one the host
+/// decision oracle runs.
+void SetJevForwardFactory(JevForwardFactory factory);
+
 class JevJudge {
 public:
   ~JevJudge();

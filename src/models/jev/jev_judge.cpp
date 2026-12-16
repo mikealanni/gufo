@@ -116,7 +116,16 @@ JevVerdict AskGuard(int port, std::string_view question,
   return verdict;
 }
 
+JevForwardFactory& Factory() {
+  static JevForwardFactory factory;
+  return factory;
+}
+
 }  // namespace
+
+void SetJevForwardFactory(JevForwardFactory factory) {
+  Factory() = std::move(factory);
+}
 
 struct JevJudge::Impl {
   /// 0 asks no guard; a port is the machine's guard.
@@ -164,8 +173,18 @@ std::unique_ptr<JevJudge> JevJudge::Create(std::string* error,
   if (!impl->weights)
     return nullptr;
   const lfm3::Weights* bound = &*impl->weights;
+  d1::Judge::ForwardFn npu_forward;
+  if (const char* flag = std::getenv("GUFO_JEV_NPU");
+      (flag == nullptr || std::string_view(flag) != "0") && Factory()) {
+    std::string npu_error;
+    npu_forward = Factory()(*impl->reader, &npu_error);
+    if (!npu_forward && note != nullptr)
+      *note = "npu unavailable (" + npu_error + "), ";
+  }
+  const std::string npu_note = note != nullptr ? *note : std::string();
   impl->judge = d1::Judge::Create(
       *impl->reader,
+      npu_forward ? npu_forward : d1::Judge::ForwardFn(
       [bound](std::span<const std::uint32_t> tokens,
               std::span<const std::int32_t> groups,
               std::span<const std::uint32_t> sequences,
@@ -193,12 +212,13 @@ std::unique_ptr<JevJudge> JevJudge::Create(std::string* error,
           slot_at += own_slots.size();
         }
         return true;
-      },
+      }),
       kJevMaxTokens, error);
   if (!impl->judge)
     return nullptr;
   if (note != nullptr)
-    *note = "model=" + path + " oracle=host";
+    *note = npu_note + "model=" + path +
+            (npu_forward ? " backbone=npu" : " oracle=host");
   return std::unique_ptr<JevJudge>(new JevJudge(std::move(impl)));
 }
 

@@ -61,6 +61,11 @@ if(TARGET gufo_qwen4exp_legacy)
     target_sources(gufo_qwen4exp_legacy PRIVATE ${GUFO_EXTENSION_BUILD_ROOT}/npu_gemm.cpp)
     target_compile_definitions(gufo_qwen4exp_legacy PUBLIC GUFO_NPU=1)
     target_link_libraries(gufo_qwen4exp_legacy PUBLIC XRT::xrt_coreutil)
+    target_sources(gufo_qwen4exp_legacy PRIVATE
+      ${GUFO_EXTENSION_BUILD_ROOT}/d1_npu.hip.cpp)
+    set_source_files_properties(${GUFO_EXTENSION_BUILD_ROOT}/d1_npu.hip.cpp
+      PROPERTIES LANGUAGE HIP)
+    target_link_libraries(gufo_qwen4exp_legacy PRIVATE gufo::lfm3_hip)
   else()
     target_sources(gufo_qwen4exp_legacy PRIVATE ${GUFO_EXTENSION_BUILD_ROOT}/npu_gemm_stub.cpp)
   endif()

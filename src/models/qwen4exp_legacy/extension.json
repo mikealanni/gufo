@@ -4,7 +4,9 @@
   "version": "0.1.0",
   "api_version": ">= 0.3.90",
   "kind": "library",
-  "depends": [],
+  "depends": [
+    "lfm3"
+  ],
   "platforms": [
     "linux",
     "windows"

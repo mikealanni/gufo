@@ -35,6 +35,9 @@
 #endif
 #if defined(GUFO_HAS_JEV)
 #include "src/models/jev/jev_judge.hpp"
+#if defined(GUFO_JEV_NPU)
+#include "src/models/qwen4exp_legacy/d1_npu.hpp"
+#endif
 #endif
 
 namespace gufo::server {
@@ -237,6 +240,12 @@ struct InferenceBackend::Impl {
       return jev_judge.get();
     std::string error;
     std::string note;
+#if defined(GUFO_JEV_NPU)
+    models::jev::SetJevForwardFactory(
+        [](const core::GgufReader& reader, std::string* failure) {
+          return models::qwen4exp_legacy::MakeD1NpuForward(reader, failure);
+        });
+#endif
     jev_judge = models::jev::JevJudge::Create(&error, &note);
     if (!jev_judge) {
       Logger::Warn("jev", "event=judge_unavailable reason=" + error);
