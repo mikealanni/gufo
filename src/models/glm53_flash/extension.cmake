@@ -73,7 +73,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_glm53_flash
     gufo_glm53_flash_mmq
-    gufo_qwen4exp_legacy
+    gufo::qwen4exp_legacy
     hip::host
 )
 if(TARGET gufo_glm53_flash_rocm)
@@ -102,8 +102,8 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_glm53_flash_rocm
     gufo_glm53_flash
-    gufo_qwen4exp_legacy
-    gufo_qwen4exp_legacy_runner
+    gufo::qwen4exp_legacy
+    gufo::qwen4exp_legacy_runner
     gufo_qwen_hip
     gufo_core
     hip::host

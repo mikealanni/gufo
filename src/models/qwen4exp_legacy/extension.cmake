@@ -96,3 +96,7 @@ if(TARGET gufo_qwen4exp_legacy_runner)
   target_include_directories(gufo_qwen4exp_legacy_runner PUBLIC
     ${PROJECT_SOURCE_DIR})
 endif()
+
+gufo_extension_export(TARGET gufo_qwen4exp_legacy NAME qwen4exp_legacy)
+gufo_extension_export(TARGET gufo_qwen4exp_legacy_runner
+  NAME qwen4exp_legacy_runner)
