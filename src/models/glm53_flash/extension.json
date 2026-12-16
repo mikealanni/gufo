@@ -81,6 +81,12 @@
       "requires": [
         "hip"
       ]
+    },
+    "gufo_glm53_probe": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "production_paths": {

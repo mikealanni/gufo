@@ -96,7 +96,7 @@ void ScanGlmToolCalls(std::string_view text,
       at = value_close + kValueClose.size();
     }
     if (complete) {
-      if (at > close) {
+      if (at > close || !Trim(text.substr(at, close - at)).empty()) {
         valid = false;
       }
       call.complete = valid;
