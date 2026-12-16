@@ -16,6 +16,11 @@
 #include "src/models/raon1/kernels/rocm/executor.hpp"
 #include "src/models/raon1/runtime/config.hpp"
 
+namespace gufo::hip {
+class QwenDFlashGpuExecutor;
+class QwenDFlashGpuModel;
+}  // namespace gufo::hip
+
 namespace gufo::models::raon1 {
 
 /// Longest chain one verification forward carries: the anchor plus drafts.
@@ -24,6 +29,8 @@ inline constexpr std::uint32_t kMaxDraftTokens = 7;
 struct EngineOptions {
   std::uint32_t layers{0};
   std::uint32_t max_context{4096};
+  /// Optional DFlash-2 drafter bound to this trunk's embedding and head.
+  std::string dflash_model_path;
   std::uint32_t max_draft_tokens{kMaxDraftTokens};
 };
 
@@ -54,6 +61,7 @@ public:
                                 sampling::SamplerState& sampler,
                                 DecodeResult* result, const StopFn& is_stop,
                                 std::string* error = nullptr);
+  [[nodiscard]] bool Speculative() const noexcept { return dflash_ != nullptr; }
   [[nodiscard]] const SpeculativeStats& Statistics() const noexcept {
     return stats_;
   }
@@ -83,6 +91,7 @@ private:
   Session(std::shared_ptr<rocm::Executor> executor,
           std::unique_ptr<rocm::Executor::Session> impl);
   bool Feed(std::span<const std::int32_t> tokens, std::string* error);
+  bool DflashInject(std::uint32_t rows, std::string* error);
   bool InjectPart(const float* features, std::uint32_t position,
                   std::uint32_t rows, std::uint32_t end, std::string* error);
   void SyncLookup();
@@ -97,6 +106,8 @@ private:
   float accepted_ema_{static_cast<float>(kMaxDraftTokens)};
   std::uint32_t plain_steps_{0};
   SpeculativeStats stats_;
+  struct DflashState;
+  std::unique_ptr<DflashState> dflash_;
 };
 
 class Model final : public std::enable_shared_from_this<Model> {
@@ -111,6 +122,9 @@ public:
 
   [[nodiscard]] std::unique_ptr<Session> CreateSession(
       std::string* error = nullptr, bool speculative = false);
+  [[nodiscard]] bool HasDflash() const noexcept {
+    return dflash_model_ != nullptr;
+  }
 
   [[nodiscard]] const Config& config() const noexcept;
   [[nodiscard]] std::uint32_t layers() const noexcept;
@@ -128,6 +142,7 @@ private:
   friend class Session;
   EngineOptions options_;
   std::shared_ptr<rocm::Executor> executor_;
+  std::shared_ptr<const hip::QwenDFlashGpuModel> dflash_model_;
   std::size_t resident_bytes_{0};
 };
 

@@ -28,6 +28,7 @@ namespace {
 
 using ext::ChatRequest;
 using ext::TextDecodeSelection;
+using ext::TextDecodeStep;
 using ext::TextExecutionPlan;
 using ext::TextExecutionPlanKind;
 using ext::TextPrefillStep;
@@ -101,12 +102,13 @@ public:
   Raon1Runner(std::shared_ptr<Model> model,
               std::unique_ptr<tokenization::QwenTokenizer> tokenizer,
               std::vector<std::int32_t> stop_tokens, std::uint32_t max_context,
-              cache::Identity identity)
+              cache::Identity identity, bool draft)
       : model_(std::move(model)),
         tokenizer_(std::move(tokenizer)),
         stop_tokens_(std::move(stop_tokens)),
         max_context_(max_context),
-        identity_(std::move(identity)) {
+        identity_(std::move(identity)),
+        draft_(draft) {
     MeasureStateBytes();
   }
 
@@ -323,9 +325,9 @@ public:
       hooks.transfer_leases = transfers->leases;
     }
     typename legacy::SnapshotAdapter<Session>::Hooks state_hooks;
-    state_hooks.create = [model = model_] {
+    state_hooks.create = [model = model_, draft = draft_] {
       std::string error;
-      auto session = model->CreateSession(&error);
+      auto session = model->CreateSession(&error, draft);
       if (session == nullptr) {
         throw std::runtime_error("Failed to create Raon-1 session: " + error);
       }
@@ -433,6 +435,53 @@ public:
     return SelectNext(state, sampler);
   }
 
+  [[nodiscard]] TextDecodeStep DecodeStep(
+      TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override {
+    if (max_tokens == 1 || !draft_) {
+      return TextModelRunner::DecodeStep(state, max_tokens, sampler);
+    }
+    if (max_tokens == 0) {
+      throw std::invalid_argument(
+          "Raon-1 decode budget must be at least one token");
+    }
+    auto& raon1 = Require(state);
+    if (raon1.position() >= max_context_) {
+      return {.selections = {}, .stop = true};
+    }
+    const auto before = raon1.session().Statistics();
+    sampling::SamplerState working_sampler = sampler;
+    Session::DecodeResult decoded;
+    std::string error;
+    const auto budget =
+        std::min<std::size_t>(max_tokens, std::uint64_t{kMaxDraftTokens} + 1);
+    if (!raon1.session().DecodeStep(
+            budget, working_sampler, &decoded,
+            [this](std::int32_t token) { return IsStop(token); }, &error)) {
+      raon1.Invalidate();
+      throw std::runtime_error("Raon-1 decode failed: " + error);
+    }
+    sampler.CopyDrawStateFrom(working_sampler);
+    TextDecodeStep step;
+    step.stop = decoded.stop;
+    for (const std::int32_t token : decoded.tokens) {
+      step.selections.push_back({
+          .stop = false,
+          .token = static_cast<TextRunnerToken>(token),
+          .piece = std::string(tokenizer_->DecodeToken(token)),
+      });
+    }
+    raon1.set_position(raon1.session().Position());
+    const auto after = raon1.session().Statistics();
+    step.draft_rounds = after.cycles - before.cycles;
+    step.draft_tokens = after.drafted - before.drafted;
+    step.draft_accepted_tokens = after.accepted - before.accepted;
+    step.lookup_tokens = after.history_drafted - before.history_drafted;
+    step.lookup_accepted_tokens =
+        after.history_accepted - before.history_accepted;
+    return step;
+  }
+
   [[nodiscard]] std::size_t CheckpointPosition(
       const TextRunnerState& state) const override {
     return Require(state).position();
@@ -454,6 +503,7 @@ private:
   std::uint32_t max_context_;
   cache::Identity identity_;
   std::size_t state_bytes_{0};
+  bool draft_{false};
 };
 
 }  // namespace
@@ -471,6 +521,22 @@ std::shared_ptr<ext::TextModelRunner> CreateRaon1TextRunner(
     return nullptr;
   }
   EngineOptions engine_options;
+  const bool draft =
+      !options.speculative.off &&
+      options.speculative.backend == ext::TextSpeculativeBackend::kDFlash;
+  if (draft) {
+    const auto* path = ext::FindOption<std::string>(options.provider_options,
+                                                    "--dflash-model");
+    if (path == nullptr || path->empty()) {
+      if (error != nullptr) {
+        *error = "Raon-1 DFlash2 drafting requires --dflash-model";
+      }
+      return nullptr;
+    }
+    engine_options.dflash_model_path = *path;
+    engine_options.max_draft_tokens = std::clamp<std::uint32_t>(
+        options.speculative.max_draft_tokens, 1, kMaxDraftTokens);
+  }
   engine_options.max_context =
       options.max_context == 0
           ? std::min<std::uint32_t>(config->context_length, 32768)
@@ -494,7 +560,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRaon1TextRunner(
   return std::make_shared<Raon1Runner>(std::move(model), std::move(tokenizer),
                                        legacy::StopTokens(*options.reader),
                                        engine_options.max_context,
-                                       std::move(identity));
+                                       std::move(identity), draft);
 }
 
 }  // namespace gufo::models::raon1

@@ -21,11 +21,33 @@
         "raon-1-mini"
       ],
       "target": "gufo_raon1_hip",
-      "entry": "raon1_provider_register"
+      "entry": "raon1_provider_register",
+      "speculative": [
+        "dflash2"
+      ],
+      "serving": {
+        "draft_options": {
+          "dflash2": "--dflash-model"
+        }
+      }
     }
   ],
   "models": [],
-  "options": [],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "raon1"
+      ],
+      "help": "DFlash2 draft model path for speculative decoding"
+    }
+  ],
   "targets": {
     "gufo_raon1": {
       "requires": []
