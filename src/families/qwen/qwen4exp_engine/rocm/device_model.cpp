@@ -1964,6 +1964,10 @@ void WidenBF16(const std::uint16_t* src, float* dst,
   }
 }
 
+void DeviceModel::SetNpu(std::unique_ptr<NpuGemm> npu) {
+  npu_ = std::move(npu);
+}
+
 #ifdef GUFO_NPU
 const void* UntiledForNpu(const DeviceTensor& t, std::vector<void*>& temps);
 bool WholeNpuEnabled();
