@@ -68,3 +68,33 @@ gufo_extension_target(
     gufo_qwen_text
     hip::host
 )
+
+gufo_extension_target(
+  NAME gufo_inkling_npu_expert_probe
+  SOURCES
+    npu_expert_probe.cpp
+  LINK_LIBRARIES
+    gufo_inkling_hip
+    gufo_qwen_legacy_rocm
+    XRT::xrt_coreutil
+)
+
+gufo_extension_target(
+  NAME gufo_inkling_npu_probe
+  SOURCES
+    npu_probe.cpp
+  LINK_LIBRARIES
+    gufo_inkling_hip
+    gufo_qwen_legacy_rocm
+    XRT::xrt_coreutil
+)
+
+gufo_extension_target(
+  NAME gufo_inkling_attn_probe
+  SOURCES
+    inkling_attn_probe.cpp
+  LINK_LIBRARIES
+    gufo_qwen_legacy_rocm
+    gufo_core
+    XRT::xrt_coreutil
+)

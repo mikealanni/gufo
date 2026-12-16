@@ -69,6 +69,27 @@
         "testing"
       ],
       "role": "test"
+    },
+    "gufo_inkling_npu_expert_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_npu_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_attn_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "production_paths": {
