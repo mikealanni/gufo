@@ -292,6 +292,10 @@ public:
     return {" thinking", "</think>", {"</think>", "<tool_call>"}};
   }
 
+  [[nodiscard]] ReasoningMarkup ReasoningDelimiters() const override {
+    return {"thinking", "</think>"};
+  }
+
   [[nodiscard]] std::string Decode(
       std::span<const TextRunnerToken> tokens) const override {
     return tokenizer_->Decode(tokens);
