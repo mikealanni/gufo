@@ -1034,12 +1034,4 @@ bool DequantizeRow(core::GgmlType type, const void* src, float* dst,
   }
 }
 
-const std::uint32_t* Iq2xxsGridWords() noexcept {
-  return reinterpret_cast<const std::uint32_t*>(kIq2xxsGrid);
-}
-
-const std::uint32_t* Iq2sGridWords() noexcept {
-  return reinterpret_cast<const std::uint32_t*>(kIq2sGrid);
-}
-
 }  // namespace gufo::quant
