@@ -30,6 +30,7 @@ gufo_extension_target(
   LINK_LIBRARIES
     gufo_flint
     gufo_qwen_qwen4exp_legacy
+    gufo_qwen_qwen4exp_legacy_runner
     gufo_qwen_hip
     gufo_ext_hip
     hip::host

@@ -1,7 +1,170 @@
 #include <gufo/ext/generated/glm53_flash_constants.hpp>
 #include <gufo/ext/registry.hpp>
+#include <gufo/ext/session_mode.hpp>
+#include <gufo/ext/text.hpp>
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "src/families/qwen/qwen4exp_legacy/legacy_runner.hpp"
+#include "src/families/qwen/text/tokenizer.hpp"
+#include "src/models/glm53_flash/chat_template.hpp"
+#include "src/models/glm53_flash/engine.hpp"
+
+namespace gufo::models::glm53_flash {
+namespace {
+
+using core::SessionMode;
+
+// Context served when none is requested; a session needs about 12 KB per
+// token.
+constexpr std::uint32_t kDefaultContext = 131072;
+
+class GlmSession final : public qwen4exp_legacy::LegacySession {
+public:
+  GlmSession(std::shared_ptr<Model> model, std::uint32_t max_context)
+      : session_(model->CreateSession(SessionMode::kAutoregressive, max_context)),
+        max_context_(max_context) {
+    if (session_ == nullptr) {
+      throw std::runtime_error("failed to create a GLM-5.3-Flash session");
+    }
+  }
+
+  bool Append(std::span<const std::int32_t> tokens,
+              std::string* error) override {
+    return session_->Sync(tokens, error);
+  }
+  bool Prefill(std::span<const std::int32_t> prompt, std::size_t offset,
+               std::size_t count, std::string* error) override {
+    (void)offset;
+    (void)count;
+    return session_->Sync(prompt, error);
+  }
+  std::span<const float> Logits() const override { return session_->Logits(); }
+  std::uint32_t Position() const override { return session_->Position(); }
+  std::uint32_t Capacity() const override { return max_context_; }
+  void Reset() override { session_->Reset(); }
+  void SetCancellationCheck(std::function<bool()> check) override {
+    session_->SetCancellationCheck(std::move(check));
+  }
+  std::size_t AllocatedBytes() const override {
+    return session_->AllocatedBytes();
+  }
+  bool CanSnapshot() const override { return true; }
+  std::size_t SnapshotBytes() const override {
+    return static_cast<std::size_t>(session_->SnapshotBytes());
+  }
+  bool SaveSnapshot(std::span<std::uint8_t> out,
+                    std::string* error) const override {
+    auto snapshot = session_->SaveSnapshot(error);
+    if (!snapshot) {
+      return false;
+    }
+    if (out.size() != snapshot->SizeBytes()) {
+      if (error != nullptr) {
+        *error = "GLM-5.3-Flash snapshot buffer has the wrong size";
+      }
+      return false;
+    }
+    std::memcpy(out.data(), snapshot->bytes().data(), out.size());
+    return true;
+  }
+  bool RestoreSnapshot(std::span<const std::uint8_t> payload,
+                       std::string* error) override {
+    return session_->RestoreSnapshot(payload, error);
+  }
+
+private:
+  std::unique_ptr<Session> session_;
+  std::uint32_t max_context_;
+};
+
+std::shared_ptr<ext::TextModelRunner> CreateRunner(
+    const ext::TextRunnerOptions& options, std::string* error) {
+  auto created =
+      tokenization::QwenTokenizer::CreateFromGguf(*options.reader, error);
+  if (!created) {
+    return nullptr;
+  }
+  std::shared_ptr<tokenization::QwenTokenizer> tokenizer = std::move(created);
+
+  const std::uint32_t max_context =
+      options.max_context != 0 ? options.max_context : kDefaultContext;
+  ModelOptions model_options;
+  model_options.max_context = max_context;
+  if (options.speculative.backend == ext::TextSpeculativeBackend::kDFlash) {
+    model_options.dflash_model_path = options.speculative.draft_model_path;
+  } else if (options.speculative.backend ==
+             ext::TextSpeculativeBackend::kMtp) {
+    model_options.mtp_model_path = options.speculative.draft_model_path;
+  }
+  model_options.max_draft_tokens = std::clamp<std::uint32_t>(
+      options.speculative.max_draft_tokens, 1, kMaxDraftTokens);
+  auto model = Model::Load(options.model_path, model_options, error);
+  if (!model) {
+    return nullptr;
+  }
+
+  qwen4exp_legacy::LegacyRunnerSettings settings;
+  settings.model_id = model->ModelName();
+  settings.state_abi = "glm53-flash-rocm-session-v1";
+  settings.max_context = max_context;
+  settings.vocab_size = model->VocabSize();
+  settings.prefill_chunk = std::max<std::uint32_t>(1, model->PrefillCapacity());
+  settings.max_snapshot_bytes =
+      model->SessionBytes(SessionMode::kAutoregressive, max_context);
+  settings.compatibility_identity = std::vector<std::uint8_t>(
+      settings.state_abi.begin(), settings.state_abi.end());
+  settings.make_session = [model, max_context] {
+    return std::make_unique<GlmSession>(model, max_context);
+  };
+  settings.tokenize = [tokenizer](std::string_view text) {
+    const auto tokens = tokenizer->Encode(text);
+    return std::vector<ext::TextRunnerToken>(tokens.begin(), tokens.end());
+  };
+  settings.decode = [tokenizer](
+                        std::span<const ext::TextRunnerToken> tokens) {
+    return tokenizer->Decode(std::span<const tokenization::TokenId>(
+        tokens.data(), tokens.size()));
+  };
+  settings.render = [tokenizer](const ext::ChatRequest& request)
+      -> std::optional<std::vector<ext::TextRunnerToken>> {
+    const auto text =
+        RenderChat(request.messages, request.tools,
+                   RenderOptionsFor(request.reasoning));
+    const auto tokens = tokenizer->Encode(text);
+    return std::vector<ext::TextRunnerToken>(tokens.begin(), tokens.end());
+  };
+  settings.is_stop = [model](ext::TextRunnerToken token) {
+    return model->IsStopToken(static_cast<std::int32_t>(token));
+  };
+  sampling::TextSamplingValues values;
+  values.temperature = 1.0F;
+  values.top_k = 20;
+  values.top_p = 0.95F;
+  settings.sampling_defaults =
+      sampling::TextSamplingDefaults{values, values, values};
+
+  return std::make_shared<qwen4exp_legacy::LegacyTextRunner>(
+      std::move(settings));
+}
+
+}  // namespace
+}  // namespace gufo::models::glm53_flash
 
 void glm53_flash_provider_register(gufo::ext::Registry& registry) {
   registry.AddProvider(
       gufo::ext::generated::extension_glm53_flash::kProvider_glm53_flash);
+  registry.AddTextProvider({
+      .id = "glm53-flash",
+      .create = &gufo::models::glm53_flash::CreateRunner,
+  });
 }
