@@ -8,12 +8,19 @@
 namespace gufo::models::inkling {
 
 bool ProbeInklingGguf(const core::GgufReader& reader, std::string* reason) {
-  // The looped layout is Inkling 2's upstream extension; this engine claims
-  // only the plain architecture so the two never probe the same artifact.
+  // The fixed looped layout is Inkling 2's upstream extension; this engine
+  // claims the plain architecture and varying-pass loop artifacts, which the
+  // upstream extension refuses, so the two never probe the same artifact.
   const auto architecture = reader.GetMetadataString("general.architecture");
-  if (architecture != std::optional<std::string_view>{"inkling2"}) {
+  const bool plain =
+      architecture == std::optional<std::string_view>{"inkling2"};
+  const bool varying_loop =
+      architecture == std::optional<std::string_view>{"inkling2_loop"} &&
+      reader.GetMetadataBool(std::string(*architecture) + ".loop.varying")
+          .value_or(false);
+  if (!plain && !varying_loop) {
     if (reason != nullptr) {
-      *reason = "artifact is not inkling2";
+      *reason = "artifact is not a supported inkling2 layout";
     }
     return false;
   }

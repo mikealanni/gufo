@@ -46,3 +46,21 @@ if(TARGET gufo_ling32_hip)
   target_compile_options(gufo_ling32_hip PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O2;${GUFO_CLANG_OPTION}-fno-finite-math-only;-Wno-unused-command-line-argument>)
 endif()
+
+gufo_extension_target(
+  NAME gufo_ling32_probe
+  SOURCES
+    probe_main.cpp
+  LINK_LIBRARIES
+    gufo_ling32
+)
+
+gufo_extension_target(
+  NAME gufo_ling32_gpu_check
+  SOURCES
+    gpu_check.cpp
+  LINK_LIBRARIES
+    gufo_ling32_hip
+    gufo_qwen_text
+    hip::host
+)

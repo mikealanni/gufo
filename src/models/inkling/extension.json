@@ -56,6 +56,19 @@
       "requires": [
         "hip"
       ]
+    },
+    "gufo_inkling_ref_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_gpu_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "production_paths": {

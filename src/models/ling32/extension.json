@@ -37,6 +37,19 @@
       "requires": [
         "hip"
       ]
+    },
+    "gufo_ling32_probe": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_ling32_gpu_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "production_paths": {

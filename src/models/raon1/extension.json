@@ -56,6 +56,19 @@
       "requires": [
         "hip"
       ]
+    },
+    "gufo_raon1_ref_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_raon1_gpu_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
     }
   },
   "production_paths": {

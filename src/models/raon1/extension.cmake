@@ -44,3 +44,20 @@ if(TARGET gufo_raon1_hip)
   target_compile_options(gufo_raon1_hip PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
 endif()
+
+gufo_extension_target(
+  NAME gufo_raon1_ref_check
+  SOURCES
+    reference_check.cpp
+  LINK_LIBRARIES
+    gufo_raon1
+)
+
+gufo_extension_target(
+  NAME gufo_raon1_gpu_check
+  SOURCES
+    gpu_check.cpp
+  LINK_LIBRARIES
+    gufo_raon1_hip
+    hip::host
+)

@@ -50,3 +50,21 @@ if(TARGET gufo_inkling_hip)
   target_compile_options(gufo_inkling_hip PRIVATE
     $<$<COMPILE_LANGUAGE:HIP>:${GUFO_CLANG_OPTION}-O3;-Wno-unused-command-line-argument>)
 endif()
+
+gufo_extension_target(
+  NAME gufo_inkling_ref_check
+  SOURCES
+    reference_check.cpp
+  LINK_LIBRARIES
+    gufo_inkling
+)
+
+gufo_extension_target(
+  NAME gufo_inkling_gpu_check
+  SOURCES
+    gpu_check.cpp
+  LINK_LIBRARIES
+    gufo_inkling_hip
+    gufo_qwen_text
+    hip::host
+)
