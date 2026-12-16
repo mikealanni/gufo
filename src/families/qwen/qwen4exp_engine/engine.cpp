@@ -17,6 +17,8 @@
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_all_reduce.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_communicator.hpp"
 #include "src/families/qwen/qwen4exp_engine/distributed/tp_partition.hpp"
+#include "src/families/qwen/qwen4exp_engine/engine_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/engine_loom.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/device_model.hpp"
@@ -62,40 +64,6 @@ void AssignError(std::string* error_msg, std::string_view message) {
   if (error_msg != nullptr) {
     *error_msg = message;
   }
-}
-
-constexpr std::array<char, 8> kSessionSnapshotMagic{'Q', 'F', 'N', 'S',
-                                                    'E', 'S', 'S', '1'};
-
-/// A snapshot under a request adapter selection: its digest follows the
-/// header.
-constexpr std::array<char, 8> kLoraSnapshotMagic{'Q', 'F', 'N', 'L',
-                                                 'O', 'R', 'A', '1'};
-
-/// Host-side session fields ahead of the executor payload: the token
-/// history and the logits of the last token.
-struct SessionSnapshotHeader {
-  std::array<char, 8> magic;
-  std::uint32_t version;
-  std::uint32_t vocab_size;
-  std::uint32_t token_count;
-  std::uint32_t hidden_rows;
-  std::uint64_t executor_bytes;
-  MtpLengthState draft_policy;
-  std::uint32_t image_identity_bytes;
-  std::uint32_t policy_concurrency;
-  /// Dynamic YaRN factor the saved keys are rotated with (1: native).
-  float yarn_factor{1.0F};
-  speculative::PromptLookup<>::State lookup;
-};
-static_assert(std::is_trivially_copyable_v<SessionSnapshotHeader>);
-
-std::uint64_t SessionSnapshotHostBytes(std::uint32_t token_count,
-                                       std::uint32_t vocab_size,
-                                       std::size_t image_bytes) {
-  return sizeof(SessionSnapshotHeader) + image_bytes +
-         std::uint64_t{token_count} * sizeof(std::int32_t) +
-         std::uint64_t{vocab_size} * sizeof(float);
 }
 
 /// The request's grammar for FitDflash2Block.
@@ -261,6 +229,12 @@ std::shared_ptr<Model> Model::Load(
     if (!partition)
       return nullptr;
   }
+  SetLoomDraft(!options.mtp_model_path.empty() ||
+               !options.dflash_model_path.empty());
+  if (LoomShareEnabled()) {
+    WarmLoomSidecar();
+    ShareLoomWeights();
+  }
   m->device_ = rocm::DeviceModel::Upload(*m->weights_, m->mtp_weights_.get(),
                                          *m->source_, error_msg, dflash,
                                          partition ? &*partition : nullptr);
@@ -403,6 +377,7 @@ std::shared_ptr<Model> Model::Load(
   if (!m->executor_) {
     return nullptr;
   }
+  WarmLoomSidecar();
   return m;
 }
 
@@ -1153,6 +1128,20 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
                               ? std::size_t{exec.pass_rows()}
                               : model_->PassChunk();
     std::size_t n = std::min<std::size_t>(capacity, remaining);
+    // The two-bank path wants equal banks (a multiple of 8192 tokens; 8192 +
+    // 4096 is slower than one bank). Feed that multiple now and the remainder
+    // as its own chunk, unless a checkpoint boundary sits in this chunk.
+    if (prefill && n > 8192 && n % 8192 != 0) {
+      const std::size_t rounded = n / 8192 * 8192;
+      bool boundary_inside = false;
+      for (std::size_t i = 0; i < boundaries.size(); ++i)
+        if (boundaries[i] > tokens_.size() &&
+            boundaries[i] <= tokens_.size() + rounded)
+          boundary_inside = true;
+      if (!boundary_inside &&
+          exec.CanForwardPair(*session_, rounded, 1, nullptr, nullptr))
+        n = rounded;
+    }
     // A following pass starts on a selection block (WmmaCausalAttention).
     if (const auto end = tokens_.size() + n;
         prefill && off + n < tokens.size() && end % ratio != 0 &&
@@ -1242,9 +1231,19 @@ bool Session::Feed(std::span<const std::int32_t> tokens, std::string* error_msg,
         rest.size()));
     if (D2Enabled())
       exec.ClearDflashFeatures(prefill);
-    if (!exec.Forward(*session_, chunk_rows, 1, logits_.data(), mode, error_msg,
-                      views, next)) {
-      return false;
+    bool used_pair = false;
+    if (prefill && views.empty() && !D2Enabled()) {
+      std::uint32_t nA = 0;
+      std::uint32_t nB = 0;
+      if (exec.CanForwardPair(*session_, n, 1, &nA, &nB) &&
+          exec.ForwardPair(*session_, chunk_rows, 1, logits_.data(), error_msg))
+        used_pair = true;
+    }
+    if (!used_pair) {
+      if (!exec.Forward(*session_, chunk_rows, 1, logits_.data(), mode,
+                        error_msg, views, next)) {
+        return false;
+      }
     }
     for (auto* view : views)
       D2CheckpointWindow(*view, tokens_.size());
@@ -1406,9 +1405,15 @@ bool Session::SyncImpl(
     Reset();
     common = 0;
   }
+  bool loom_tail = false;
+  if (LoomPrefill(prompt, common, &loom_tail))
+    return true;
   valid_ = false;
-  const bool ok = Feed(prompt.subspan(common), error_msg, true, boundaries,
-                       checkpoints, capture_ms, next, capture);
+  const bool decode_tail =
+      loom_tail &&
+      prompt.size() - common <= model_->executor_->max_speculative();
+  const bool ok = Feed(prompt.subspan(common), error_msg, !decode_tail,
+                       boundaries, checkpoints, capture_ms, next, capture);
   valid_ = ok;
   return ok;
 }

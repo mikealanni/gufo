@@ -480,6 +480,19 @@ public:
                                      std::string* error_msg = nullptr);
   [[nodiscard]] bool RestoreSnapshot(std::span<const std::uint8_t> payload,
                                      std::string* error_msg = nullptr);
+  /// Replaces this session's context with the state a Loom prefill exported
+  /// for `tokens` (a whole number of 64-token pages).
+  [[nodiscard]] bool ImportLoomImage(std::span<const std::uint8_t> image,
+                                     std::span<const std::int32_t> tokens,
+                                     std::string* error_msg = nullptr,
+                                     bool* has_logits = nullptr);
+  /// Whether the Loom prefill sidecar is configured.
+  [[nodiscard]] static bool LoomConfigured();
+  [[nodiscard]] static std::size_t LoomWholePromptTokens();
+  [[nodiscard]] bool LoomContinues(std::span<const std::int32_t> prompt) const;
+  static void ReleaseLoomImage();
+  /// Routes long prompts through the Loom sidecar (default) or the engine.
+  static void SetLoomRouting(bool enabled);
 
 private:
   friend class Model;
@@ -487,6 +500,13 @@ private:
   friend struct LoraTestAccess;
   Session(std::shared_ptr<Model> model, std::unique_ptr<rocm::Session> session);
   void ResetImpl(bool reuse_scratch);
+  std::vector<std::uint8_t> loom_payload_;
+  bool loom_import_committed_{false};
+  /// Runs the sidecar prefill when one can serve this prompt; advances
+  /// `common` past an imported prefix and returns whether the session
+  /// already holds the whole prompt.
+  [[nodiscard]] bool LoomPrefill(std::span<const std::int32_t> prompt,
+                                 std::size_t& common, bool* loom_tail);
 
   /// Receives the index of a boundary and its in-pass checkpoint view, or
   /// null when the live session is at the boundary.
