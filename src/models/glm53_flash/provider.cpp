@@ -41,7 +41,12 @@ public:
 
   bool Append(std::span<const std::int32_t> tokens,
               std::string* error) override {
-    return session_->Sync(tokens, error);
+    for (const std::int32_t token : tokens) {
+      if (!session_->Evaluate(token, error)) {
+        return false;
+      }
+    }
+    return true;
   }
   bool Prefill(std::span<const std::int32_t> prompt, std::size_t offset,
                std::size_t count, std::string* error) override {
@@ -82,6 +87,8 @@ public:
                        std::string* error) override {
     return session_->RestoreSnapshot(payload, error);
   }
+
+  void ResetDraftPolicy() { session_->ResetDraftPolicy(); }
 
   std::optional<ext::TextDecodeStep> DecodeStep(std::size_t max_tokens,
                                                 sampling::SamplerState& sampler,
@@ -176,6 +183,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
           model_options.max_draft_tokens);
   settings.make_session = [model, session_mode, max_context] {
     return std::make_unique<GlmSession>(model, session_mode, max_context);
+  };
+  settings.prepare_prefix_reuse = [](qwen4exp_legacy::LegacySession& session,
+                                     std::span<const ext::TextRunnerToken>) {
+    static_cast<GlmSession&>(session).ResetDraftPolicy();
   };
   settings.tokenize = [tokenizer](std::string_view text) {
     const auto tokens = tokenizer->Encode(text);

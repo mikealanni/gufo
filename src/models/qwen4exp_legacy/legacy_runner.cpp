@@ -494,6 +494,15 @@ void LegacyTextRunner::ReconcileComponentState(ext::TextRunnerState& state,
   }
 }
 
+void LegacyTextRunner::PreparePrefixReuse(
+    ext::TextRunnerState& state,
+    std::span<const ext::TextRunnerToken> prefix) const {
+  if (settings_.prepare_prefix_reuse) {
+    settings_.prepare_prefix_reuse(dynamic_cast<State&>(state).slot().session(),
+                                   prefix);
+  }
+}
+
 ext::TextPrefillStep LegacyTextRunner::Prefill(
     ext::TextRunnerState& state, std::span<const ext::TextRunnerToken> prompt,
     std::size_t offset, std::size_t max_input_tokens) const {

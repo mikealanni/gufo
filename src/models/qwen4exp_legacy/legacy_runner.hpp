@@ -68,6 +68,9 @@ struct LegacyRunnerSettings {
       const ext::ChatRequest&)>
       render;
   std::function<bool(ext::TextRunnerToken)> is_stop;
+  /// Reconciles model-private draft bookkeeping with a reused prefix.
+  std::function<void(LegacySession&, std::span<const ext::TextRunnerToken>)>
+      prepare_prefix_reuse;
   /// Registered tool dialect this runner selects; empty keeps the built-in
   /// identity of ToolFormat().
   std::string tool_dialect_id;
@@ -124,6 +127,9 @@ public:
   void ReconcileComponentState(ext::TextRunnerState& state,
                                std::size_t position) const override;
 
+  void PreparePrefixReuse(
+      ext::TextRunnerState& state,
+      std::span<const ext::TextRunnerToken> prefix) const override;
   [[nodiscard]] ext::TextPrefillStep Prefill(
       ext::TextRunnerState& state, std::span<const ext::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
