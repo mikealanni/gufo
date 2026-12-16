@@ -17,13 +17,13 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
-#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/flint/chat_template.hpp"
 #include "src/models/flint/gpu/engine.hpp"
 #include "src/models/flint/runtime/config.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
+#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
+#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 
 namespace gufo::models::flint {
 namespace {
@@ -90,7 +90,7 @@ public:
                bool use_draft)
       : model_(std::move(model)),
         tokenizer_(std::move(tokenizer)),
-        session_(model_->CreateSession(max_context)),
+        session_(model_->CreateSession(max_context + Session::kMaxVerifyRows)),
         max_context_(max_context),
         max_draft_tokens_(max_draft_tokens),
         use_draft_(use_draft) {
@@ -346,6 +346,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.vocab_size = config.vocab_size;
   settings.prefill_chunk = 8192;
   settings.max_snapshot_bytes = model->SnapshotBytes(max_context);
+  settings.multi_token_decode = drafting;
+  settings.final_token_advance_required = false;
   settings.per_request_state_bytes =
       model->SessionBytes(max_context) + settings.max_snapshot_bytes;
   settings.compatibility_identity =

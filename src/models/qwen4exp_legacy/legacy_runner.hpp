@@ -56,6 +56,10 @@ struct LegacyRunnerSettings {
   std::size_t max_snapshot_bytes{0};
   /// Worst-case device state of one request (session plus snapshot scratch).
   std::size_t per_request_state_bytes{0};
+  /// DecodeStep may verify several draft tokens in one call.
+  bool multi_token_decode{false};
+  /// The host advances the last selected token after DecodeStep.
+  bool final_token_advance_required{true};
   std::vector<std::uint8_t> compatibility_identity;
   std::function<std::unique_ptr<LegacySession>()> make_session;
   std::function<std::vector<ext::TextRunnerToken>(std::string_view)> tokenize;

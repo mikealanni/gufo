@@ -162,6 +162,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   const auto session_mode =
       drafting ? SessionMode::kSpeculative : SessionMode::kAutoregressive;
   settings.max_snapshot_bytes = model->SessionBytes(session_mode, max_context);
+  settings.multi_token_decode = drafting;
+  settings.final_token_advance_required = false;
   settings.per_request_state_bytes =
       settings.max_snapshot_bytes + settings.max_snapshot_bytes / 2;
   settings.compatibility_identity =

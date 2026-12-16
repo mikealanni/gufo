@@ -370,8 +370,10 @@ ext::TextRunnerDescriptor LegacyTextRunner::Descriptor() const {
       .capabilities =
           ext::TextRunnerCapabilities{
               .incremental_prefill = true,
-              .final_token_advance_required = true,
+              .final_token_advance_required =
+                  settings_.final_token_advance_required,
               .incremental_text_is_exact = true,
+              .multi_token_decode = settings_.multi_token_decode,
               .prefix_reuse = snapshots,
               .partial_prefill_retention = true,
           },

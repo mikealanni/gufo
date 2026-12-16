@@ -10,11 +10,11 @@
 #include <utility>
 #include <vector>
 
-#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/laguna/chat_template.hpp"
 #include "src/models/laguna/gpu/engine.hpp"
 #include "src/models/laguna/runtime/config.hpp"
+#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
 
 namespace gufo::models::laguna {
 namespace {
@@ -25,7 +25,7 @@ using gpu::Session;
 class LagunaSession final : public qwen4exp_legacy::LegacySession {
 public:
   LagunaSession(std::shared_ptr<Model> model, std::uint32_t max_context)
-      : session_(model->CreateSession(max_context)) {
+      : session_(model->CreateSession(max_context + Session::kMaxVerifyRows)) {
     if (session_ == nullptr) {
       throw std::runtime_error("failed to create a Laguna session");
     }
@@ -113,6 +113,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.vocab_size = config.vocab_size;
   settings.prefill_chunk = 4096;
   settings.max_snapshot_bytes = 0;
+  settings.final_token_advance_required = false;
   settings.compatibility_identity =
       qwen4exp_legacy::LegacyCompatibilityIdentity(
           settings.state_abi, max_context,
