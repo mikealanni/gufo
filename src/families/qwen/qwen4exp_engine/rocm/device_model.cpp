@@ -1970,7 +1970,13 @@ void DeviceModel::SetNpu(std::unique_ptr<NpuGemm> npu) {
 
 #ifdef GUFO_NPU
 const void* UntiledForNpu(const DeviceTensor& t, std::vector<void*>& temps);
-bool WholeNpuEnabled();
+bool WholeNpuEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_NPU_WHOLE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
 
 std::unique_ptr<NpuGemm> CreateNpu(const Config& config, DeviceModel* m) {
   // Wake the NPU before any heavy GPU work starts: resuming it re-initializes
