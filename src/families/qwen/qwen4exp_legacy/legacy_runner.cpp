@@ -396,7 +396,9 @@ ext::TextRunnerResourceClaim LegacyTextRunner::ResourceClaim() const {
   const bool snapshots = settings_.max_snapshot_bytes != 0;
   ext::TextRunnerResourceClaim claim;
   claim.state_capacity_bytes = capacity;
-  claim.per_request_state_bytes = settings_.max_snapshot_bytes;
+  claim.per_request_state_bytes = settings_.per_request_state_bytes != 0
+                                      ? settings_.per_request_state_bytes
+                                      : settings_.max_snapshot_bytes;
   claim.temporary_scratch_bytes = 0;
   if (snapshots) {
     claim.retained_snapshot_capacity_bytes = ext::HostSnapshotBudgetBytes();

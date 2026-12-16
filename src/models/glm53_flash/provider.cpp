@@ -158,6 +158,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.prefill_chunk = std::max<std::uint32_t>(1, model->PrefillCapacity());
   settings.max_snapshot_bytes =
       model->SessionBytes(SessionMode::kAutoregressive, max_context);
+  settings.per_request_state_bytes =
+      settings.max_snapshot_bytes + settings.max_snapshot_bytes / 2;
   settings.compatibility_identity =
       qwen4exp_legacy::LegacyCompatibilityIdentity(
           settings.state_abi, max_context,

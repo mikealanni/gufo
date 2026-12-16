@@ -346,6 +346,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.vocab_size = config.vocab_size;
   settings.prefill_chunk = 8192;
   settings.max_snapshot_bytes = model->SnapshotBytes(max_context);
+  settings.per_request_state_bytes =
+      model->SessionBytes(max_context) + settings.max_snapshot_bytes;
   settings.compatibility_identity =
       qwen4exp_legacy::LegacyCompatibilityIdentity(
           settings.state_abi, max_context,

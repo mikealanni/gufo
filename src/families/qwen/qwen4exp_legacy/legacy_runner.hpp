@@ -54,6 +54,8 @@ struct LegacyRunnerSettings {
   std::size_t prefill_chunk{8192};
   /// Upper bound of one session snapshot; zero disables continuation.
   std::size_t max_snapshot_bytes{0};
+  /// Worst-case device state of one request (session plus snapshot scratch).
+  std::size_t per_request_state_bytes{0};
   std::vector<std::uint8_t> compatibility_identity;
   std::function<std::unique_ptr<LegacySession>()> make_session;
   std::function<std::vector<ext::TextRunnerToken>(std::string_view)> tokenize;
