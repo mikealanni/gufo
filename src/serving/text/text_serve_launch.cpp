@@ -657,6 +657,12 @@ std::optional<ServeResult> LaunchTextServer(ServeLaunchContext& context,
       config.max_tokens < 0 ? 0 : static_cast<std::size_t>(config.max_tokens),
       config.sampling, config.sampling_supplied);
   backend->set_reasoning_defaults(*reasoning_defaults);
+  backend->set_jev_gate_enabled(config.jev_gate == "on" ||
+                                config.jev_gate == "agent");
+  backend->set_jev_gate_agent_enabled(config.jev_gate == "agent");
+  backend->set_jev_pre_enabled(config.jev_pre == "on");
+  backend->set_jev_finish_enabled(config.jev_finish == "on");
+  backend->set_jev_goal_enabled(config.jev_goal == "on");
   const auto effective_sampling =
       backend->sampling_defaults().Resolve(reasoning_defaults->enabled);
   ChatRequest default_request;

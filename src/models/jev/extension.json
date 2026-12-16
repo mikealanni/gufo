@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "name": "jev",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "kind": "library",
+  "depends": [
+    "lfm3",
+    "d1"
+  ],
+  "platforms": [
+    "linux"
+  ],
+  "targets": {
+    "gufo_jev": {
+      "requires": []
+    }
+  }
+}

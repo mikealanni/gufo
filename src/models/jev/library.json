@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "name": "jev",
+  "target": "gufo_jev",
+  "kind": "static",
+  "purpose": "jev serving rules (reasoning gate, finish detector, goal tracker) and the resident yes/no judge loader over lfm3/d1 decision models.",
+  "consumers": [],
+  "checks": []
+}

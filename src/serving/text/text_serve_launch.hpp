@@ -33,6 +33,12 @@ struct TextServeConfig {
   std::string reasoning_effort = "auto";
   std::string preserve_thinking = "auto";
   std::int64_t reasoning_budget = -1;
+  /// `--jev-gate`: on, off or agent. `--jev-pre`, `--jev-finish` and
+  /// `--jev-goal`: on or off. Checked by the command line.
+  std::string jev_gate = "on";
+  std::string jev_pre = "off";
+  std::string jev_finish = "off";
+  std::string jev_goal = "off";
   /// `--speculative`; empty when not given.
   std::string speculative_backend;
   std::string dflash_model_path;

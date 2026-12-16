@@ -33,12 +33,20 @@
 #include "src/serving/text/tp_executor.hpp"
 #include "src/serving/text/tp_serve.hpp"
 #endif
+#if defined(GUFO_HAS_JEV)
+#include "src/models/jev/jev_judge.hpp"
+#endif
 
 namespace gufo::server {
 
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+// The Flash-Next state ABI the jev reasoning pre-gate was tuned for; other
+// models keep their own reasoning controls and the gate stays out.
+constexpr std::string_view kQwenFlashNextStateAbi =
+    "qwen38-flash-next-rocm-session-v1";
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
@@ -208,6 +216,36 @@ struct InferenceBackend::Impl {
     std::size_t tp_max_requests{0};
 #endif
   };
+
+  // Written once during startup, before the first request is admitted.
+  bool jev_gate_option{false};
+  bool jev_gate_agent_option{false};
+  bool jev_pre_option{false};
+  bool jev_finish_option{false};
+  bool jev_goal_option{false};
+#if defined(GUFO_HAS_JEV)
+  std::unique_ptr<models::jev::JevJudge> jev_judge;
+  std::mutex jev_mutex;
+
+  /// Lazily loads the resident yes/no judge: the machine's guard when
+  /// GUFO_JEV_PORT names one, else the local d1 decision model over the FP32
+  /// host decision oracle. Null when no judge can be loaded; the pre-route
+  /// then stays silent and the main model answers.
+  models::jev::JevJudge* EnsureJevJudge() {
+    std::lock_guard<std::mutex> lock(jev_mutex);
+    if (jev_judge != nullptr)
+      return jev_judge.get();
+    std::string error;
+    std::string note;
+    jev_judge = models::jev::JevJudge::Create(&error, &note);
+    if (!jev_judge) {
+      Logger::Warn("jev", "event=judge_unavailable reason=" + error);
+      return nullptr;
+    }
+    Logger::Info("jev", "event=judge_loaded " + note);
+    return jev_judge.get();
+  }
+#endif
 
 #if defined(GUFO_HAS_TP2)
   /// One TP2 request on rank 0, from the command that opens it on rank 1 to
@@ -1170,6 +1208,49 @@ ReasoningOptions InferenceBackend::reasoning_defaults() const {
   return state != nullptr ? state->reasoning_defaults : ReasoningOptions{};
 }
 
+bool InferenceBackend::jev_gate_enabled() const {
+  if (!impl_->jev_gate_option) {
+    return false;
+  }
+  const auto state = impl_->Snapshot();
+  return state != nullptr &&
+         state->scheduler->runner().Descriptor().state_abi ==
+             kQwenFlashNextStateAbi;
+}
+
+bool InferenceBackend::jev_gate_agent_enabled() const {
+  if (!impl_->jev_gate_agent_option) {
+    return false;
+  }
+  const auto state = impl_->Snapshot();
+  return state != nullptr &&
+         state->scheduler->runner().Descriptor().state_abi ==
+             kQwenFlashNextStateAbi;
+}
+
+bool InferenceBackend::jev_finish_enabled() const {
+  return impl_->jev_finish_option;
+}
+
+bool InferenceBackend::jev_goal_enabled() const {
+  return impl_->jev_goal_option;
+}
+
+std::optional<std::pair<float, float>> InferenceBackend::JevPreAnswer(
+    std::string_view question, std::string_view context) const {
+  if (!impl_->jev_pre_option)
+    return std::nullopt;
+#if defined(GUFO_HAS_JEV)
+  auto* judge = impl_->EnsureJevJudge();
+  if (judge == nullptr)
+    return std::nullopt;
+  const auto verdict = judge->Answer(question, context);
+  return std::pair{verdict.yes, verdict.no};
+#else
+  return std::nullopt;
+#endif
+}
+
 InferenceBackend::InitialOutputState InferenceBackend::initial_output_state(
     const ChatRequest& request) const {
   const auto state = impl_->Snapshot();
@@ -1240,6 +1321,26 @@ void InferenceBackend::set_reasoning_defaults(
   auto updated = std::make_shared<Impl::State>(*impl_->state);
   updated->reasoning_defaults = reasoning;
   impl_->state = std::move(updated);
+}
+
+void InferenceBackend::set_jev_gate_enabled(bool enabled) {
+  impl_->jev_gate_option = enabled;
+}
+
+void InferenceBackend::set_jev_gate_agent_enabled(bool enabled) {
+  impl_->jev_gate_agent_option = enabled;
+}
+
+void InferenceBackend::set_jev_pre_enabled(bool enabled) {
+  impl_->jev_pre_option = enabled;
+}
+
+void InferenceBackend::set_jev_finish_enabled(bool enabled) {
+  impl_->jev_finish_option = enabled;
+}
+
+void InferenceBackend::set_jev_goal_enabled(bool enabled) {
+  impl_->jev_goal_option = enabled;
 }
 
 InferenceBackend::Result InferenceBackend::complete(

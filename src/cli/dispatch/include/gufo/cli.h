@@ -247,6 +247,12 @@ typedef struct GufoCliServeLlm {
   GufoCliString reasoning_effort;
   GufoCliString preserve_thinking;
   GufoCliSigned reasoning_budget;
+  /* --jev-gate, already checked: on, off or agent. */
+  GufoCliString jev_gate;
+  /* --jev-pre, --jev-finish and --jev-goal, already checked: on or off. */
+  GufoCliString jev_pre;
+  GufoCliString jev_finish;
+  GufoCliString jev_goal;
   GufoCliBytes speculative_backend;
   GufoCliBytes dflash_model_path;
   GufoCliBytes dspark_model_path;
