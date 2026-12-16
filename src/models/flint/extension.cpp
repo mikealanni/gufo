@@ -65,10 +65,22 @@ void ScanFlintToolCalls(std::string_view text,
 }  // namespace
 
 void flint_register(gufo::ext::Registry&) {
-  gufo::ext::RegisterToolDialect(
-      {.format = gufo::sampling::JsonConstraint::ToolFormat::kQwen,
-       .markers = {gufo::models::flint::kToolCallOpen},
-       .closers = {gufo::models::flint::kToolCallClose},
-       .scan_tool_calls = &ScanFlintToolCalls,
-       .id = "flint"});
+  gufo::ext::ToolDialect dialect;
+  dialect.markers = {gufo::models::flint::kToolCallOpen};
+  dialect.closers = {gufo::models::flint::kToolCallClose};
+  dialect.scan_tool_calls = &ScanFlintToolCalls;
+  dialect.id = "flint";
+  dialect.syntax = gufo::sampling::JsonConstraint::ToolSyntax{
+      .open = "<tool_call>",
+      .close = "</tool_call>",
+      .name_delimiters = "<",
+      .tagged =
+          gufo::sampling::JsonConstraint::TaggedArguments{
+              .parameter_open = "<arg_key>",
+              .raw_value_open = "</arg_key><arg_value>",
+              .typed_value_open = "</arg_key><arg_value>",
+              .value_close = "</arg_value>",
+          },
+  };
+  gufo::ext::RegisterToolDialect(std::move(dialect));
 }
