@@ -5,7 +5,6 @@
 // (RoutedGatedF16Gemm). Private to that unit, like kernels_common.hip.hpp.
 
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels_common.hip.hpp"
-
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
@@ -243,7 +242,6 @@ __launch_bounds__(256) __global__
     }
   }
 }
-
 }  // namespace
 }  // namespace gufo::models::qwen4exp::rocm
 

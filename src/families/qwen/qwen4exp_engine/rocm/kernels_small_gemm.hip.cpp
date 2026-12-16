@@ -14,7 +14,6 @@
 // grouped n > 8 passes. They follow the operator formulas in reference.cpp.
 
 namespace gufo::models::qwen4exp::rocm {
-
 namespace {
 
 /// One wave per weight row, kSmallGemmRows rows per block: the row is read
@@ -748,7 +747,6 @@ bool SmallGemmWholeRowsForType(const void* w, const float* x, float* out,
     SmallGemmForType<type>(w, x, out, tokens, m, k, stream);
   return true;
 }
-
 }  // namespace
 
 void SmallGemmGrouped(const void* w, WeightType type, const float* x,
@@ -940,5 +938,4 @@ void SmallGemm(const void* w, WeightType type, const float* x, float* out,
       throw std::logic_error("unsupported small projection format");
   }
 }
-
 }  // namespace gufo::models::qwen4exp::rocm

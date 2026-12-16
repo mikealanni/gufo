@@ -7,27 +7,8 @@
 // and operator formulas in reference.cpp.
 
 namespace gufo::models::qwen4exp::rocm {
-
 namespace {
 
-__device__ float BlockMax(float v, float* shared) {
-#pragma unroll
-  for (int offset = 16; offset > 0; offset >>= 1) {
-    v = fmaxf(v, XorLane(v, offset));
-  }
-  const int lane = threadIdx.x % warpSize;
-  const int warp = threadIdx.x / warpSize;
-  __syncthreads();
-  if (lane == 0) {
-    shared[warp] = v;
-  }
-  __syncthreads();
-  float total = -INFINITY;
-  for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w) {
-    total = fmaxf(total, shared[w]);
-  }
-  return total;
-}
 
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
@@ -557,12 +538,12 @@ __global__ void GatherVerificationCandidatesKernel(
 
 /// Compacts the routed assignments by expert with 16-row padded buckets.
 /// One block: exclusive scan of the padded counts into pad_bounds[0..E].
-__global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
+__global__ void RoutedPadBoundsKernel(std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ pad_bounds,
                                       std::int32_t* __restrict__ cursors,
                                       std::int32_t* __restrict__ rows_token,
                                       std::int32_t* __restrict__ rows_slot,
-                                      std::uint32_t n_experts) {
+                                      std::uint32_t n_experts, bool clear_counts) {
   __shared__ std::int32_t padded[1024];
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     padded[e] = static_cast<std::int32_t>((counts[e] + 15u) / 16u * 16u);
@@ -588,6 +569,11 @@ __global__ void RoutedPadBoundsKernel(const std::uint32_t* __restrict__ counts,
       rows_slot[at] = -1;
     }
   }
+  if (clear_counts) {
+    __syncthreads();
+    for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x)
+      counts[e] = 0;
+  }
 }
 
 /// rows_token[c] / rows_slot[c] for every routed (token, slot); the order
@@ -598,34 +584,45 @@ __global__ void RoutedScatterKernel(const std::int32_t* __restrict__ ids,
                                     std::int32_t* __restrict__ cursors,
                                     std::int32_t* __restrict__ rows_token,
                                     std::int32_t* __restrict__ rows_slot,
-                                    std::uint32_t slots, std::uint32_t k) {
+                                    std::uint32_t slots, std::uint32_t k,
+                                    std::uint32_t n_experts) {
   const std::uint32_t slot = blockIdx.x * blockDim.x + threadIdx.x;
   if (slot >= slots) {
     return;
   }
   const std::int32_t e = ids[slot];
-  if (e < 0) {
+  if (e < 0 || e >= static_cast<std::int32_t>(n_experts)) {
     return;
   }
   const std::int32_t c = pad_bounds[e] + atomicAdd(&cursors[e], 1);
   rows_token[c] = static_cast<std::int32_t>(slot / k);
   rows_slot[c] = static_cast<std::int32_t>(slot);
 }
-
 }  // namespace
+
+void RoutedCompactClearing(const std::int32_t* ids, std::uint32_t* counts,
+                   std::int32_t* pad_bounds, std::int32_t* cursors,
+                   std::int32_t* rows_token, std::int32_t* rows_slot,
+                   std::uint32_t n_tokens, std::uint32_t k,
+                   std::uint32_t n_experts, bool clear_counts,
+                   hipStream_t stream) {
+  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
+  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
+                     counts, pad_bounds, cursors, rows_token, rows_slot,
+                     n_experts, clear_counts);
+  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
+                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
+                     static_cast<std::uint32_t>(slots), k, n_experts);
+}
 
 void RoutedCompact(const std::int32_t* ids, const std::uint32_t* counts,
                    std::int32_t* pad_bounds, std::int32_t* cursors,
                    std::int32_t* rows_token, std::int32_t* rows_slot,
                    std::uint32_t n_tokens, std::uint32_t k,
                    std::uint32_t n_experts, hipStream_t stream) {
-  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
-  hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
-                     counts, pad_bounds, cursors, rows_token, rows_slot,
-                     n_experts);
-  hipLaunchKernelGGL(RoutedScatterKernel, dim3(Blocks(slots)), dim3(kThreads),
-                     0, stream, ids, pad_bounds, cursors, rows_token, rows_slot,
-                     static_cast<std::uint32_t>(slots), k);
+  RoutedCompactClearing(ids, const_cast<std::uint32_t*>(counts), pad_bounds,
+                        cursors, rows_token, rows_slot, n_tokens, k, n_experts,
+                        false, stream);
 }
 
 /// Counters of RouterFusedKernel, zero between launches.
@@ -724,7 +721,6 @@ void RouterTopK(const float* logits, std::uint32_t stride, std::int32_t* ids,
                        0, stream, logits, stride, ids, weights, n_experts, k);
   }
 }
-
 namespace {
 
 template<WeightType type, unsigned tokens>
@@ -765,7 +761,6 @@ void RouterFusedForType(const void* w, const float* x, float* logits,
       throw std::logic_error("fused router requires 1-8 token rows");
   }
 }
-
 }  // namespace
 
 bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
@@ -802,7 +797,6 @@ bool RouterFused(const void* w, WeightType type, const float* x, float* logits,
       return false;
   }
 }
-
 namespace {
 
 /// Counters of RouterBatchKernel, zero between launches.
@@ -914,7 +908,6 @@ void LaunchRouterBatch(const void* w, const float* x, float* logits,
                      weights, n_experts, top_k, tokens,
                      static_cast<RouterBatchState*>(state), groups, order);
 }
-
 }  // namespace
 
 std::size_t RouterBatchStateBytes() {
@@ -1233,6 +1226,18 @@ void MtpTopCandidates(const float* logits, std::uint32_t* ids,
     throw std::invalid_argument("invalid MTP candidate scores");
   SelectMtpCandidates<kMtpCandidates>(logits, ids, scratch_ids, scores, vocab,
                                       stream);
+}
+void ExpertCountsReusing(const std::int32_t* ids, std::uint32_t* counts,
+                         std::uint32_t n_tokens, std::uint32_t n_experts,
+                         std::uint32_t k, bool counts_clean,
+                         hipStream_t stream) {
+  if (!counts_clean) {
+    (void)GuardedMemsetAsync(GUFO_SITE, counts, 0,
+                             n_experts * sizeof(std::uint32_t), stream);
+  }
+  const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
+  hipLaunchKernelGGL(ExpertCountsKernel, dim3(Blocks(slots)), dim3(kThreads), 0,
+                     stream, ids, counts, slots);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm

@@ -8,7 +8,6 @@
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
-
 #include <cmath>
 #include <cstdint>
 #include <hipcub/block/block_radix_sort.hpp>
@@ -17,7 +16,6 @@
 
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/kernels.hpp"
-
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
@@ -129,6 +127,103 @@ __device__ __forceinline__ float XorLane(float v, int offset) {
   return __builtin_bit_cast(float, XorLane(__builtin_bit_cast(int, v), offset));
 }
 
+constexpr unsigned kGdnDim = 128;
+
+/// Window geometry of GdnPrefillKernel: four tokens staged per LDS slot,
+/// three windows of loads in flight.
+constexpr int kGdnWindow = 4;
+
+constexpr int kGdnWindowsAhead = 3;
+
+constexpr int kGdnRows = 2;  // state rows per lane
+
+constexpr unsigned kGdnLanes = 4;
+
+__device__ __forceinline__ float SoftplusF(float x) {
+  return x > 20.0f ? x : log1pf(__expf(x));
+}
+
+// The original vector kernel rounds error*key and then beta*correction for
+// the last element of each lane, fusing the state decay into that result.
+// HIP's FP intrinsics alone still permit reassociation of this three-product
+// expression under fast-math. Keep its actual instruction sequence explicit.
+__device__ __forceinline__ float GdnLastUpdate(float state, float decay,
+                                               float error, float key,
+                                               float beta) {
+  float value;
+  asm volatile(
+      "v_mul_f32 %0, %1, %2\n\t"
+      "v_mul_f32 %0, %0, %3\n\t"
+      "v_fma_f32 %0, %4, %5, %0"
+      : "=&v"(value)
+      : "v"(error), "v"(key), "v"(beta), "v"(state), "v"(decay));
+  return value;
+}
+
+constexpr std::uint32_t kSsmConvTokensPerThread = 8;
+
+// Keep indexer queries in F32: narrowing them before ranking can swap blocks
+// at the selection boundary. A thread scores one key, reusing it across all
+// four heads. Preserve the original wave32 F32 accumulation and reduction
+// tree: even tiny changes can exchange blocks at the top-k boundary.
+constexpr std::uint32_t kSelectHeads = 4;
+
+constexpr std::uint32_t kSelectDim = 128;
+
+__device__ float BlockMax(float v, float* shared) {
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    v = fmaxf(v, XorLane(v, offset));
+  }
+  const int lane = threadIdx.x % warpSize;
+  const int warp = threadIdx.x / warpSize;
+  __syncthreads();
+  if (lane == 0) {
+    shared[warp] = v;
+  }
+  __syncthreads();
+  float total = -INFINITY;
+  for (int w = 0; w < static_cast<int>(blockDim.x / warpSize); ++w) {
+    total = fmaxf(total, shared[w]);
+  }
+  return total;
+}
+__device__ __forceinline__ std::uint32_t SpreadHighBits(std::uint32_t bits) {
+  // 0x00204081 = 1 + 2^7 + 2^14 + 2^21: bit b of `bits` lands at 8b, every
+  // cross term falls off the 0x01010101 mask.
+  return (__umul24(bits, 0x00204081U) & 0x01010101U) << 4U;
+}
+constexpr int kNpuTileM = 128;
+constexpr int kNpuTileK = 64;
+constexpr int kNpuTileN = 128;
+constexpr int kNpuTileRowsC = 4 * kNpuTileM;
+
+__host__ __device__ constexpr std::uint32_t NpuPaddedRows(
+    std::uint32_t tokens) {
+  return (tokens + kNpuTileRowsC - 1) / kNpuTileRowsC * kNpuTileRowsC;
+}
+
+/// One value of a 1024-column C stream: token `tl` of its group, column `cc`.
+__device__ inline float NpuStreamValue(const std::uint8_t* stream,
+                                       std::uint32_t tl, std::uint32_t cc) {
+  constexpr std::uint32_t kGroupsPerTile = kNpuTileRowsC * kNpuTileN / 8;
+  constexpr std::uint32_t kTilesN = 1024 / kNpuTileN;
+  const std::uint32_t tile_row = tl / kNpuTileRowsC;
+  const std::uint32_t r = tl % kNpuTileRowsC;
+  const std::uint32_t tile_col = cc / kNpuTileN;
+  const std::uint32_t c = cc % kNpuTileN;
+  const std::uint32_t rib = r & 7;
+  const std::uint32_t br = (r >> 3) & 1;
+  const std::uint32_t sr = r >> 4;
+  const std::uint32_t bc = (c >> 3) & 1;
+  const std::uint32_t sc = c >> 4;
+  const std::uint32_t gi = rib | (bc << 3) | (br << 4) | (sc << 5) | (sr << 8);
+  const std::uint8_t* p =
+      stream +
+      (std::size_t{tile_row * kTilesN + tile_col} * kGroupsPerTile + gi) * 9;
+  return static_cast<float>(static_cast<std::int8_t>(p[1 + (c & 7)])) *
+         (ldexpf(1.0F, static_cast<int>(p[0]) - 127) / 64.0F);
+}
 /// mmq's quantize_q8_1 for element `i` of contiguous rows (row width a
 /// multiple of 32), byte for byte: lane i % 32 of an aligned 32-lane group
 /// holds element i, and all 32 lanes call this together. A producer that
@@ -164,7 +259,7 @@ __device__ __forceinline__ float Bf16ToF32(std::uint16_t h) {
   return __uint_as_float(static_cast<std::uint32_t>(h) << 16);
 }
 
-/// Reads element i of a Q8_0 / F32 / BF16 / F16 row.
+/// Reads element i of a Q8_0 / Q6_K / F32 / BF16 / F16 row.
 __device__ __forceinline__ float RowElement(const void* row, WeightType type,
                                             std::uint32_t i) {
   switch (type) {
@@ -181,6 +276,40 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
           static_cast<const void*>(blk + 2))[i % 32];
       return __half2float(d) * static_cast<float>(q);
     }
+    case WeightType::kIQ4_NL: {
+      constexpr std::int8_t kValues[16] = {-127, -104, -83, -65, -49, -35,
+                                           -22,  -10,  1,   13,  25,  38,
+                                           53,   69,   89,  113};
+      const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 32) * 18;
+      const std::uint32_t j = i % 32;
+      const std::uint8_t byte = blk[2 + (j % 16)];
+      const std::uint8_t nib = j < 16 ? (byte & 15U) : (byte >> 4U);
+      return __half2float(*reinterpret_cast<const __half*>(blk)) *
+             static_cast<float>(kValues[nib]);
+    }
+    case WeightType::kQ6_K: {
+      // block_q6_K: 128 low nibbles, 64 high 2-bit pairs, 16 int8 scales and
+      // a half scale. `half` picks the nibble byte, `segment` the nibble and
+      // the scale pair, `lane` the byte inside both planes.
+      const auto* blk = static_cast<const std::uint8_t*>(row) + (i / 256) * 210;
+      const std::uint32_t half = (i >> 7U) & 1U;
+      const std::uint32_t within = i & 127U;
+      const std::uint32_t segment = within >> 5U;
+      const std::uint32_t lane = within & 31U;
+      const std::uint8_t* ql = blk + (half * 64U);
+      const std::uint8_t nibble =
+          segment < 2U ? static_cast<std::uint8_t>(ql[lane + (segment * 32U)] &
+                                                   15U)
+                       : static_cast<std::uint8_t>(
+                             ql[lane + ((segment - 2U) * 32U)] >> 4U);
+      const std::uint8_t high = static_cast<std::uint8_t>(
+          (blk[128U + (half * 32U) + lane] >> (segment * 2U)) & 3U);
+      const std::int8_t sc = static_cast<std::int8_t>(
+          blk[192U + (half * 8U) + (lane >> 4U) + (segment * 2U)]);
+      const auto quant = static_cast<int>((high << 4U) | nibble) - 32;
+      return __half2float(*reinterpret_cast<const __half*>(blk + 208U)) *
+             static_cast<float>(sc) * static_cast<float>(quant);
+    }
   }
   return 0.0f;
 }
@@ -195,6 +324,10 @@ __device__ __forceinline__ std::size_t RowBytes(WeightType type,
       return static_cast<std::size_t>(k) * 2;
     case WeightType::kQ8_0:
       return static_cast<std::size_t>(k / 32) * 34;
+    case WeightType::kQ6_K:
+      return static_cast<std::size_t>(k / 256) * 210;
+    case WeightType::kIQ4_NL:
+      return static_cast<std::size_t>(k / 32) * 18;
   }
   return 0;
 }
@@ -556,7 +689,6 @@ using v8f = __attribute__((__vector_size__(8 * sizeof(float)))) float;
 __device__ __forceinline__ v8f Wmma(v16h a, v16h b, v8f c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 }
-
 inline unsigned Blocks(std::size_t count) {
   return static_cast<unsigned>((count + kThreads - 1) / kThreads);
 }
@@ -779,7 +911,6 @@ __device__ __forceinline__ uint4 C12Decode8(std::uint32_t m0, std::uint32_t m1,
   return make_uint4(pair(m0, c_lo, 0), pair(m0, c_lo, 2), pair(m1, c_hi, 0),
                     pair(m1, c_hi, 2));
 }
-
 }  // namespace
 }  // namespace gufo::models::qwen4exp::rocm
 

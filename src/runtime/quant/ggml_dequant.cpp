@@ -678,6 +678,14 @@ float Iq1sGrid(std::uint32_t index, int j) noexcept {
 
 }  // namespace
 
+const std::uint32_t* Iq2xxsGridWords() noexcept {
+  return reinterpret_cast<const std::uint32_t*>(kIq2xxsGrid);
+}
+
+const std::uint32_t* Iq2sGridWords() noexcept {
+  return reinterpret_cast<const std::uint32_t*>(kIq2sGrid);
+}
+
 void DequantizeQ4_0(const void* src, float* dst, std::size_t k) {
   const auto* bytes = static_cast<const std::uint8_t*>(src);
   for (std::size_t b = 0; b < k / 32; ++b) {

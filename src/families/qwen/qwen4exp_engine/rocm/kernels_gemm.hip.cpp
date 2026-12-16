@@ -7,7 +7,6 @@
 // reference.cpp.
 
 namespace gufo::models::qwen4exp::rocm {
-
 namespace {
 
 /// [hidden, *]: projections back onto the stream (the shared expert's down).
@@ -391,10 +390,19 @@ constexpr std::size_t kRoutedTileTokens = 16;
 
 template<WeightType kType>
 __device__ __forceinline__ std::size_t RoutedF16RowBytes(std::size_t k) {
-  return kType == WeightType::kQ4_K   ? (k / 256) * sizeof(Q4KBlock)
-         : kType == WeightType::kQ5_K ? (k / 256) * kQ5KBlockBytes
-         : kType == WeightType::kQ5_1 ? (k / 32) * sizeof(Q5_1Block)
-                                      : (k / 32) * sizeof(Q8_0Block);
+  return kType == WeightType::kQ3_K      ? (k / 256) * 110
+         : kType == WeightType::kQ4_K    ? (k / 256) * sizeof(Q4KBlock)
+         : kType == WeightType::kQ5_K    ? (k / 256) * kQ5KBlockBytes
+         : kType == WeightType::kQ6_K    ? (k / 256) * 210
+         : kType == WeightType::kQ5_1    ? (k / 32) * sizeof(Q5_1Block)
+         : kType == WeightType::kIQ4_NL  ? (k / 32) * 18
+         : kType == WeightType::kIQ3_S   ? (k / 256) * 110
+         : kType == WeightType::kIQ2_XXS ? (k / 256) * 66
+         : kType == WeightType::kIQ2_S   ? (k / 256) * 82
+         : kType == WeightType::kIQ4_XS  ? (k / 256) * 136
+         : kType == WeightType::kNVFP4   ? ((k / 2 + k / 16 + 15) / 16) * 16
+         : kType == WeightType::kQ8Rep   ? ((k + k / 16 + 15) / 16) * 16
+                                         : (k / 32) * sizeof(Q8_0Block);
 }
 
 /// Bit `s` of each of the four bytes of `w`, packed into bits 0-3.
@@ -405,11 +413,6 @@ __device__ __forceinline__ std::uint32_t GatherBit(std::uint32_t w, int s) {
 
 /// Four packed 5-bit codes: `nib` holds the 4-bit parts one per byte, `bits`
 /// bits j..j+3 of the Q5_1 high-bit word, spread to bit 4 of each byte.
-__device__ __forceinline__ std::uint32_t SpreadHighBits(std::uint32_t bits) {
-  // 0x00204081 = 1 + 2^7 + 2^14 + 2^21: bit b of `bits` lands at 8b, every
-  // cross term falls off the 0x01010101 mask.
-  return (__umul24(bits, 0x00204081U) & 0x01010101U) << 4U;
-}
 
 template<WeightType kType, int BM, int BN, int BK>
 __launch_bounds__(256) __global__
@@ -1528,7 +1531,6 @@ __launch_bounds__(256) __global__
     }
   }
 }
-
 }  // namespace
 
 /// Tokens [first, batch) of a W8A8 GEMM with W8A8BlockedWmmaGEMMKernel's
@@ -2996,5 +2998,4 @@ bool DenseF16SsmGemm(DenseWeights weights_format, const void* w,
                                    checkpoints, z_stream, z_start);
   });
 }
-
 }  // namespace gufo::models::qwen4exp::rocm

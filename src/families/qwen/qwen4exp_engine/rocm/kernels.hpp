@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include <gufo/ext/sampling.hpp>
 #include <vector>
 
@@ -97,10 +99,19 @@ enum class WeightType : std::uint32_t {
   kF16 = 1,
   kQ5_1 = 7,
   kQ8_0 = 8,
+  kQ3_K = 11,
   kQ4_K = 12,
   kQ5_K = 13,
   kQ6_K = 14,
+  kIQ2_XXS = 16,
+  kIQ4_NL = 20,
+  kIQ3_S = 21,
+  kIQ2_S = 22,
+  kIQ4_XS = 23,
   kBF16 = 30,
+  kNVFP4 = 40,  ///< Inkling repack: [qs: k/2][scales: k/16] rows padded to 16 B
+  kQ8Rep =
+      41,  ///< Inkling repack: [qs: k][fp16 scales: k/32] rows padded to 16 B
 };
 
 /// Byte ranges a decode pass reads soon (weights): PrefetchRanges reads them
@@ -267,7 +278,18 @@ bool SigmoidMulQ8_1(float* x, const float* g, std::size_t count, void* x_q8,
 /// out[t][m] = sum_k W[m][k] * x[t][k] for F32/BF16/F16 weights; meant for
 /// the narrow projections (routers, alpha/beta, indexer, inject) that the
 /// quantized tier does not cover.
-/// Converts `count` floats to BF16 (or F16) for a 16-bit hipBLAS GEMM.
+/// Narrow `count` float activations into a half or bfloat16 buffer.
+/// `capacity` is the destination buffer's element capacity in output units. The
+/// check is permanent rather than an assert: an over-large count reads past the
+/// source and writes past the destination, which faults on the device and
+/// reports nothing useful, so the call site and the offending extents are named
+/// here instead.
+void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
+                       std::size_t capacity, const char* site,
+                       const char* layer, const char* tensor,
+                       std::size_t tokens, std::size_t width,
+                       hipStream_t stream);
+/// Upstream-compatible form: no capacity report, same conversion.
 void NarrowActivations(const float* x, void* out, bool bf16, std::size_t count,
                        hipStream_t stream);
 /// NarrowActivations to F16 for `rows` rows of `cols` floats, storing row r
@@ -507,9 +529,6 @@ bool SmallGemmC12Pair(const C12Weights& a, const C12Weights& b, const float* x,
                       float* out_a, float* out_b, std::uint32_t n_tokens,
                       std::uint32_t m_a, std::uint32_t m_b, std::uint32_t k,
                       hipStream_t stream);
-
-/// F32/BF16/F16 projection in groups of up to eight token rows. Each token
-/// keeps the same accumulation order at every batch width.
 void SmallGemm(const void* w, WeightType type, const float* x, float* out,
                std::uint32_t n_tokens, std::uint32_t m, std::uint32_t k,
                hipStream_t stream);
@@ -643,7 +662,10 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    __half* out_half = nullptr, GdnCheckpoint checkpoint = {},
                    std::uint32_t out_half_stride = 0, void* out_q8_1 = nullptr,
                    hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
-                   GdnAlphaBeta projection = {}, GdnPending pending = {});
+                   GdnAlphaBeta projection = {}, GdnPending pending = {},
+                   const std::uint8_t* const* z_streams = nullptr,
+                   std::uint32_t z_stream_stride = 0, std::uint32_t z_tokens = 0,
+                   std::uint32_t z_gpu_cols = 0);
 
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows that keeps its convolution history
@@ -1103,6 +1125,288 @@ std::uint32_t MtpCandidateWorkspaceSize(std::uint32_t vocab);
 void MtpTopCandidates(const float* logits, std::uint32_t* ids,
                       std::uint32_t* scratch_ids, float* scores,
                       std::uint32_t vocab, hipStream_t stream);
+/// Re-encodes Q6_K elements (a multiple of 256) as block_q8_0 on the device.
+void ConvertQ6KToQ8(const void* src, void* dst, std::size_t n_elements,
+                    hipStream_t stream);
+/// Residual rows between F32 and F16 storage (count = elements, a multiple of
+/// four). The F16 form is used by large wide-prefill chunks; stores saturate.
+void ResidualToHalf(const float* src, __half* dst, std::size_t count,
+                    hipStream_t stream);
+void ResidualToFloat(const __half* src, float* dst, std::size_t count,
+                     hipStream_t stream);
+/// dst[t][d] = mean_s src[t][s][d] over `streams` residual rows, reading F32
+/// or F16 rows. `dst_stride` is the element pitch between output rows.
+void MeanStreams(const void* src, float* dst, std::uint32_t rows,
+                 std::uint32_t hidden, std::uint32_t streams,
+                 std::size_t dst_stride, bool src_half, hipStream_t stream);
+/// flags[0] += NaN, flags[1] += Inf element counts over `count` elements of
+/// F32 or F16 `data`. Debug builds only; caller zeroes flags and syncs.
+void NanScan(const void* data, std::size_t count, bool is_half, int* flags,
+             hipStream_t stream);
+/// flags += count of negative ids over `slots` entries. Debug only.
+void NegIdsCount(const int* ids, std::size_t slots, int* flags,
+                 hipStream_t stream);
+/// out[0] += rows containing NaN, out[1] = min row index with NaN. Debug only.
+void NanRowScan(const float* x, std::size_t rows, std::size_t cols, int* out,
+                hipStream_t stream);
+/// F16 variant of NanRowScan. Debug only.
+void NanRowScanHalf(const void* x, std::size_t rows, std::size_t cols, int* out,
+                    hipStream_t stream);
+/// Locates the first non-finite float: host_out packs the inverted element
+/// index in the high word and its raw bits in the low word. Debug only.
+void FirstBadFloat(const void* data, std::size_t count,
+                   unsigned long long* host_out, hipStream_t stream);
+void FillF32(float* p, float v, std::size_t n, hipStream_t stream);
+/// Collects (up to 16) elements equal to `magic` (host sync; debug only).
+/// host[0] = count, host[1] = filled, host[2+k] = index, host[34+k] = bits.
+bool StaleScan(const float* p, float magic, std::size_t n, unsigned host[50],
+               hipStream_t stream);
+
+/// Q8_0 HC down projection [320,10240], SiLU(x / 4), then F16 output.
+/// Matches the separate operators' rounding. Supports at least 96 tokens.
+/// Weight types the F16 GEMM family can read. Its kernels index weights as
+/// half or float32, so a quantized tensor must never reach one: the bytes are
+/// reinterpreted and the kernel reads far past the end of the buffer.
+constexpr bool HalfGemmable(core::GgmlType type) noexcept {
+  return type == core::GgmlType::kF16 || type == core::GgmlType::kBF16 ||
+         type == core::GgmlType::kQ8_0;
+}
+
+/// Allocation registry. Every device buffer that a GEMM can be handed is
+/// recorded with the name of the tensor or workspace that owns it, so a fault
+/// inside a library kernel can be attributed to a named allocation instead of
+/// a raw pointer. The address arithmetic is deliberately tolerant: a pointer
+/// just past the end of a buffer is still attributed to it.
+struct AllocationRecord {
+  std::string_view name;
+  std::uintptr_t base;
+  std::size_t bytes;
+};
+void RecordAllocation(std::string_view name, const void* base,
+                      std::size_t bytes);
+/// Owner of `p`, with the offset into it and its total size. Null if unknown.
+std::string_view AllocationOwner(const void* p, std::size_t* offset,
+                                 std::size_t* bytes);
+/// Drops the records of a buffer about to be freed. The range is kept as a
+/// tombstone, so a later copy that still names it is reported together with the
+/// site that freed it instead of being silently unattributed.
+void ForgetAllocation(const void* base, const char* free_site = "");
+/// Memcpy nodes baked into a captured graph, with the capture key. Called
+/// right after capture; forgetting them mirrors hipGraphExecDestroy.
+void RecordGraphMemcpyNodes(std::uint64_t key, hipGraph_t graph);
+void ForgetGraphMemcpyNodes(std::uint64_t key);
+
+/// Copy guard: every device copy and fill of this model goes through these.
+/// A registered destination or source whose [offset, offset + bytes) runs past
+/// its owner logs the site, owner, offset, bytes and current token count, then
+/// aborts. Unregistered pointers (host memory, pool scratch) are not checked.
+#define GUFO_GUARD_STR2(x) #x
+#define GUFO_GUARD_STR(x) GUFO_GUARD_STR2(x)
+#define GUFO_SITE __FILE__ ":" GUFO_GUARD_STR(__LINE__)
+void SetGuardTokens(std::size_t tokens);
+/// GUFO_TRIM_COUNT=1: reports and resets the rollback-trim and graph-capture
+/// counters, so the cost of dropping graphs on a free can be attributed.
+void ReportTrimCounters(const char* tag);
+/// hipHostMalloc that records the pinned buffer, so copies to and from host
+/// staging are bounds-checked too.
+template<typename T>
+hipError_t GuardedHostMalloc(const char* site, T** ptr, std::size_t bytes,
+                             unsigned int flags = hipHostMallocDefault) {
+  const hipError_t status = hipHostMalloc(ptr, bytes, flags);
+  if (status == hipSuccess)
+    RecordAllocation(site, *ptr, bytes);
+  return status;
+}
+void CheckDeviceRange(const char* site, const char* role, const void* p,
+                      std::size_t bytes);
+hipError_t GuardedMemcpy(const char* site, void* dst, const void* src,
+                         std::size_t bytes, hipMemcpyKind kind);
+hipError_t GuardedMemcpyAsync(const char* site, void* dst, const void* src,
+                              std::size_t bytes, hipMemcpyKind kind,
+                              hipStream_t stream);
+hipError_t GuardedMemcpy2D(const char* site, void* dst, std::size_t dpitch,
+                           const void* src, std::size_t spitch,
+                           std::size_t width, std::size_t height,
+                           hipMemcpyKind kind);
+hipError_t GuardedMemset(const char* site, void* dst, int value,
+                         std::size_t bytes);
+hipError_t GuardedMemsetAsync(const char* site, void* dst, int value,
+                              std::size_t bytes, hipStream_t stream);
+/// Expands a Q4_K, Q5_K, Q5_1, IQ4_NL, IQ4_XS or IQ3_S matrix of `count`
+/// elements (whole blocks) to F16.
+/// Each value is rounded exactly as the CPU reference computes it in float
+/// (no fused multiply-add), then rounded once to F16. Other types launch
+/// nothing and return false.
+bool DequantizeHalf(const void* w, core::GgmlType type, __half* out,
+                    std::size_t count, hipStream_t stream);
+/// DenseHalfWeightGemm with a launch plan tuned for 1024+ token batches over
+/// F16 weights of 1k-16k rows (2x on K = 2560 and 5120); smaller batches use
+/// DenseHalfWeightGemm unchanged.
+bool DenseHalfWeightGemmWide(const __half* w, const __half* x, float* out,
+                             std::size_t batch, std::size_t m, std::size_t k,
+                             hipStream_t stream);
+/// DenseF16Gemm's tile plan over F16 weight rows [m][k] (a dequantized copy).
+bool DenseHalfWeightGemm(const __half* w, const __half* x, float* out,
+                         std::size_t batch, std::size_t m, std::size_t k,
+                         hipStream_t stream, std::size_t ldx = 0);
+void SsmConvTail(const float* qkvz, const float* conv_w, const float* history,
+                 float* convolved, std::uint32_t n_tokens,
+                 std::uint32_t channels, std::uint32_t stride,
+                 std::uint32_t c_begin, hipStream_t stream);
+/// Re-encodes `blocks` Q8_0 blocks as Q5_1 (24 bytes each) for the decode GEMV.
+/// NPU staging for the block-float GEMM kernel (see kernels.hip.cpp). Buffers
+/// hold 9 bytes per 8 values. Activations: tokens (a multiple of 128) rows of
+/// F16 at pitch ldx, K columns [k_offset, k_offset + k_slice), zero past
+/// k_valid. Weights: Q8_0 rows [row0, row0 + cols) of a K = k_total matrix.
+/// Output: tokens x cols decoded into out (pitch out_pitch) from column col0;
+/// with valid_cols only the first valid_cols columns of the slice are written.
+void NpuEncodeActivations(const __half* x, std::size_t ldx,
+                          std::uint32_t tokens, std::uint32_t k_slice,
+                          std::uint32_t k_offset, std::uint32_t k_valid,
+                          void* dst, hipStream_t stream, bool residual = false);
+void NpuEncodeWeights(const void* q8, std::uint32_t k_total, std::uint32_t row0,
+                      std::uint32_t cols, std::uint32_t k_slice,
+                      std::uint32_t k_offset, std::uint32_t k_valid, void* dst,
+                      hipStream_t stream);
+/// Weights from a quantized GGUF tensor of `type` (a core::GgmlType value) with
+/// rows of k_total elements; otherwise as NpuEncodeWeights.
+void NpuEncodeWeightsQuant(const void* weights, std::uint32_t type,
+                           std::uint32_t k_total, std::uint32_t row0,
+                           std::uint32_t cols, std::uint32_t k_slice,
+                           std::uint32_t k_offset, std::uint32_t k_valid,
+                           void* dst, hipStream_t stream);
+/// res[t][s][hidden] = row tokens[t] of a quantized table (any `type` the NPU
+/// weight encoder decodes), replicated over `streams`.
+void EmbedTokensQuant(const void* table, std::uint32_t type,
+                      const std::int32_t* tokens, float* res,
+                      std::uint32_t n_tokens, std::uint32_t hidden,
+                      std::uint32_t streams, hipStream_t stream);
+/// Dequantizes `rows` rows of k weights (`type` a core::GgmlType value) to F16.
+void DequantRowsToHalf(const void* weights, std::uint32_t type, std::uint32_t k,
+                       std::size_t rows, __half* out, hipStream_t stream);
+/// Re-encodes `rows` rows of k weights (any K-quant or IQ `type`, a
+/// core::GgmlType value) as Q8_0 into dst (rows * k / 32 * 34 bytes).
+void RequantToQ8_0(const void* src, std::uint32_t type, std::uint32_t k,
+                   std::size_t rows, void* dst, hipStream_t stream);
+void NpuSwiglu(const void* gate, const void* up, const void* gate_lo,
+               const void* up_lo, __half* out, std::uint32_t tokens,
+               std::uint32_t cols, std::uint32_t valid_cols, hipStream_t stream,
+               std::size_t out_pitch = 0, std::uint32_t out_col0 = 0);
+void NpuDecodeOutput(const void* src, float* out, std::uint32_t tokens,
+                     std::uint32_t cols, std::size_t out_pitch,
+                     std::uint32_t col0, bool accumulate, hipStream_t stream,
+                     std::uint32_t valid_cols = 0);
+
+void NpuDecodeOutputHalf(const void* src, __half* out, std::uint32_t tokens,
+                         std::uint32_t cols, std::size_t out_pitch,
+                         std::uint32_t col0, hipStream_t stream,
+                         std::uint32_t valid_cols = 0);
+
+void NpuDecodeStreamRows(const std::uint8_t* const* streams,
+                         std::uint32_t stream_stride,
+                         std::uint32_t stream_tokens, float* out,
+                         std::uint32_t row0, std::uint32_t rows,
+                         std::uint32_t cols, std::size_t out_pitch,
+                         std::uint32_t col0, hipStream_t stream);
+
+void SsmConv4Streams(const std::uint8_t* const* streams,
+                     std::uint32_t stream_stride, std::uint32_t stream_tokens,
+                     const float* w, float* conv_state, void* out,
+                     std::uint32_t n_tokens, std::uint32_t channels,
+                     hipStream_t stream, bool half_out = false);
+
+bool RequantQ8_0ToQ5_1(const void* src, void* dst, std::size_t blocks,
+                       hipStream_t stream);
+/// Re-encodes `blocks` Q8_0 blocks as Q4_1 (20 bytes each) for the decode GEMV.
+bool RequantQ8_0ToQ4_1(const void* src, void* dst, std::size_t blocks,
+                       hipStream_t stream);
+/// Rewrites Loom's 4-row-grouped Q8_0 layout (per group: all F16 scales
+/// k-major, then all codes) as GGUF Q8_0 rows. `rows` is a multiple of 4.
+bool DetileQ8_0(const void* tiled, void* dst, std::uint32_t rows,
+                std::uint32_t cols, hipStream_t stream);
+
+constexpr std::uint32_t kRoutedTileSegments = 4;
+
+
+
+
+
+
+
+
+/// Byte ranges a decode pass reads soon (weights): WarmRanges reads them so
+/// that their later reads hit the last-level cache (MALL).
+struct WarmRanges {
+  static constexpr int kMax = 4;
+  const void* data[kMax]{};
+  std::size_t bytes[kMax]{};
+  int count{0};
+};
+
+/// Reads every range of `ranges` with `blocks` blocks; the values are
+/// discarded. Only the cache state changes.
+void WarmRangesLaunch(const WarmRanges& ranges, std::uint32_t blocks,
+                      hipStream_t stream);
+/// Bytes of scratch the chunked recurrence needs for `n_tokens` tokens.
+std::size_t GdnChunkScratchBytesFor(std::size_t n_tokens);
+
+/// Unpacks a stacked Q/gate/K/V projection, normalizes and rotates Q/K,
+/// and writes the F16 caches. Returns false for heads wider than 256.
+/// With zero query heads, packed contains only K/V and q/gate may be null.
+/// PrepareAttention for the first q_heads query heads (and their gate rows)
+/// only; k and v are left to the projection.
+void PrepareQueryHeads(const float* packed, std::uint32_t stride,
+                       const float* q_gamma, float* q, float* gate,
+                       std::uint32_t n_tokens, std::uint32_t heads,
+                       std::uint32_t kv_heads, std::uint32_t d,
+                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+                       float theta, float eps, hipStream_t stream,
+                       const qwen::vision::DeviceRope* rope,
+                       std::uint32_t q_heads,
+                       const YarnRope& yarn = YarnRope{});
+/// The same, reading the packed rows straight from the NPU's C streams.
+/// Keys and values of the packed rows (heads query/gate pairs, then k, then v)
+/// into the caches: the kv heads' blocks of PrepareAttention only.
+bool PrepareKvHeads(const float* packed, std::uint32_t stride,
+                    const float* k_gamma, __half* k_cache, __half* v_cache,
+                    std::uint32_t n_tokens, std::uint32_t heads,
+                    std::uint32_t kv_heads, std::uint32_t d,
+                    std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+                    float theta, float eps, hipStream_t stream,
+                    const qwen::vision::DeviceRope* rope,
+                    const YarnRope& yarn = YarnRope{});
+void PrepareQueryHeadsStreams(
+    const std::uint8_t* const* streams, std::uint32_t stream_stride,
+    std::uint32_t stream_tokens, const float* q_gamma, float* q, float* gate,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t d, std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+    float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope, std::uint32_t q_heads,
+    std::uint32_t first_token = 0, const YarnRope& yarn = YarnRope{});
+
+/// ExpertCounts that skips zeroing `counts` when they are already zero.
+void ExpertCountsReusing(const std::int32_t* ids, std::uint32_t* counts,
+                         std::uint32_t n_tokens, std::uint32_t n_experts,
+                         std::uint32_t k, bool counts_clean,
+                         hipStream_t stream);
+
+void RowLogSumExp(const float* logits, float* out, std::uint32_t rows,
+                  std::uint32_t vocab, hipStream_t stream);
+
+void LoomImportConv(const void* src, float* dst, std::uint64_t n,
+                    hipStream_t stream);
+void LoomImportCopy(const void* src, void* dst, std::uint64_t bytes,
+                    hipStream_t stream);
+void LoomImportKv(const void* img, void* o, std::uint32_t kv_row,
+                  std::uint64_t positions, std::uint64_t fixed,
+                  std::uint64_t page_bytes, std::uint64_t plane_bytes,
+                  std::uint32_t ord, bool is_key, hipStream_t stream);
+void LoomImportIndexer(const void* src, float* dst, std::uint64_t n,
+                       hipStream_t stream);
+void LoomImportPooled(const void* img, void* o, std::uint32_t width,
+                      std::uint64_t blocks, std::uint64_t fixed,
+                      std::uint64_t page_bytes, std::uint64_t base,
+                      std::uint64_t plane, hipStream_t stream);
 
 }  // namespace gufo::models::qwen4exp::rocm
 

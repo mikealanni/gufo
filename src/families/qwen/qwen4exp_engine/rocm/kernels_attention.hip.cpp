@@ -6,7 +6,6 @@
 // operator formulas in reference.cpp.
 
 namespace gufo::models::qwen4exp::rocm {
-
 namespace {
 
 /// Row t of a batch launch: its session's position and local row index.
@@ -47,7 +46,8 @@ __global__ void UnpackQGateKernel(const float* qg, std::uint32_t qg_stride,
 
 // Keep each head's original eight-wave reduction. Heads in a block share
 // rotary angles; normalization statistics remain independent.
-template<std::uint32_t kHeadsPerBlock, bool kYarn, bool kRows = false>
+template<std::uint32_t kHeadsPerBlock, bool kYarn, bool kRows = false,
+         bool kStreams = false>
 __global__ void PrepareAttentionKernel(
     const float* __restrict__ packed, std::uint32_t stride,
     const float* __restrict__ q_gamma, const float* __restrict__ k_gamma,
@@ -57,10 +57,15 @@ __global__ void PrepareAttentionKernel(
     std::uint32_t rotary, const std::uint32_t* start_pos, float theta,
     float eps, const qwen::vision::DeviceRope* rope,
     [[maybe_unused]] YarnRope yarn,
-    [[maybe_unused]] AttentionBatchTable table = {}) {
+    [[maybe_unused]] AttentionBatchTable table = {},
+    std::uint32_t q_only_heads = 0,
+    const std::uint8_t* const* streams = nullptr,
+    std::uint32_t stream_stride = 0, std::uint32_t stream_tokens = 0,
+    std::uint32_t first_token = 0, std::uint32_t head_block0 = 0) {
   __shared__ float partial[kHeadsPerBlock][8];
   __shared__ float norm[kHeadsPerBlock][256];
-  const std::uint32_t t = blockIdx.x, first = blockIdx.y * kHeadsPerBlock,
+  const std::uint32_t t = blockIdx.x + first_token,
+                      first = (blockIdx.y + head_block0) * kHeadsPerBlock,
                       tid = threadIdx.x;
   const std::uint32_t pos = BatchPosition<kRows>(table, start_pos, t);
   if constexpr (kRows) {
@@ -70,19 +75,37 @@ __global__ void PrepareAttentionKernel(
     v_cache = session.v_cache;
   }
   const std::uint32_t lane = tid % 32, wave = tid / 32;
-  const std::uint32_t live = min(kHeadsPerBlock, heads + kv_heads - first);
+  // q_only_heads: only the first heads' query and gate rows (the rest of the
+  // projection was prepared by the projection kernel itself).
+  const std::uint32_t total =
+      q_only_heads != 0 ? q_only_heads : heads + kv_heads;
+  const std::uint32_t live = min(kHeadsPerBlock, total - first);
   const std::size_t width = std::size_t(heads) * d,
                     kv_width = std::size_t(kv_heads) * d;
   const float* row = packed + std::size_t(t) * stride;
+  // kStreams: the packed query/gate rows are still in the NPU's C streams
+  // (1024 columns per stream, one stream set per stream_tokens tokens).
+  const auto packed_at = [&](std::uint32_t col) -> float {
+    if constexpr (kStreams) {
+      return NpuStreamValue(
+          streams[(t / stream_tokens) * stream_stride + col / 1024],
+          t % stream_tokens, col % 1024);
+    } else {
+      return row[col];
+    }
+  };
   float values[kHeadsPerBlock];
 #pragma unroll
   for (std::uint32_t j = 0; j < kHeadsPerBlock; ++j) {
     const std::uint32_t h = first + j;
     const bool query = h < heads;
     const std::uint32_t head = query ? h : h - heads;
-    values[j] = j < live && tid < d
-                    ? row[(query ? head * 2 * d : 2 * width + head * d) + tid]
-                    : 0.0f;
+    values[j] =
+        j < live && tid < d
+            ? (kStreams
+                   ? packed_at(head * 2 * d + tid)
+                   : row[(query ? head * 2 * d : 2 * width + head * d) + tid])
+            : 0.0f;
     float ss = values[j] * values[j];
     // Match the separate RMS kernel's rounded square before its reduction.
     // Otherwise fast-math can contract it with the first shuffle addition.
@@ -108,7 +131,8 @@ __global__ void PrepareAttentionKernel(
       norm[j][tid] = values[j] * scale * (gamma != nullptr ? gamma[tid] : 1.0f);
       if (query)
         gate[std::size_t(t) * width + head * d + tid] =
-            row[head * 2 * d + d + tid];
+            kStreams ? packed_at(head * 2 * d + d + tid)
+                     : row[head * 2 * d + d + tid];
       else
         v_cache[std::size_t(pos) * kv_width + head * d + tid] =
             __float2half(row[2 * width + kv_width + head * d + tid]);
@@ -332,14 +356,6 @@ __global__ void RerotateKeysKernel(
   for (std::uint32_t i = rotary + p; i < head_dim; i += half)
     y[i] = x[i];
 }
-
-// Keep indexer queries in F32: narrowing them before ranking can swap blocks
-// at the selection boundary. A thread scores one key, reusing it across all
-// four heads. Preserve the original wave32 F32 accumulation and reduction
-// tree: even tiny changes can exchange blocks at the top-k boundary.
-constexpr std::uint32_t kSelectHeads = 4;
-
-constexpr std::uint32_t kSelectDim = 128;
 
 // F16 fragments are used by attention and projection kernels below.
 __device__ __forceinline__ v16h LoadFrag(const __half* p) {
@@ -1562,7 +1578,8 @@ __global__ void AttentionMergeKernel(const float* partials, float* out,
     }
   }
   if (i < d) {
-    out[(static_cast<std::size_t>(t) * heads + h) * d + i] = acc / l;
+    out[(static_cast<std::size_t>(t) * heads + h) * d + i] =
+        l == 0.0f ? 0.0f : acc / l;
   }
 }
 
@@ -2373,7 +2390,6 @@ __launch_bounds__(256, 2) __global__ void WmmaCausalAttentionKernel(
     }
   }
 }
-
 }  // namespace
 
 void UnpackQGate(const float* qg, std::uint32_t qg_stride, float* q,
@@ -2791,6 +2807,57 @@ void AttentionBatch(const float* q, const std::uint32_t* mask,
     hipLaunchKernelGGL(AttentionMergeKernel, dim3(heads, n_rows),
                        dim3(kThreads), 0, stream, partials, out, heads, d, z);
   }
+}
+void PrepareQueryHeadsStreams(
+    const std::uint8_t* const* streams, std::uint32_t stream_stride,
+    std::uint32_t stream_tokens, const float* q_gamma, float* q, float* gate,
+    std::uint32_t n_tokens, std::uint32_t heads, std::uint32_t kv_heads,
+    std::uint32_t d, std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+    float theta, float eps, hipStream_t stream,
+    const qwen::vision::DeviceRope* rope, std::uint32_t q_heads,
+    std::uint32_t first_token, const YarnRope& yarn) {
+  hipLaunchKernelGGL((PrepareAttentionKernel<4, true, false, true>),
+                     dim3(n_tokens, (q_heads + 3) / 4), dim3(kThreads), 0,
+                     stream, nullptr, 0, q_gamma, nullptr, q, gate, nullptr,
+                     nullptr, heads, kv_heads, d, rotary_dim, start_pos, theta,
+                     eps, rope, yarn, AttentionBatchTable{}, q_heads, streams,
+                     stream_stride, stream_tokens, first_token, 0U);
+}
+
+bool PrepareKvHeads(const float* packed, std::uint32_t stride,
+                    const float* k_gamma, __half* k_cache, __half* v_cache,
+                    std::uint32_t n_tokens, std::uint32_t heads,
+                    std::uint32_t kv_heads, std::uint32_t d,
+                    std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+                    float theta, float eps, hipStream_t stream,
+                    const qwen::vision::DeviceRope* rope, const YarnRope& yarn) {
+  if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
+      rotary_dim % 2 != 0 || kv_heads == 0 || heads % 4 != 0) {
+    return false;
+  }
+  hipLaunchKernelGGL(
+      (PrepareAttentionKernel<4, false, false, false>),
+      dim3(n_tokens, (kv_heads + 3) / 4), dim3(kThreads), 0, stream, packed,
+      stride, nullptr, k_gamma, nullptr, nullptr, k_cache, v_cache, heads,
+      kv_heads, d, rotary_dim, start_pos, theta, eps, rope, yarn,
+      AttentionBatchTable{}, 0U, nullptr, 0U, 0U, 0U, heads / 4);
+  return true;
+}
+
+void PrepareQueryHeads(const float* packed, std::uint32_t stride,
+                       const float* q_gamma, float* q, float* gate,
+                       std::uint32_t n_tokens, std::uint32_t heads,
+                       std::uint32_t kv_heads, std::uint32_t d,
+                       std::uint32_t rotary_dim, const std::uint32_t* start_pos,
+                       float theta, float eps, hipStream_t stream,
+                       const qwen::vision::DeviceRope* rope,
+                       std::uint32_t q_heads, const YarnRope& yarn) {
+  hipLaunchKernelGGL((PrepareAttentionKernel<4, false, false, false>),
+                     dim3(n_tokens, (q_heads + 3) / 4), dim3(kThreads), 0,
+                     stream, packed, stride, q_gamma, nullptr, q, gate, nullptr,
+                     nullptr, heads, kv_heads, d, rotary_dim, start_pos, theta,
+                     eps, rope, yarn, AttentionBatchTable{}, q_heads, nullptr,
+                     0U, 0U, 0U, 0U);
 }
 
 }  // namespace gufo::models::qwen4exp::rocm
