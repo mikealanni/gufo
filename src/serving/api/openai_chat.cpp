@@ -1045,6 +1045,108 @@ HttpResponse CreateAnthropicMessage(const HttpRequest& request,
       request, backend, chat, max_tokens, sampling, stream, model);
 }
 
+constexpr float kJevPreConfidence = 0.9F;
+constexpr std::size_t kJevPreMaxPromptBytes = 512;
+
+std::string JevPreChunk(const std::string& id, long long created,
+                        const std::string& model, json::Value delta,
+                        const char* finish) {
+  json::Value choice = json::Value::object();
+  choice["index"] = 0;
+  choice["delta"] = std::move(delta);
+  if (finish != nullptr)
+    choice["finish_reason"] = finish;
+  json::Value choices = json::Value::array();
+  choices.push_back(std::move(choice));
+  json::Value chunk = json::Value::object();
+  chunk["id"] = id;
+  chunk["object"] = "chat.completion.chunk";
+  chunk["created"] = created;
+  chunk["model"] = model;
+  chunk["choices"] = std::move(choices);
+  return "data: " + chunk.dump() + "\n\n";
+}
+
+// A small single-turn request that asks for a yes or no answer goes to the
+// resident jev judge; a confident verdict skips the main model.
+std::optional<HttpResponse> TryJevPreRoute(const ParsedChatRequest& parsed,
+                                           TextGenerationBackend& backend) {
+  const auto& chat = parsed.chat;
+  if (!chat.tools.empty() || chat.response_format != nullptr ||
+      chat.constrained_tools || !chat.forced_tool_name.empty() ||
+      !chat.stop_sequences.empty() || chat.return_progress ||
+      chat.messages.size() != 1)
+    return std::nullopt;
+  const auto& message = chat.messages.front();
+  if (message.role != tokenization::ChatRole::kUser)
+    return std::nullopt;
+  const std::string& prompt = message.content;
+  if (prompt.empty() || prompt.size() > kJevPreMaxPromptBytes)
+    return std::nullopt;
+  std::string lowered(prompt.size(), '\0');
+  std::transform(
+      prompt.begin(), prompt.end(), lowered.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lowered.find("yes or no") == std::string::npos &&
+      lowered.find("no or yes") == std::string::npos)
+    return std::nullopt;
+  const auto verdict = backend.JevPreAnswer(prompt, {});
+  if (!verdict)
+    return std::nullopt;
+  const float confidence = std::max(verdict->first, verdict->second);
+  Logger::LogFormatted(LogLevel::kInfo, "jev-pre", "yes=%.2f no=%.2f conf=%.2f",
+                       verdict->first, verdict->second, confidence);
+  if (confidence < kJevPreConfidence)
+    return std::nullopt;
+  const std::string answer = verdict->first >= verdict->second ? "Yes." : "No.";
+  const std::string id = RandomId("chatcmpl-");
+  const long long created = Now();
+  const std::string model =
+      parsed.model.empty() ? std::string(backend.model_id()) : parsed.model;
+
+  if (!parsed.stream) {
+    json::Value out_message = json::Value::object();
+    out_message["role"] = "assistant";
+    out_message["content"] = answer;
+    json::Value choice = json::Value::object();
+    choice["index"] = 0;
+    choice["message"] = std::move(out_message);
+    choice["finish_reason"] = "stop";
+    json::Value choices = json::Value::array();
+    choices.push_back(std::move(choice));
+    json::Value usage = json::Value::object();
+    usage["prompt_tokens"] = 0;
+    usage["completion_tokens"] = 1;
+    usage["total_tokens"] = 1;
+    json::Value response = json::Value::object();
+    response["id"] = id;
+    response["object"] = "chat.completion";
+    response["created"] = created;
+    response["model"] = model;
+    response["choices"] = std::move(choices);
+    response["usage"] = std::move(usage);
+    return HttpResponse{.status = 200,
+                        .reason = "OK",
+                        .body = response.dump(),
+                        .headers = {{"Server-Timing", "jev-pre;dur=1"}}};
+  }
+  json::Value role_delta = json::Value::object();
+  role_delta["role"] = "assistant";
+  json::Value content_delta = json::Value::object();
+  content_delta["content"] = answer;
+  std::string body =
+      JevPreChunk(id, created, model, std::move(role_delta), nullptr) +
+      JevPreChunk(id, created, model, std::move(content_delta), nullptr) +
+      JevPreChunk(id, created, model, json::Value::object(), "stop") +
+      "data: [DONE]\n\n";
+  return HttpResponse{.status = 200,
+                      .reason = "OK",
+                      .body = std::move(body),
+                      .headers = {{"Content-Type", "text/event-stream"},
+                                  {"Cache-Control", "no-cache"},
+                                  {"X-Accel-Buffering", "no"}}};
+}
+
 HttpResponse HandleOpenAiChat(const HttpRequest& request,
                               TextGenerationBackend& backend) {
   ParsedChatRequest parsed;
@@ -1054,6 +1156,8 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
   if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
     return std::move(*error);
   }
+  if (auto pre = TryJevPreRoute(parsed, backend); pre.has_value())
+    return std::move(*pre);
   try {
     const auto initial_output_state = backend.initial_output_state(parsed.chat);
     auto generation =
