@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "name": "d1",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "kind": "library",
+  "depends": [
+    "lfm3"
+  ],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "targets": {
+    "gufo_d1_prompt": {
+      "requires": []
+    },
+    "gufo_d1_decide_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_d1_judge_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_d1_trace_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    }
+  }
+}

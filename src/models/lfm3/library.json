@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "lfm3",
+  "target": "gufo_lfm3",
+  "kind": "static",
+  "purpose": "LFM3 host tier (GGUF config, weight table, tokenizer, chat template) and its FP32 decision reference, under the HIP operator table gufo_lfm3_hip.",
+  "consumers": [],
+  "checks": [
+    "gufo_lfm3_decision_forward_check",
+    "gufo_lfm3_generate_check",
+    "gufo_lfm3_rowcheck"
+  ]
+}

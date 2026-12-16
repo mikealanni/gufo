@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "name": "d1",
+  "target": "gufo_d1_prompt",
+  "kind": "static",
+  "purpose": "D1 judge tier: noul question packing and the yes/no Judge API over lfm3 decision models.",
+  "consumers": [],
+  "checks": [
+    "gufo_d1_decide_check",
+    "gufo_d1_judge_check",
+    "gufo_d1_trace_check"
+  ]
+}
