@@ -37,6 +37,7 @@
 #include "src/families/qwen/kernels/ops/ssm.hpp"
 #include "src/models/qwen/hip/detail/prefill_task.hpp"
 #include "src/models/qwen/hip/iu4_weights.hpp"
+#include "src/models/qwen/hip/moe_prefill.hpp"
 #include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/npu_ffn.hpp"
 #include "src/models/qwen/hip/prompt_hidden_buffer.hpp"
@@ -136,9 +137,17 @@ public:
     return lora_model_;
   }
   [[nodiscard]] Iu4Weights* Iu4() const;
+  /// Grouped-expert prefill for qwen35moe, or null when unavailable.
+  [[nodiscard]] QwenMoePrefill* MoePrefill(std::uint32_t max_tokens) const;
+  [[nodiscard]] const std::uint16_t* RouterSplitWeights(
+      std::uint32_t layer) const;
   [[nodiscard]] QwenNpuFfn* NpuFfn() const;
 
 private:
+  mutable std::once_flag moe_prefill_once_;
+  mutable std::unique_ptr<QwenMoePrefill> moe_prefill_;
+  mutable std::vector<std::uint16_t*> router_split_;
+  mutable std::mutex router_split_mutex_;
   mutable std::once_flag iu4_once_;
   mutable std::unique_ptr<Iu4Weights> iu4_;
   mutable std::once_flag npu_once_;
@@ -277,6 +286,34 @@ void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
                 std::size_t src_pitch, std::size_t width, std::size_t rows,
                 hipMemcpyKind kind, hipStream_t stream);
 
+/// Device scratch of the single-token MoE feed-forward (qwen35moe decode).
+struct QwenMoeScratch {
+  float* router_logits{nullptr};
+  float* shared_logit{nullptr};
+  std::int32_t* ids{nullptr};
+  float* weights{nullptr};
+  float* shared_weight{nullptr};
+  float* act{nullptr};
+  float* down_out{nullptr};
+  float* shared_gate{nullptr};
+  float* shared_up{nullptr};
+  float* shared_act{nullptr};
+  float* shared_out{nullptr};
+};
+
+/// Device scratch of the batched qwen35moe prefill feed-forward.
+struct QwenMoePrefillScratch {
+  __half* x_half{nullptr};
+  float* router_logits{nullptr};
+  float* shared_logit{nullptr};
+  float* shared_gate{nullptr};
+  float* shared_up{nullptr};
+  float* shared_act{nullptr};
+  float* shared_out{nullptr};
+  std::uint16_t* router_x{nullptr};
+  float* router_y{nullptr};
+};
+
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
 /// The per-chunk prefill scratch of an arena. A second set lets two chunks
 /// advance layer by layer in one stream; persistent KV and recurrent state are
@@ -404,6 +441,8 @@ public:
   [[nodiscard]] QwenPrefillBank CurrentBank() const noexcept;
   void UseBank(const QwenPrefillBank& bank) noexcept;
   [[nodiscard]] const QwenPrefillBank* SecondBank();
+  QwenMoeScratch moe;
+  QwenMoePrefillScratch moe_prefill;
 
   [[nodiscard]] std::uint32_t GetMaxBatch() const noexcept {
     return max_batch_;
@@ -482,6 +521,8 @@ private:
   }
   /// The declared state (DeclareState); account_ and kv_region_ are its.
   std::unique_ptr<QwenPrefillBank> second_bank_;
+  float* d_moe_buf_{nullptr};
+  void* d_moe_prefill_buf_{nullptr};
   std::unique_ptr<gufo::mem::SessionState> state_;
   std::shared_ptr<gufo::mem::StateAccount> account_;
   std::shared_ptr<gufo::mem::Region> kv_region_;
@@ -749,6 +790,9 @@ private:
   template<bool Adapted>
   detail::PrefillTask PrefillChunkTaskImpl(
       std::span<const tokenization::TokenId>, std::uint32_t, bool, int);
+  [[nodiscard]] bool MoePrefillFfn(const models::QwenLayerWeights& layer,
+                                   std::uint32_t layer_index,
+                                   std::size_t batch_size);
   [[nodiscard]] detail::PrefillTask PrefillChunkTask(
       std::span<const tokenization::TokenId>, std::uint32_t, bool, int);
   [[nodiscard]] tokenization::TokenId ForwardPromptChunkPair(
@@ -811,6 +855,7 @@ private:
   std::optional<tokenization::TokenId> next_token_;
   bool capture_prompt_hidden_{false};
   bool replaying_ssm_state_{false};
+  bool moe_warmed_{false};
 };
 
 }  // namespace gufo::hip

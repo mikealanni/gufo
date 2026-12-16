@@ -14,6 +14,7 @@
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
 #include "src/families/qwen/kernels/ops/iu4.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/moe_ffn.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -419,7 +420,7 @@ detail::PrefillTask QwenGpuExecutor::PrefillChunkTaskImpl(
              : (is_q8(layer.attn_qkv) && is_q8(layer.attn_gate) &&
                 is_q8(layer.ssm_alpha) && is_q8(layer.ssm_beta)));
     const bool ffn_feeds_q8_only =
-        IsFusedRMSNormQuantizeQ8_1Supported(hidden_size) &&
+        !config.IsMoe() && IsFusedRMSNormQuantizeQ8_1Supported(hidden_size) &&
         is_q8(layer.ffn_gate) && is_q8(layer.ffn_up);
 
     // Pre-layer RMSNorm (generates BF16 into d_scratch_bf16 directly)
@@ -830,6 +831,18 @@ detail::PrefillTask QwenGpuExecutor::PrefillChunkTaskImpl(
             arena_.stream);
     }
 
+    if (config.IsMoe()) {
+      if (!MoePrefillFfn(layer, l, batch_size)) {
+        for (std::uint32_t t = 0; t < batch_size; ++t) {
+          MoeFfnForwardSingleToken(
+              layer, config, arena_.d_normed + t * hidden_size,
+              arena_.d_ffn_out + t * hidden_size, arena_.stream);
+        }
+      }
+      LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
+                               arena_.d_hidden, batch_size, hidden_size,
+                               arena_.stream);
+    } else {
     // Which buffer holds the Q8_1 form of the SwiGLU output ffn_down consumes.
     // The fused epilogue below moves it out of the shared activation scratch.
     const void* ffn_down_q8_act = arena_.d_scratch_q8_act;
@@ -1034,6 +1047,7 @@ detail::PrefillTask QwenGpuExecutor::PrefillChunkTaskImpl(
         LaunchBatchedResidualAdd(arena_.d_hidden, arena_.d_ffn_out,
                                  arena_.d_hidden, batch_size, hidden_size,
                                  arena_.stream);
+    }
     }
 
     if (capture_prompt_hidden_) {

@@ -1,4 +1,5 @@
 #if defined(ENGINE_ENABLE_HIP)
+#include <gufo/ext/experimental/hip_utils.hpp>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/kernels/ops/moe.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::hip {
@@ -314,6 +316,42 @@ QwenGpuModel::~QwenGpuModel() {
   ReleaseWeightRegions(weight_regions_);
 }
 
+const std::uint16_t* QwenGpuModel::RouterSplitWeights(
+    std::uint32_t layer) const {
+  std::lock_guard lock(router_split_mutex_);
+  if (router_split_.empty())
+    router_split_.assign(weights_.layers.size(), nullptr);
+  if (layer >= router_split_.size())
+    return nullptr;
+  if (router_split_[layer] != nullptr)
+    return router_split_[layer];
+  const auto& config = weights_.config;
+  const auto& gate = weights_.layers[layer].ffn_gate_inp;
+  const auto& shared = weights_.layers[layer].ffn_gate_inp_shexp;
+  const auto is_supported = [](const models::QwenTensorRef& tensor) {
+    return tensor.type == core::GgmlType::kF32 ||
+           tensor.type == core::GgmlType::kBF16;
+  };
+  const std::size_t hidden = config.hidden_size;
+  if (config.num_experts + 1 > kRouterSplitRows || !is_supported(gate) ||
+      !is_supported(shared) ||
+      gate.num_elements != config.num_experts * hidden ||
+      shared.num_elements != hidden)
+    return nullptr;
+  std::uint16_t* buffer = nullptr;
+  const std::size_t bytes = kRouterSplitRows * 3 * hidden * sizeof(*buffer);
+  if (hipMalloc(&buffer, bytes) != hipSuccess)
+    return nullptr;
+  HIP_CHECK(hipMemset(buffer, 0, bytes));
+  LaunchRouterSplitWeights(gate.data, gate.type == core::GgmlType::kBF16,
+                           buffer, 0, config.num_experts, hidden);
+  LaunchRouterSplitWeights(shared.data, shared.type == core::GgmlType::kBF16,
+                           buffer, config.num_experts, 1, hidden);
+  HIP_CHECK(hipDeviceSynchronize());
+  router_split_[layer] = buffer;
+  return buffer;
+}
+
 std::size_t QwenGpuModel::GetResidentBytes() const noexcept {
   std::size_t total = vision_ ? vision_->ResidentBytes() : 0;
   for (const auto& region : weight_regions_) {
@@ -370,7 +408,28 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
                remap(layer.ssm_beta) && remap(layer.ssm_a) &&
                remap(layer.ssm_dt) && remap(layer.ssm_norm) &&
                remap(layer.ffn_norm) && remap(layer.ffn_gate) &&
-               remap(layer.ffn_up) && remap(layer.ffn_down);
+               remap(layer.ffn_up) && remap(layer.ffn_down) &&
+               remap(layer.ffn_gate_inp) && remap(layer.ffn_gate_exps) &&
+               remap(layer.ffn_up_exps) && remap(layer.ffn_down_exps) &&
+               remap(layer.ffn_gate_shexp) && remap(layer.ffn_up_shexp) &&
+               remap(layer.ffn_down_shexp) && remap(layer.ffn_gate_inp_shexp);
+  }
+  if (weights_opt->mtp.has_value()) {
+    auto& mtp = *weights_opt->mtp;
+    auto& l = mtp.layer;
+    const bool mtp_remapped =
+        remap(mtp.embedding_norm) && remap(mtp.hidden_norm) &&
+        remap(mtp.fusion_projection) && remap(mtp.shared_head_norm) &&
+        remap(l.attn_norm) && remap(l.ffn_norm) && remap(l.attn_q) &&
+        remap(l.attn_k) && remap(l.attn_v) && remap(l.attn_output) &&
+        remap(l.attn_q_norm) && remap(l.attn_k_norm) && remap(l.ffn_gate_inp) &&
+        remap(l.ffn_gate_exps) && remap(l.ffn_up_exps) &&
+        remap(l.ffn_down_exps) && remap(l.ffn_gate_shexp) &&
+        remap(l.ffn_up_shexp) && remap(l.ffn_down_shexp) &&
+        remap(l.ffn_gate_inp_shexp);
+    if (!mtp_remapped) {
+      weights_opt->mtp.reset();
+    }
   }
   if (!remapped) {
     ReleaseWeightRegions(weight_regions);
@@ -385,6 +444,18 @@ std::shared_ptr<const QwenGpuModel> QwenGpuModel::CreateFromGguf(
   return std::make_shared<const QwenGpuModel>(
       std::move(reader), std::move(*weights_opt), std::move(shared_tokenizer),
       std::move(weight_regions), std::move(vision));
+}
+
+QwenMoePrefill* QwenGpuModel::MoePrefill(std::uint32_t max_tokens) const {
+  std::call_once(moe_prefill_once_, [this, max_tokens] {
+    if (!weights_.config.IsMoe())
+      return;
+    std::string error;
+    moe_prefill_ = CreateQwenMoePrefill(weights_, max_tokens, &error);
+    if (moe_prefill_ == nullptr && !error.empty())
+      std::fprintf(stderr, "MoE prefill off: %s\n", error.c_str());
+  });
+  return moe_prefill_.get();
 }
 
 std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::Create(

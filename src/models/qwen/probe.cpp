@@ -14,7 +14,8 @@ bool ProbeQwenGguf(const core::GgufReader& reader) {
     return false;
   }
   if (architecture != "qwen" && architecture != "qwen2" &&
-      architecture != "qwen35" && architecture != "qwen38") {
+      architecture != "qwen35" && architecture != "qwen38" &&
+      architecture != "qwen35moe") {
     return false;
   }
   const std::string prefix = std::string(architecture) + ".";
@@ -22,7 +23,8 @@ bool ProbeQwenGguf(const core::GgufReader& reader) {
       reader.GetMetadataUint64("qwen35.embedding_length")
           .value_or(reader.GetMetadataUint64(prefix + "embedding_length")
                         .value_or(0));
-  return embedding_length == 5120;
+  return embedding_length == 5120 ||
+         (architecture == "qwen35moe" && embedding_length == 2048);
 }
 
 std::optional<sampling::TextSamplingDefaults> QwenSamplingDefaults(

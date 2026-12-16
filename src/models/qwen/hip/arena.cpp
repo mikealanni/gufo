@@ -16,6 +16,7 @@
 
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/kernels/ops/moe.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::hip {
@@ -856,6 +857,67 @@ QwenGpuArena::QwenGpuArena(const core::ModelConfig& config,
     HIP_CHECK(
         hipMalloc(&d_target_layer_features, 5 * hidden_size * sizeof(float)));
 
+    if (config_.IsMoe()) {
+      const std::size_t experts = config_.num_experts;
+      const std::size_t used = config_.num_experts_used;
+      const std::size_t ff = config_.expert_ff;
+      const std::size_t shared_ff = config_.shared_expert_ff;
+      // Room for 64 rows: eight sessions each verifying eight draft tokens.
+      constexpr std::size_t kRows = 64;
+      const std::size_t total =
+          kRows * (experts + 1 + used + used + 1 + (used * ff) +
+                   (used * hidden_size) + (3 * shared_ff) + hidden_size) +
+          8;
+      HIP_CHECK(hipMalloc(&d_moe_buf_, total * sizeof(float)));
+      float* cursor = d_moe_buf_;
+      const auto take = [&cursor](std::size_t count) {
+        float* start = cursor;
+        cursor += count;
+        return start;
+      };
+      moe.router_logits = take(kRows * experts);
+      moe.shared_logit = take(kRows);
+      moe.ids = reinterpret_cast<std::int32_t*>(take(kRows * used));
+      moe.weights = take(kRows * used);
+      moe.shared_weight = take(kRows);
+      moe.act = take(kRows * used * ff);
+      moe.down_out = take(kRows * used * hidden_size);
+      moe.shared_gate = take(kRows * shared_ff);
+      moe.shared_up = take(kRows * shared_ff);
+      moe.shared_act = take(kRows * shared_ff);
+      moe.shared_out = take(kRows * hidden_size);
+
+      const std::size_t rows = batch;
+      const std::size_t sff = shared_ff;
+      const std::size_t half_bytes = rows * hidden_size * sizeof(__half);
+      const std::size_t float_count =
+          (rows * experts) + rows + (3 * rows * sff) + (rows * hidden_size);
+      const std::size_t split_x_bytes =
+          rows * 3 * hidden_size * sizeof(std::uint16_t);
+      const std::size_t split_y_bytes = rows * kRouterSplitRows * sizeof(float);
+      HIP_CHECK(hipMalloc(&d_moe_prefill_buf_,
+                          half_bytes + float_count * sizeof(float) +
+                              split_x_bytes + split_y_bytes));
+      auto* base = static_cast<std::uint8_t*>(d_moe_prefill_buf_);
+      moe_prefill.x_half = reinterpret_cast<__half*>(base);
+      float* floats = reinterpret_cast<float*>(base + half_bytes);
+      moe_prefill.router_logits = floats;
+      floats += rows * experts;
+      moe_prefill.shared_logit = floats;
+      floats += rows;
+      moe_prefill.shared_gate = floats;
+      floats += rows * sff;
+      moe_prefill.shared_up = floats;
+      floats += rows * sff;
+      moe_prefill.shared_act = floats;
+      floats += rows * sff;
+      moe_prefill.shared_out = floats;
+      floats += rows * hidden_size;
+      moe_prefill.router_x = reinterpret_cast<std::uint16_t*>(floats);
+      moe_prefill.router_y = reinterpret_cast<float*>(
+          reinterpret_cast<std::uint8_t*>(floats) + split_x_bytes);
+    }
+
     const std::size_t scratch_elements =
         batch * std::max<std::size_t>(
                     {intermediate_size, hidden_size, projection_width,
@@ -1187,6 +1249,10 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   d_ssm_deltanet_state = other.d_ssm_deltanet_state;
   d_prompt_tokens = other.d_prompt_tokens;
   d_target_layer_features = other.d_target_layer_features;
+  moe = other.moe;
+  d_moe_buf_ = other.d_moe_buf_;
+  moe_prefill = other.moe_prefill;
+  d_moe_prefill_buf_ = other.d_moe_prefill_buf_;
   stream = other.stream;
   hipblas_handle = other.hipblas_handle;
   hipblaslt_gemm = std::move(other.hipblaslt_gemm);
@@ -1236,6 +1302,10 @@ QwenGpuArena::QwenGpuArena(QwenGpuArena&& other) noexcept
   other.d_ssm_deltanet_state = nullptr;
   other.d_prompt_tokens = nullptr;
   other.d_target_layer_features = nullptr;
+  other.moe = {};
+  other.d_moe_buf_ = nullptr;
+  other.moe_prefill = {};
+  other.d_moe_prefill_buf_ = nullptr;
   other.stream = nullptr;
   other.hipblas_handle = nullptr;
   other.d_scratch_bf16 = nullptr;
@@ -1295,6 +1365,10 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     d_ssm_deltanet_state = other.d_ssm_deltanet_state;
     d_prompt_tokens = other.d_prompt_tokens;
     d_target_layer_features = other.d_target_layer_features;
+    moe = other.moe;
+    d_moe_buf_ = other.d_moe_buf_;
+    moe_prefill = other.moe_prefill;
+    d_moe_prefill_buf_ = other.d_moe_prefill_buf_;
     stream = other.stream;
     hipblas_handle = other.hipblas_handle;
     hipblaslt_gemm = std::move(other.hipblaslt_gemm);
@@ -1344,6 +1418,10 @@ QwenGpuArena& QwenGpuArena::operator=(QwenGpuArena&& other) noexcept {
     other.d_ssm_deltanet_state = nullptr;
     other.d_prompt_tokens = nullptr;
     other.d_target_layer_features = nullptr;
+    other.moe = {};
+    other.d_moe_buf_ = nullptr;
+    other.moe_prefill = {};
+    other.d_moe_prefill_buf_ = nullptr;
     other.stream = nullptr;
     other.hipblas_handle = nullptr;
     other.d_scratch_bf16 = nullptr;
@@ -1486,6 +1564,16 @@ void QwenGpuArena::FreeAll() noexcept {
   kv_region_.reset();
   account_.reset();
   state_.reset();
+  if (d_moe_buf_ != nullptr) {
+    LogCleanupError(hipFree(d_moe_buf_));
+    d_moe_buf_ = nullptr;
+    moe = {};
+  }
+  if (d_moe_prefill_buf_ != nullptr) {
+    LogCleanupError(hipFree(d_moe_prefill_buf_));
+    d_moe_prefill_buf_ = nullptr;
+    moe_prefill = {};
+  }
   if (d_target_layer_features != nullptr) {
     LogCleanupError(hipFree(d_target_layer_features));
     d_target_layer_features = nullptr;

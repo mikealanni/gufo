@@ -8,6 +8,7 @@
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/moe_ffn.hpp"
 #include "src/models/qwen/modules/modules.hpp"
 
 namespace gufo::hip {
@@ -271,6 +272,9 @@ void ExecuteDecodeStepImpl(QwenGpuArena& arena,
       LaunchGEMV(layer.ffn_down.data, layer.ffn_down.type,
                  ffn_scratch.activation.data(), ffn_scratch.out.data(),
                  hidden_size, width, arena.stream);
+    } else if (config.IsMoe()) {
+      MoeFfnDecodeToken(layer, config, arena.moe, decode_scratch.normed.data(),
+                        ffn_scratch.out.data(), arena.stream);
     } else {
       const auto ffn_view = gufo::models::qwen::MakeFfnView(layer, config);
       gufo::models::qwen::FfnForward(

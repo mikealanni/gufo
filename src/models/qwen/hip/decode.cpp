@@ -7,6 +7,7 @@
 #include "src/families/qwen/hip_common/attention_policy.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/executor.hpp"
+#include "src/models/qwen/hip/moe_ffn.hpp"
 
 namespace gufo::hip {
 
@@ -113,6 +114,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardTokenImpl(
     if (graph.IsCapturedFor(graph_key)) {
       launch_captured_graph();
     } else {
+      // The expert kernels draw their workspace from a growing pool, which
+      // must not happen while a graph is being captured.
+      if (self.weights_.config.IsMoe() && !self.moe_warmed_) {
+        WarmMoeDecode(self.weights_, self.weights_.config, self.arena_.moe,
+                      self.arena_.d_normed, self.arena_.stream);
+        self.moe_warmed_ = true;
+      }
       // Target feature taps (and a new steering selection) change the
       // captured operations.
       if (graph.IsCaptured())

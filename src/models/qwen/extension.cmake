@@ -53,6 +53,9 @@ gufo_extension_target(
     hip/model_loader.cpp
     hip/iu4_weights.cpp
     hip/npu_ffn.cpp
+    hip/moe_ffn.cpp
+    hip/moe_prefill.cpp
+    hip/moe_prefill_ffn.cpp
     hip/npu_ffn_legacy.cpp
     hip/prefill.cpp
     hip/prefill_chunk.cpp
