@@ -309,6 +309,7 @@ public:
       std::vector<std::vector<std::int32_t>> extension, std::string* error_msg);
   const DeviceMixer& hc_head() const noexcept { return hc_head_; }
   const std::vector<DeviceLayer>& layers() const noexcept { return layers_; }
+  std::vector<DeviceLayer>& MutableLayers() noexcept { return layers_; }
   /// The NPU GEMM engine, or null when the NPU is not in use.
   NpuGemm* npu() const noexcept { return npu_.get(); }
   /// Instruction program and padded token count of an NPU group of `rows`

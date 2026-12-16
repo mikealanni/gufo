@@ -2045,7 +2045,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
   if (const char* limit = std::getenv("GUFO_NPU_LAYERS"); limit != nullptr) {
     layer_limit = static_cast<std::uint32_t>(std::atoi(limit));
   }
-  for (auto& l : m->layers_) {
+  for (auto& l : m->MutableLayers()) {
     if (layers_on >= layer_limit) {
       break;
     }
@@ -2095,7 +2095,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
     gate_slices = std::min(static_cast<std::uint32_t>(std::atoi(gs)), 12U);
   }
   std::uint32_t gate_layers = 0;
-  for (auto& l : m->layers_) {
+  for (auto& l : m->MutableLayers()) {
     if (gate_slices == 0 || l.attn_qkv.empty() || l.attn_qkv.data == nullptr ||
         l.attn_qkv.type != core::GgmlType::kQ8_0 || l.attn_qkv.rows != 13312 ||
         l.attn_qkv.cols != npu->k()) {
@@ -2131,7 +2131,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
   // the GPU.
   const char* shexp_env = std::getenv("GUFO_NPU_SHEXP");
   std::uint32_t shexp_layers = 0;
-  for (auto& l : m->layers_) {
+  for (auto& l : m->MutableLayers()) {
     if ((shexp_env != nullptr && shexp_env[0] == '0') ||
         l.shexp_gate.data == nullptr || l.shexp_up.data == nullptr ||
         l.shexp_gate.type != core::GgmlType::kQ8_0 ||
@@ -2167,7 +2167,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
   }
   std::uint32_t whole_layers = 0;
   if (WholeNpuEnabled()) {
-    for (auto& l : m->layers_) {
+    for (auto& l : m->MutableLayers()) {
       if (l.linear && l.ssm_in.data != nullptr &&
           l.ssm_in.type == core::GgmlType::kQ8_0 &&
           l.ssm_in.rows % npu->n() == 0 &&
@@ -2199,7 +2199,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
         }
       }
     }
-    for (auto& l : m->layers_) {
+    for (auto& l : m->MutableLayers()) {
       if (!l.linear && l.attn_qkv.data != nullptr &&
           l.attn_qkv.type == core::GgmlType::kQ8_0 &&
           l.attn_qkv.rows % npu->n() == 0 &&
@@ -2380,7 +2380,7 @@ std::unique_ptr<DeviceModel> DeviceModel::UploadShards(
                          : std::size_t{uploaded.output.rows} *
                                (uploaded.output.cols / 32) * 34;
   m->hc_head_ = uploaded.hc_head;
-  m->layers_ = std::move(uploaded.layers);
+  m->MutableLayers() = std::move(uploaded.layers);
   m->mtp_ = uploaded.mtp;
   m->has_mtp_ = mtp != nullptr;
   for (const auto& c : conversions) {
