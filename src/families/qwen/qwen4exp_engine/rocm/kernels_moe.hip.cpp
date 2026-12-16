@@ -9,7 +9,6 @@
 namespace gufo::models::qwen4exp::rocm {
 namespace {
 
-
 // Keep the original block-wide softmax reduction. Selection then stays in
 // one wave's registers, retaining probability ordering and lowest-index ties.
 template<unsigned MaxExperts>
@@ -543,7 +542,8 @@ __global__ void RoutedPadBoundsKernel(std::uint32_t* __restrict__ counts,
                                       std::int32_t* __restrict__ cursors,
                                       std::int32_t* __restrict__ rows_token,
                                       std::int32_t* __restrict__ rows_slot,
-                                      std::uint32_t n_experts, bool clear_counts) {
+                                      std::uint32_t n_experts,
+                                      bool clear_counts) {
   __shared__ std::int32_t padded[1024];
   for (std::uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
     padded[e] = static_cast<std::int32_t>((counts[e] + 15u) / 16u * 16u);
@@ -601,11 +601,11 @@ __global__ void RoutedScatterKernel(const std::int32_t* __restrict__ ids,
 }  // namespace
 
 void RoutedCompactClearing(const std::int32_t* ids, std::uint32_t* counts,
-                   std::int32_t* pad_bounds, std::int32_t* cursors,
-                   std::int32_t* rows_token, std::int32_t* rows_slot,
-                   std::uint32_t n_tokens, std::uint32_t k,
-                   std::uint32_t n_experts, bool clear_counts,
-                   hipStream_t stream) {
+                           std::int32_t* pad_bounds, std::int32_t* cursors,
+                           std::int32_t* rows_token, std::int32_t* rows_slot,
+                           std::uint32_t n_tokens, std::uint32_t k,
+                           std::uint32_t n_experts, bool clear_counts,
+                           hipStream_t stream) {
   const std::size_t slots = static_cast<std::size_t>(n_tokens) * k;
   hipLaunchKernelGGL(RoutedPadBoundsKernel, dim3(1), dim3(1024), 0, stream,
                      counts, pad_bounds, cursors, rows_token, rows_slot,

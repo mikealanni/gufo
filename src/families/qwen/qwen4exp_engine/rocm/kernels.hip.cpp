@@ -2056,9 +2056,10 @@ void QuantizeQ8Tiled(const float* x, void* out, std::size_t batch,
 #include <cstdlib>
 #include <hipcub/block/block_reduce.hpp>
 #include <mutex>
-#include "src/runtime/quant/ggml_dequant.hpp"
+
 #include "src/families/qwen/hip_common/quant_ops.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -2078,15 +2079,16 @@ __device__ __forceinline__ std::uint32_t GdnOneTokens(const GdnCheckpoint& c) {
 /// them as block_q8_0 (half scale, 32 int8).
 __global__ void Q6KToQ8Kernel(const void* src, void* dst,
                               std::size_t n_blocks) {
-  const std::size_t blk = static_cast<std::size_t>(blockIdx.x) *
-                              (blockDim.x / 32) +
-                          threadIdx.x / 32;
+  const std::size_t blk =
+      static_cast<std::size_t>(blockIdx.x) * (blockDim.x / 32) +
+      threadIdx.x / 32;
   if (blk >= n_blocks) {
     return;
   }
   const std::uint32_t lane = threadIdx.x % 32;
   const std::size_t e = blk * 32 + lane;
-  const float v = RowElement(src, WeightType::kQ6_K, static_cast<std::uint32_t>(e));
+  const float v =
+      RowElement(src, WeightType::kQ6_K, static_cast<std::uint32_t>(e));
   float amax = fabsf(v);
   for (int offset = 16; offset > 0; offset >>= 1) {
     amax = fmaxf(amax, XorLane(amax, offset));
@@ -3377,7 +3379,6 @@ __device__ __forceinline__ float Nv4Scale(std::uint32_t x) {
   return x == 0x7F ? 0.0F : v;
 }
 
-
 __global__ void ResToHalfKernel(const float* __restrict__ src,
                                 __half* __restrict__ dst, std::size_t groups) {
   const std::size_t g =
@@ -3786,7 +3787,6 @@ std::string_view AllocationOwner(const void* p, std::size_t* offset,
   return best;
 }
 
-
 // Convolution of the channels [c_begin, channels) whose projection rows came
 // from elsewhere (the NPU): every token, from the raw rows and the history.
 __global__ void SsmConvRangeKernel(const float* qkv, const float* w,
@@ -4069,7 +4069,6 @@ bool DequantizeHalf(const void* w, core::GgmlType type, __half* out,
   }
   return false;
 }
-
 
 // ---- NPU staging: block-float (v8bfp16ebs8) tiles for the XDNA2 GEMM -------
 // The NPU kernel (M = 4096 tokens, K = 2560, N = 1024) reads A and B as streams
@@ -4579,8 +4578,8 @@ void EmbedTokensQuant(const void* table, std::uint32_t type,
 
 void DequantRowsToHalf(const void* weights, std::uint32_t type, std::uint32_t k,
                        std::size_t rows, __half* out, hipStream_t stream) {
-  const std::size_t row_bytes = gufo::core::QuantizedRowBytes(
-      static_cast<gufo::core::GgmlType>(type), k);
+  const std::size_t row_bytes =
+      gufo::core::QuantizedRowBytes(static_cast<gufo::core::GgmlType>(type), k);
   const std::size_t groups = rows * (k / 16);
   hipLaunchKernelGGL(
       DequantRowsHalfKernel, dim3(Blocks(groups)), dim3(kThreads), 0, stream,
@@ -4589,8 +4588,8 @@ void DequantRowsToHalf(const void* weights, std::uint32_t type, std::uint32_t k,
 
 void RequantToQ8_0(const void* src, std::uint32_t type, std::uint32_t k,
                    std::size_t rows, void* dst, hipStream_t stream) {
-  const std::size_t row_bytes = gufo::core::QuantizedRowBytes(
-      static_cast<gufo::core::GgmlType>(type), k);
+  const std::size_t row_bytes =
+      gufo::core::QuantizedRowBytes(static_cast<gufo::core::GgmlType>(type), k);
   const std::size_t blocks = rows * (k / 32);
   hipLaunchKernelGGL(RequantToQ8_0Kernel, dim3(Blocks(blocks)), dim3(kThreads),
                      0, stream, static_cast<const std::uint8_t*>(src), type,
@@ -4886,10 +4885,10 @@ constexpr int kGc = 64;
 
 constexpr std::size_t GdnChunkScratchBytes(std::size_t n_tokens) {
   const std::size_t chunks = n_tokens / kGc;
-  return chunks * (std::size_t{kGkh} * 3 * kGc * kGd * 2 +  // K, Q, K^T
-                   std::size_t{kGkh} * 2 * kGc * kGc * 2 +  // KK, QK
-                   std::size_t{kGhMax} * 2 * kGc * kGc * 2 +   // X, M
-                   std::size_t{kGhMax} * 2 * kGc * 4);         // G, w
+  return chunks * (std::size_t{kGkh} * 3 * kGc * kGd * 2 +    // K, Q, K^T
+                   std::size_t{kGkh} * 2 * kGc * kGc * 2 +    // KK, QK
+                   std::size_t{kGhMax} * 2 * kGc * kGc * 2 +  // X, M
+                   std::size_t{kGhMax} * 2 * kGc * 4);        // G, w
 }
 
 std::size_t GdnChunkScratchBytesFor(std::size_t n_tokens) {
@@ -5338,7 +5337,6 @@ void WarmRangesLaunch(const WarmRanges& ranges, std::uint32_t blocks,
                      ranges, nullptr);
 }
 
-
 // Debug aid (GUFO_SELECT_CHECK=1): compares the shipped masks and scores with
 // an F32-scored rerun and reports the differences on stderr.
 __global__ void SelectCompareKernel(
@@ -5384,7 +5382,6 @@ __global__ void SelectCompareKernel(
   if (threadIdx.x == 0)
     atomicAdd(&stats[3], 1ULL);
 }
-
 
 __global__ void FillF32Kernel(float* p, float v, std::size_t n) {
   const std::size_t i =
@@ -5434,7 +5431,6 @@ bool StaleScan(const float* p, float magic, std::size_t n, unsigned host[50],
   (void)hipFree(dev);
   return ok;
 }
-
 
 __global__ void NanScanKernel(const unsigned int* words, std::size_t count,
                               int is_half, int* flags) {

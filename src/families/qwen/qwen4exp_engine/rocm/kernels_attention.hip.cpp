@@ -2830,17 +2830,18 @@ bool PrepareKvHeads(const float* packed, std::uint32_t stride,
                     std::uint32_t kv_heads, std::uint32_t d,
                     std::uint32_t rotary_dim, const std::uint32_t* start_pos,
                     float theta, float eps, hipStream_t stream,
-                    const qwen::vision::DeviceRope* rope, const YarnRope& yarn) {
+                    const qwen::vision::DeviceRope* rope,
+                    const YarnRope& yarn) {
   if (d == 0 || d > 256 || rotary_dim == 0 || rotary_dim > d ||
       rotary_dim % 2 != 0 || kv_heads == 0 || heads % 4 != 0) {
     return false;
   }
-  hipLaunchKernelGGL(
-      (PrepareAttentionKernel<4, false, false, false>),
-      dim3(n_tokens, (kv_heads + 3) / 4), dim3(kThreads), 0, stream, packed,
-      stride, nullptr, k_gamma, nullptr, nullptr, k_cache, v_cache, heads,
-      kv_heads, d, rotary_dim, start_pos, theta, eps, rope, yarn,
-      AttentionBatchTable{}, 0U, nullptr, 0U, 0U, 0U, heads / 4);
+  hipLaunchKernelGGL((PrepareAttentionKernel<4, false, false, false>),
+                     dim3(n_tokens, (kv_heads + 3) / 4), dim3(kThreads), 0,
+                     stream, packed, stride, nullptr, k_gamma, nullptr, nullptr,
+                     k_cache, v_cache, heads, kv_heads, d, rotary_dim,
+                     start_pos, theta, eps, rope, yarn, AttentionBatchTable{},
+                     0U, nullptr, 0U, 0U, 0U, heads / 4);
   return true;
 }
 

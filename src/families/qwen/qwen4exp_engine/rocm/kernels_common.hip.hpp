@@ -8,6 +8,7 @@
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
+
 #include <cmath>
 #include <cstdint>
 #include <hipcub/block/block_radix_sort.hpp>
@@ -298,10 +299,10 @@ __device__ __forceinline__ float RowElement(const void* row, WeightType type,
       const std::uint32_t lane = within & 31U;
       const std::uint8_t* ql = blk + (half * 64U);
       const std::uint8_t nibble =
-          segment < 2U ? static_cast<std::uint8_t>(ql[lane + (segment * 32U)] &
-                                                   15U)
-                       : static_cast<std::uint8_t>(
-                             ql[lane + ((segment - 2U) * 32U)] >> 4U);
+          segment < 2U
+              ? static_cast<std::uint8_t>(ql[lane + (segment * 32U)] & 15U)
+              : static_cast<std::uint8_t>(ql[lane + ((segment - 2U) * 32U)] >>
+                                          4U);
       const std::uint8_t high = static_cast<std::uint8_t>(
           (blk[128U + (half * 32U) + lane] >> (segment * 2U)) & 3U);
       const std::int8_t sc = static_cast<std::int8_t>(

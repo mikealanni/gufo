@@ -6,9 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <string_view>
-#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include <gufo/ext/sampling.hpp>
+#include <string_view>
 #include <vector>
 
 #include "src/families/qwen/hip_common/rope.hpp"
@@ -18,6 +17,7 @@
 #include "src/families/qwen/qwen4exp_model/ngram.hpp"
 #include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
 #include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 
 /// Model-private HIP launchers for everything outside the quantized GEMM
 /// tier. Activations are row-major float32 [tokens][dim] unless noted; every
@@ -664,8 +664,8 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
                    hipEvent_t z_ready = nullptr, void* fused_state = nullptr,
                    GdnAlphaBeta projection = {}, GdnPending pending = {},
                    const std::uint8_t* const* z_streams = nullptr,
-                   std::uint32_t z_stream_stride = 0, std::uint32_t z_tokens = 0,
-                   std::uint32_t z_gpu_cols = 0);
+                   std::uint32_t z_stream_stride = 0,
+                   std::uint32_t z_tokens = 0, std::uint32_t z_gpu_cols = 0);
 
 /// Bytes of the zeroed device state GatedDeltaNet's `fused_state` points to.
 /// With it, a pass of one to eight rows that keeps its convolution history
@@ -1326,13 +1326,6 @@ bool DetileQ8_0(const void* tiled, void* dst, std::uint32_t rows,
                 std::uint32_t cols, hipStream_t stream);
 
 constexpr std::uint32_t kRoutedTileSegments = 4;
-
-
-
-
-
-
-
 
 /// Byte ranges a decode pass reads soon (weights): WarmRanges reads them so
 /// that their later reads hit the last-level cache (MALL).

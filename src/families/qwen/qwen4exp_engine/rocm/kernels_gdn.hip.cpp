@@ -132,7 +132,6 @@ __device__ __forceinline__ void GdnPrepBody(
   }
 }
 
-
 /// L2-normalizes the convolved q and k of one (token, key head) into the
 /// packed [t][kh][d] buffers the recurrence streams from, so the serial loop
 /// carries no block-wide reductions. One wave per (token, head) row.
@@ -1688,23 +1687,20 @@ void HistoryPrefix(const float* in, std::uint32_t stride, const float* history,
                      destination, tokens, channels, history_rows);
 }
 
-bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
-                   std::uint32_t z_stride, const float* alpha_beta,
-                   const float* conv_w, const float* a, const float* dt,
-                   const float* norm_w, float* conv_state, float* conv_scratch,
-                   float* qn, float* kn, float* raw, float* state, float* out,
-                   void* out_q8, RollbackRows state_snapshots,
-                   RollbackRows conv_snapshots, std::uint32_t n_tokens,
-                   std::uint32_t k_heads, std::uint32_t v_heads,
-                   std::uint32_t d, std::uint32_t kernel, bool row_split,
-                   bool convolved, float eps, hipStream_t stream,
-                   __half* out_half, GdnCheckpoint checkpoint,
-                   std::uint32_t out_half_stride, void* out_q8_1,
-                   hipEvent_t z_ready, void* fused_state,
-                   GdnAlphaBeta projection, GdnPending pending,
-                   const std::uint8_t* const* z_streams,
-                   std::uint32_t z_stream_stride, std::uint32_t z_tokens,
-                   std::uint32_t z_gpu_cols) {
+bool GatedDeltaNet(
+    const float* qkv, std::uint32_t qkv_stride, const float* z,
+    std::uint32_t z_stride, const float* alpha_beta, const float* conv_w,
+    const float* a, const float* dt, const float* norm_w, float* conv_state,
+    float* conv_scratch, float* qn, float* kn, float* raw, float* state,
+    float* out, void* out_q8, RollbackRows state_snapshots,
+    RollbackRows conv_snapshots, std::uint32_t n_tokens, std::uint32_t k_heads,
+    std::uint32_t v_heads, std::uint32_t d, std::uint32_t kernel,
+    bool row_split, bool convolved, float eps, hipStream_t stream,
+    __half* out_half, GdnCheckpoint checkpoint, std::uint32_t out_half_stride,
+    void* out_q8_1, hipEvent_t z_ready, void* fused_state,
+    GdnAlphaBeta projection, GdnPending pending,
+    const std::uint8_t* const* z_streams, std::uint32_t z_stream_stride,
+    std::uint32_t z_tokens, std::uint32_t z_gpu_cols) {
   const std::uint32_t channels = 2 * k_heads * d + v_heads * d;
   const std::size_t count = static_cast<std::size_t>(n_tokens) * channels;
   const bool saved_history = !convolved && kernel == kSsmConvTaps &&
@@ -1714,12 +1710,12 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
       HistoryPrefix(qkv, qkv_stride, conv_state, checkpoint.history[i],
                     checkpoint.tokens[i], channels, kernel - 1, stream);
   // One launch for a decode pass (see GdnDecodeFusedKernel).
-  const bool fused_decode =
-      fused_state != nullptr && saved_history && d == kGdnDim &&
-      channels % kThreads == 0 && v_heads <= kGdnFusedMaxHeads &&
-      out_q8 == nullptr && out_half == nullptr && checkpoint.count == 0 &&
-      z_ready == nullptr && z_streams == nullptr &&
-      !(row_split && state_snapshots.rows[0] == nullptr);
+  const bool fused_decode = fused_state != nullptr && saved_history &&
+                            d == kGdnDim && channels % kThreads == 0 &&
+                            v_heads <= kGdnFusedMaxHeads && out_q8 == nullptr &&
+                            out_half == nullptr && checkpoint.count == 0 &&
+                            z_ready == nullptr && z_streams == nullptr &&
+                            !(row_split && state_snapshots.rows[0] == nullptr);
   // The fused launch projects alpha/beta too, for the shapes LaunchSmallGemm
   // gives its whole-pass rows.
   const bool fused_projection =
@@ -1896,12 +1892,11 @@ bool GatedDeltaNet(const float* qkv, std::uint32_t qkv_stride, const float* z,
   if (z_ready != nullptr &&
       hipStreamWaitEvent(stream, z_ready, 0) != hipSuccess)
     return false;
-  hipLaunchKernelGGL(GdnEpilogueKernel<false>,
-                     dim3((n_tokens * v_heads + waves - 1) / waves),
-                     dim3(kThreads), 0, stream, raw, z, z_stride, norm_w, out,
-                     out_q8, out_half, n_tokens * v_heads, v_heads, eps,
-                     nullptr, 0, out_q8_1_rows, out_half_stride, z_streams,
-                     z_stream_stride, z_tokens, z_gpu_cols);
+  hipLaunchKernelGGL(
+      GdnEpilogueKernel<false>, dim3((n_tokens * v_heads + waves - 1) / waves),
+      dim3(kThreads), 0, stream, raw, z, z_stride, norm_w, out, out_q8,
+      out_half, n_tokens * v_heads, v_heads, eps, nullptr, 0, out_q8_1_rows,
+      out_half_stride, z_streams, z_stream_stride, z_tokens, z_gpu_cols);
   return true;
 }
 
