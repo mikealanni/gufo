@@ -51,30 +51,6 @@ struct QwenRecurrentStateIo {
   }
 };
 
-/// Source and destination of one recurrent-state pass. The pass that follows a
-/// rollback pin reads the pinned buffers and writes the other pair; every
-/// other pass updates in place, so `*_in == *_out`. Every kernel loads its
-/// whole state tile before storing, so the two forms are bit-identical.
-struct QwenRecurrentStateIo {
-  const float* conv_in{nullptr};
-  float* conv_out{nullptr};
-  const void* recurrent_in{nullptr};
-  void* recurrent_out{nullptr};
-
-  [[nodiscard]] static constexpr QwenRecurrentStateIo InPlace(
-      float* conv, void* recurrent) noexcept {
-    return {conv, conv, recurrent, recurrent};
-  }
-  /// The in-place view for further launches of the same pass once the first
-  /// has written `*_out`.
-  [[nodiscard]] constexpr QwenRecurrentStateIo Continued() const noexcept {
-    return InPlace(conv_out, recurrent_out);
-  }
-  [[nodiscard]] constexpr bool Diverges() const noexcept {
-    return conv_in != conv_out || recurrent_in != recurrent_out;
-  }
-};
-
 struct SsmSequenceState {
   QwenRecurrentStateIo state;
   SsmReplayCapture replay;
@@ -186,7 +162,7 @@ void LaunchBatchedSSMConvRecurrenceRowSplit(
     std::size_t qkv_size, std::uint32_t num_key_heads, std::uint32_t num_heads,
     std::uint32_t key_dim, std::uint32_t val_dim, hipStream_t stream = nullptr,
     QwenRecurrentStateStorage state_storage = QwenRecurrentStateStorage::kFp32,
-    void* fp16_out = nullptr, bool skip_post_norm = false);
+    void* fp16_out = nullptr);
 
 }  // namespace gufo::hip
 

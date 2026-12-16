@@ -766,30 +766,6 @@ static __device__ __forceinline__ float vec_dot_q8_0_q8_1(
     return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, __low2half(bq8_1->ds));
 }
 
-// Loom's 4-row-grouped Q8_0 layout: a group's F16 scales (k-major), then its
-// codes. The products and their order are vec_dot_q8_0_q8_1's.
-static __device__ __forceinline__ float vec_dot_q8_0_q8_1_tiled(
-    const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
-    const int& row, const int& kbx, const int& iqs, const int& blocks_per_row) {
-  const uint8_t* group =
-      (const uint8_t*)vbq + (size_t(row) >> 2) * (136 * size_t(blocks_per_row));
-  const size_t lane = size_t(kbx) * 4 + (row & 3);
-  const half d = *(const half*)(group + lane * 2);
-  const int* qs = (const int*)(group + 8 * size_t(blocks_per_row) + lane * 32);
-
-  int v[VDR_Q8_0_Q8_1_MMVQ];
-  int u[VDR_Q8_0_Q8_1_MMVQ];
-
-#pragma unroll
-  for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
-    v[i] = qs[iqs + i];
-    u[i] = get_int_b4(bq8_1->qs, iqs + i);
-  }
-
-  return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(
-      v, u, d, __low2half(bq8_1->ds));
-}
-
 static __device__ __forceinline__ float vec_dot_q2_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
