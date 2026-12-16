@@ -233,9 +233,7 @@ public:
     std::string error;
     auto probe = model_->CreateSession(max_context_, &error);
     if (probe == nullptr) {
-      server::Logger::Warn("loader",
-                           "event=session_probe_failed reason=" + error);
-      return;
+      throw std::runtime_error("Failed to create Inkling session: " + error);
     }
     if (draft_width_ > 0) {
       probe->PrepareDraft();
@@ -360,6 +358,10 @@ public:
           return sampling::ConstraintVocabulary::Piece{
               tokenizer_->DecodeTokenCopy(id), IsStop(id)};
         });
+  }
+
+  [[nodiscard]] std::uint32_t VocabularySize() const override {
+    return static_cast<std::uint32_t>(tokenizer_->GetVocabSize());
   }
 
   [[nodiscard]] std::vector<TextRunnerToken> Tokenize(

@@ -20,6 +20,9 @@ void inkling_provider_register(gufo::ext::Registry& registry) {
       .create = &gufo::models::inkling::CreateInklingTextRunner,
       // NVFP4 (ggml type 40) is unsized to core; the extension sizes it.
       .accepts_unsized_tensors = true,
+      .speculative_defaults = {{.backend = "dflash2",
+                                .max_draft_tokens = 7,
+                                .min_draft_tokens = 1}},
   });
 #endif
 }
