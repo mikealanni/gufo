@@ -63,10 +63,14 @@ endif()
 
 add_library(gufo_qwen_legacy_rocm STATIC EXCLUDE_FROM_ALL
   kernels.hip.cpp
+  w8a8_wave64.hip
   glm_matvec.hip.cpp
+  weight_upload.cpp
   ${QWEN_LEGACY_NPU_SOURCES})
-set_source_files_properties(kernels.hip.cpp glm_matvec.hip.cpp
+set_source_files_properties(kernels.hip.cpp w8a8_wave64.hip glm_matvec.hip.cpp
   PROPERTIES LANGUAGE HIP)
+set_source_files_properties(w8a8_wave64.hip
+  PROPERTIES COMPILE_OPTIONS "-mwavefrontsize64")
 set_target_properties(gufo_qwen_legacy_rocm PROPERTIES
   HIP_STANDARD 20
   HIP_STANDARD_REQUIRED ON

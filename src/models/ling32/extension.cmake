@@ -23,6 +23,7 @@ gufo_extension_target(
   NAME gufo_ling32_hip
   SOURCES
     provider.cpp
+    runner.cpp
   LINK_LIBRARIES
     gufo_ling32
     gufo_qwen_legacy_rocm
