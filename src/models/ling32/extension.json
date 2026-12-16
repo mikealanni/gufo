@@ -56,7 +56,7 @@
   "docs": {
     "title": "Ling 3.2 Air",
     "inputs": "BailingMoE3 GGUF",
-    "guide": "docs/models/ling-3.2-air.md"
+    "guide": "docs/models/ling-3.2/README.md"
   },
   "test_labels": [
     "ling32"

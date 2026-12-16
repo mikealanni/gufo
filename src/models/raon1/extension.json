@@ -53,7 +53,7 @@
   "docs": {
     "title": "Raon-1 mini",
     "inputs": "Raon-1 GGUF; text",
-    "guide": "docs/models/raon-1-mini.md"
+    "guide": "docs/models/raon1/README.md"
   },
   "test_labels": [
     "raon1"

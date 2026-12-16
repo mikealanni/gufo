@@ -75,7 +75,7 @@
   "docs": {
     "title": "Inkling",
     "inputs": "Inkling 2 GGUF; text",
-    "guide": "docs/models/inkling.md"
+    "guide": "docs/models/inkling/README.md"
   },
   "test_labels": [
     "inkling"
