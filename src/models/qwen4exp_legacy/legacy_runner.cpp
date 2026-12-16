@@ -133,7 +133,18 @@ private:
 
 class LegacyTextRunner::Adapter final : public cache::Adapter {
 public:
-  explicit Adapter(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+  explicit Adapter(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {
+    if (impl_->settings.max_snapshot_bytes != 0) {
+      descriptor_ = cache::ComponentDescriptor{
+          .id = kStateComponent,
+          .layout_version = 1,
+          .kind = cache::ComponentKind::kPrivateState,
+          .row_bytes = 0,
+          .rows_per_chunk = 0,
+          .state_bytes = impl_->settings.max_snapshot_bytes,
+          .window_rows = 0};
+    }
+  }
 
   [[nodiscard]] std::vector<cache::BackingClass> BackingPlan(
       std::size_t ram_bytes) const override {
@@ -157,14 +168,6 @@ public:
     if (StateBytes() == 0) {
       return {};
     }
-    descriptor_ =
-        cache::ComponentDescriptor{.id = kStateComponent,
-                                   .layout_version = 1,
-                                   .kind = cache::ComponentKind::kPrivateState,
-                                   .row_bytes = 0,
-                                   .rows_per_chunk = 0,
-                                   .state_bytes = StateBytes(),
-                                   .window_rows = 0};
     return {&descriptor_, 1};
   }
 
@@ -349,7 +352,7 @@ private:
   }
 
   std::shared_ptr<Impl> impl_;
-  mutable cache::ComponentDescriptor descriptor_{};
+  cache::ComponentDescriptor descriptor_{};
 };
 
 class LegacyTextRunner::State final : public ext::TextRunnerState {
