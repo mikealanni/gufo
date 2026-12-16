@@ -188,6 +188,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
                                      std::span<const ext::TextRunnerToken>) {
     static_cast<GlmSession&>(session).ResetDraftPolicy();
   };
+  settings.tool_dialect_id = "glm53";
   settings.tokenize = [tokenizer](std::string_view text) {
     const auto tokens = tokenizer->Encode(text);
     return std::vector<ext::TextRunnerToken>(tokens.begin(), tokens.end());
