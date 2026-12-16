@@ -423,3 +423,47 @@ std::unique_ptr<QwenGpuExecutor> QwenGpuExecutor::CreateFromGguf(
 
 }  // namespace gufo::hip
 #endif  // defined(ENGINE_ENABLE_HIP)
+
+namespace gufo::models::qwen4exp_legacy::rocm {
+void RegisterQwen27bNpuFfn();
+}
+
+namespace gufo::hip {
+
+QwenNpuFfn* QwenGpuModel::NpuFfn() const {
+  (void)Iu4();
+  std::call_once(npu_once_, [this] {
+    if (std::getenv("GUFO_NPU_DIR") == nullptr)
+      return;
+    models::qwen4exp_legacy::rocm::RegisterQwen27bNpuFfn();
+    std::string error;
+    npu_ffn_ = CreateQwenNpuFfn(weights_, &error);
+    if (npu_ffn_ == nullptr && !error.empty())
+      std::fprintf(stderr, "NPU off: %s\n", error.c_str());
+  });
+  return npu_ffn_.get();
+}
+
+Iu4Weights* QwenGpuModel::Iu4() const {
+  std::call_once(iu4_once_, [this] {
+    const char* path = std::getenv("GUFO_IU4_ARTIFACT");
+    if (path == nullptr)
+      return;
+    auto loaded = std::make_unique<Iu4Weights>();
+    std::string error;
+    if (!loaded->Load(path, weights_.config.num_layers, &error)) {
+      std::fprintf(stderr, "int4 prefill off: %s\n", error.c_str());
+      return;
+    }
+    iu4_ = std::move(loaded);
+    setenv("GUFO_QWEN_NPU_FFN_SLICES", "10", 0);
+    for (const char* name :
+         {"GUFO_QWEN_NPU_QKV_SLICES", "GUFO_QWEN_NPU_GATE_SLICES",
+          "GUFO_QWEN_NPU_DOWN_SLICES", "GUFO_QWEN_NPU_SSM_OUT_SLICES",
+          "GUFO_QWEN_NPU_ATTN_Q_SLICES", "GUFO_QWEN_NPU_ATTN_O_SLICES"})
+      setenv(name, "0", 0);
+  });
+  return iu4_.get();
+}
+
+}  // namespace gufo::hip

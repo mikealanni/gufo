@@ -11,6 +11,7 @@
 #include "src/families/qwen/hip_common/gemm_route.hpp"
 #include "src/families/qwen/kernels/ops.hpp"
 #include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
+#include "src/families/qwen/kernels/ops/iu4.hpp"
 #include "src/models/qwen/hip/executor.hpp"
 
 namespace gufo::hip {
@@ -130,7 +131,46 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
   vision_input_.Inject(scratch.decode.hidden.data(), start_pos, batch_size,
                        hidden_size, 1, arena_.stream);
 
-  const bool half_prefill = UseQwen27bFp16Prefill(weights_, batch_size);
+  const int bank = 0;
+  Iu4Weights* const iu4_weights = model_->Iu4();
+  const bool iu4 =
+      iu4_weights != nullptr && batch_size >= 256 && !config.IsMoe() &&
+      config.hidden_size == 5120 && config.intermediate_size == 17408 &&
+      config.num_layers == 64 && iu4_weights->layers() == config.num_layers &&
+      config.AttentionSize() == 6144 && config.ssm_inner_size == 6144 &&
+      !Adapted;
+  const std::size_t iu4_padded = (batch_size + 127) / 128 * 128;
+  if (iu4) {
+    const std::size_t tile_need = iu4_padded * 17408 / 2;
+    const std::size_t scale_need = (17408 / 128) * iu4_padded * sizeof(float);
+    if (iu4_tile_bytes_[bank] < tile_need) {
+      if (iu4_tiles_[bank] != nullptr)
+        HIP_CHECK(hipFree(iu4_tiles_[bank]));
+      iu4_tiles_[bank] = nullptr;
+      HIP_CHECK(hipMalloc(&iu4_tiles_[bank], tile_need));
+      iu4_tile_bytes_[bank] = tile_need;
+    }
+    if (iu4_scale_bytes_[bank] < scale_need) {
+      if (iu4_scales_[bank] != nullptr)
+        HIP_CHECK(hipFree(iu4_scales_[bank]));
+      iu4_scales_[bank] = nullptr;
+      HIP_CHECK(hipMalloc(&iu4_scales_[bank], scale_need));
+      iu4_scale_bytes_[bank] = scale_need;
+    }
+  }
+  const auto iu4_gemm = [&](const Iu4Projection& p, float* output,
+                            bool accumulate, std::size_t row_begin = 0) {
+    LaunchIu4Gemm(p.tiles, p.scales, iu4_tiles_[bank], iu4_scales_[bank],
+                  output, accumulate, p.padded_rows, row_begin, batch_size,
+                  iu4_padded, p.cols, arena_.stream, p.rows, p.rows);
+  };
+  const auto iu4_quantize = [&](const float* x, const float* awq, std::size_t k,
+                                bool remap_gdn_heads) {
+    LaunchIu4Quantize(x, awq, iu4_weights->signs(), remap_gdn_heads, batch_size,
+                      iu4_padded, k, iu4_tiles_[bank], iu4_scales_[bank],
+                      arena_.stream);
+  };
+  const bool half_prefill = iu4 || UseQwen27bFp16Prefill(weights_, batch_size);
   const auto gemm_weight = [&](const models::QwenTensorRef& w,
                                const void* bf16_input, const float* fp32_input,
                                float* output, std::size_t m, std::size_t k,
@@ -235,7 +275,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     // Keep its original 256-token GEMM tile, including the original tail mask
     // and FP16 rounding boundaries.
     const bool final_output_tile =
-        half_prefill && l + 1 == config.num_layers &&
+        half_prefill && !iu4 && l + 1 == config.num_layers &&
         (!capture_prompt_hidden_ ||
          (target_layer_count != 0 &&
           !arena_.GetTargetLayerCaptureIndex(l).has_value()));
@@ -299,7 +339,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
         is_q8(layer.ffn_gate) && is_q8(layer.ffn_up);
 
     // Pre-layer RMSNorm (generates BF16 into d_scratch_bf16 directly)
-    if (half_prefill) {
+    if (iu4) {
+      LaunchIu4NormQuantize(
+          arena_.d_hidden, static_cast<const float*>(layer.attn_norm.data),
+          iu4_weights
+              ->Find(l, layer.is_full_attention ? Iu4Role::kAttnQ
+                                                : Iu4Role::kSsmQkv)
+              .awq,
+          iu4_weights->signs(), eps, batch_size, iu4_padded, hidden_size,
+          iu4_tiles_[bank], iu4_scales_[bank], arena_.stream, nullptr);
+    } else if (half_prefill) {
       LaunchBatchedRMSNormFp16(arena_.d_hidden, nullptr,
                                static_cast<const float*>(layer.attn_norm.data),
                                nullptr, arena_.d_scratch_bf16, batch_size,
@@ -337,6 +386,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                      arena_.d_scratch_q8_act, batch_size,
                                      hidden_size, arena_.stream);
       }
+      if (iu4) {
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kAttnQ), arena_.d_ssm_qkv, false);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kAttnK), arena_.d_k, false);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kAttnV), arena_.d_v, false);
+      } else {
       gemm_weight(layer.attn_q, arena_.d_scratch_bf16, arena_.d_normed,
                   arena_.d_ssm_qkv, q_projection_size, hidden_size,
                   arena_.d_scratch_q8_act);
@@ -344,6 +398,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                   arena_.d_k, kv_size, hidden_size, arena_.d_scratch_q8_act);
       gemm_weight(layer.attn_v, arena_.d_scratch_bf16, arena_.d_normed,
                   arena_.d_v, kv_size, hidden_size, arena_.d_scratch_q8_act);
+      }
       add_input(kLoraAttnQ, arena_.d_ssm_qkv, batch_size);
       add_input(kLoraAttnK, arena_.d_k, batch_size);
       add_input(kLoraAttnV, arena_.d_v, batch_size);
@@ -478,7 +533,11 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       // from FP32 drops one launch and one round trip (about 75 MB per layer
       // at batch 2048) and keeps the activation's full precision going into the
       // Q8_1 codes instead of rounding to BF16 first.
-      if (half_prefill) {
+      if (iu4) {
+        iu4_quantize(arena_.d_ssm_out,
+                     iu4_weights->Find(l, Iu4Role::kAttnO).awq, attention_size,
+                     false);
+      } else if (half_prefill) {
         LaunchFloatToFp16(arena_.d_ssm_out + output_first_row * attention_size,
                           arena_.d_scratch_bf16, output_rows * attention_size,
                           arena_.stream);
@@ -493,7 +552,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                      arena_.d_scratch_q8_act, batch_size,
                                      attention_size, arena_.stream);
       }
-      if (half_prefill) {
+      if (iu4) {
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kAttnO), arena_.d_hidden, true);
+      } else if (half_prefill) {
         half_output(LoraSite(l, kLoraMixerOut), layer.attn_output,
                     arena_.d_scratch_bf16, arena_.d_attn_out, output_hidden,
                     output_rows, attention_size);
@@ -515,6 +576,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                      arena_.d_scratch_q8_act, batch_size,
                                      hidden_size, arena_.stream);
       }
+      if (iu4) {
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kSsmQkv), arena_.d_ssm_qkv,
+                 false);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kSsmZ), arena_.d_ssm_gate,
+                 false);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kSsmA), arena_.d_alpha_buf,
+                 false);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kSsmB), arena_.d_beta_buf,
+                 false);
+      } else {
       gemm_weight(layer.attn_qkv, arena_.d_scratch_bf16, arena_.d_normed,
                   arena_.d_ssm_qkv, ssm_qkv_size, hidden_size,
                   arena_.d_scratch_q8_act);
@@ -527,6 +598,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       gemm_weight(layer.ssm_beta, arena_.d_scratch_bf16, arena_.d_normed,
                   arena_.d_beta_buf, time_step_rank, hidden_size,
                   arena_.d_scratch_q8_act);
+      }
       // Before the replay capture, so a replayed state is the adapted one.
       add_input(kLoraSsmQkv, arena_.d_ssm_qkv, batch_size);
       add_input(kLoraSsmGate, arena_.d_ssm_gate, batch_size);
@@ -553,6 +625,7 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                       config.SsmValueSize()),
           arena_.d_ssm_kq_scales != nullptr &&
               arena_.d_ssm_alpha_beta != nullptr);
+      const bool iu4_fused_post_norm = iu4 && ssm_row_split;
       if (ssm_row_split) {
         LaunchBatchedSSMConvRecurrenceRowSplit(
             arena_.d_ssm_qkv, static_cast<const float*>(layer.ssm_conv1d.data),
@@ -567,7 +640,8 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
             config.ssm_group_count, config.ssm_time_step_rank,
             config.ssm_state_size, config.SsmValueSize(), arena_.stream,
             arena_.GetRecurrentStateStorage(),
-            half_prefill ? arena_.d_scratch_bf16 : nullptr);
+            (half_prefill && !iu4) ? arena_.d_scratch_bf16 : nullptr,
+            iu4_fused_post_norm);
       } else {
         LaunchBatchedSSMConvRecurrence(
             arena_.d_ssm_qkv, static_cast<const float*>(layer.ssm_conv1d.data),
@@ -581,7 +655,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
             arena_.GetRecurrentStateStorage());
       }
 
-      if (half_prefill) {
+      if (iu4) {
+        // quantized below
+      } else if (half_prefill) {
         if (!ssm_row_split) {
           LaunchFloatToFp16(arena_.d_ssm_out, arena_.d_scratch_bf16,
                             batch_size * ssm_inner_size, arena_.stream);
@@ -599,7 +675,20 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
                                      arena_.d_scratch_q8_act, batch_size,
                                      ssm_inner_size, arena_.stream);
       }
-      if (half_prefill) {
+      if (iu4) {
+        if (iu4_fused_post_norm) {
+          LaunchIu4PostNormGateQuantize(
+              arena_.d_ssm_out, static_cast<const float*>(layer.ssm_norm.data),
+              arena_.d_ssm_gate, iu4_weights->Find(l, Iu4Role::kSsmOut).awq,
+              iu4_weights->signs(), batch_size, iu4_padded, ssm_inner_size,
+              iu4_tiles_[bank], iu4_scales_[bank], arena_.stream);
+        } else {
+          iu4_quantize(arena_.d_ssm_out,
+                       iu4_weights->Find(l, Iu4Role::kSsmOut).awq,
+                       ssm_inner_size, true);
+        }
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kSsmOut), arena_.d_hidden, true);
+      } else if (half_prefill) {
         half_output(LoraSite(l, kLoraMixerOut), layer.ssm_out,
                     arena_.d_scratch_bf16, arena_.d_attn_out, arena_.d_hidden,
                     batch_size, ssm_inner_size);
@@ -618,7 +707,13 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
     }
 
     const bool adapted_ffn_inputs = Adapted && HasFfnInputs(*lora_, l);
-    if (half_prefill) {
+    if (iu4) {
+      LaunchIu4NormQuantize(
+          arena_.d_hidden, static_cast<const float*>(layer.ffn_norm.data),
+          iu4_weights->Find(l, Iu4Role::kFfnGate).awq, iu4_weights->signs(),
+          eps, batch_size, iu4_padded, hidden_size, iu4_tiles_[bank],
+          iu4_scales_[bank], arena_.stream, nullptr);
+    } else if (half_prefill) {
       LaunchBatchedRMSNormFp16(output_hidden, nullptr,
                                static_cast<const float*>(layer.ffn_norm.data),
                                nullptr, arena_.d_scratch_bf16, output_rows,
@@ -678,7 +773,16 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
           IsFusedSwiGluGemmEpilogueSupported(
               layer.ffn_gate.type, batch_size, intermediate_size,
               batch_size * intermediate_size * sizeof(float));
-      if (half_prefill && adapted_ffn_inputs) {
+      if (iu4) {
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnGate), arena_.d_ffn_gate,
+                 false);
+        iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnUp), arena_.d_ffn_up, false);
+        LaunchIu4SwiGluQuantize(
+            arena_.d_ffn_gate, arena_.d_ffn_up, nullptr, nullptr, 0,
+            iu4_weights->Find(l, Iu4Role::kFfnDown).awq, iu4_weights->signs(),
+            batch_size, iu4_padded, intermediate_size, iu4_tiles_[bank],
+            iu4_scales_[bank], arena_.stream);
+      } else if (half_prefill && adapted_ffn_inputs) {
         LaunchBatchedQuantGEMMFp16(layer.ffn_gate.type, layer.ffn_gate.data,
                                    arena_.d_scratch_bf16, arena_.d_ffn_gate,
                                    output_rows, intermediate_size, hidden_size,
@@ -736,7 +840,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       // (about 500 MB per layer at batch 2048) and one kernel launch. Other
       // ffn_down formats still need the FP32/BF16 forms, so they keep the
       // unfused chain.
-      if (half_prefill && adapted_ffn_inputs) {
+      if (iu4) {
+        // quantized by the SwiGLU quantizer above
+      } else if (half_prefill && adapted_ffn_inputs) {
         const auto count = output_rows * intermediate_size;
         LaunchBatchedSwiGLUActivation(arena_.d_ffn_gate, arena_.d_ffn_up,
                                       arena_.d_ffn_act, nullptr, count,
@@ -766,7 +872,9 @@ tokenization::TokenId QwenGpuExecutor::ForwardPromptChunkImpl(
       }
     }
 
-    if (half_prefill) {
+    if (iu4) {
+      iu4_gemm(iu4_weights->Find(l, Iu4Role::kFfnDown), arena_.d_hidden, true);
+    } else if (half_prefill) {
       half_output(LoraSite(l, kLoraFfnDown), layer.ffn_down, ffn_down_input,
                   arena_.d_ffn_out, output_hidden, output_rows,
                   intermediate_size);

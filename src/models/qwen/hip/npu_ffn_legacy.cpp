@@ -590,7 +590,7 @@ private:
 
 }  // namespace
 
-void RegisterQwenNpuFfn() {
+void RegisterQwen27bNpuFfn() {
   hip::SetQwenNpuFfnFactory(&Qwen27bNpuFfn::Create);
 }
 

@@ -70,6 +70,14 @@ QwenGpuExecutor::QwenGpuExecutor(std::shared_ptr<const QwenGpuModel> model,
 }
 
 QwenGpuExecutor::~QwenGpuExecutor() {
+  for (int b = 0; b < 2; ++b) {
+    if (iu4_tiles_[b] != nullptr)
+      (void)hipFree(iu4_tiles_[b]);
+    if (iu4_scales_[b] != nullptr)
+      (void)hipFree(iu4_scales_[b]);
+    if (iu4_npu_half_[b] != nullptr)
+      (void)hipFree(iu4_npu_half_[b]);
+  }
   if (continuation_hooks_)
     continuation_hooks_->BeforeRelease();
   (void)hipStreamSynchronize(arena_.stream);

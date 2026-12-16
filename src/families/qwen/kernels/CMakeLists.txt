@@ -15,6 +15,9 @@ add_library(gufo_qwen_kernels STATIC
   gemv.hip
   gemv_quant.hip
   hipblas_gemm.hip
+  iu4_gemm.hip
+  iu4_gemv.hip
+  iu4_repack.hip
   hipblaslt_gemm.hip
   norm.hip
   prefill_embed.hip

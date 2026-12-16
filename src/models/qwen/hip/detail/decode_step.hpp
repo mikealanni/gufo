@@ -11,6 +11,8 @@ namespace gufo::models {
 struct QwenModelWeights;
 }
 
+#include "src/models/qwen/hip/iu4_weights.hpp"
+
 namespace gufo::hip {
 
 class QwenGpuArena;

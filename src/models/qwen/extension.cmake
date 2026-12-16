@@ -51,6 +51,9 @@ gufo_extension_target(
     hip/executor.cpp
     hip/lora.cpp
     hip/model_loader.cpp
+    hip/iu4_weights.cpp
+    hip/npu_ffn.cpp
+    hip/npu_ffn_legacy.cpp
     hip/prefill.cpp
     hip/prefill_chunk.cpp
     hip/prompt_hidden_buffer.cpp

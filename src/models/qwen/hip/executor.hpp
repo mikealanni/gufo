@@ -9,6 +9,7 @@
 #include <gufo/ext/families/qwen/text/tokenizer.hpp>
 #include <gufo/ext/model_config.hpp>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -34,7 +35,9 @@
 #include "src/families/qwen/hip_common/execution_policy.hpp"
 #include "src/families/qwen/kernels/ops/gemm.hpp"
 #include "src/families/qwen/kernels/ops/ssm.hpp"
+#include "src/models/qwen/hip/iu4_weights.hpp"
 #include "src/models/qwen/hip/lora.hpp"
+#include "src/models/qwen/hip/npu_ffn.hpp"
 #include "src/models/qwen/hip/prompt_hidden_buffer.hpp"
 
 namespace gufo::hip {
@@ -131,8 +134,14 @@ public:
   [[nodiscard]] const DeviceLoraModel& LoraModel() const noexcept {
     return lora_model_;
   }
+  [[nodiscard]] Iu4Weights* Iu4() const;
+  [[nodiscard]] QwenNpuFfn* NpuFfn() const;
 
 private:
+  mutable std::once_flag iu4_once_;
+  mutable std::unique_ptr<Iu4Weights> iu4_;
+  mutable std::once_flag npu_once_;
+  mutable std::unique_ptr<QwenNpuFfn> npu_ffn_;
   // Keep the mapped GGUF storage alive until every registered region is
   // released.
   std::shared_ptr<const core::GgufReader> reader_;
@@ -733,6 +742,12 @@ private:
   const QwenExecutionPolicy policy_;
   QwenGpuArena arena_;
   std::unique_ptr<DeviceLoraPlan> lora_, retired_lora_;
+  std::uint8_t* iu4_tiles_[2]{nullptr, nullptr};
+  float* iu4_scales_[2]{nullptr, nullptr};
+  std::size_t iu4_tile_bytes_[2]{0, 0};
+  std::size_t iu4_scale_bytes_[2]{0, 0};
+  void* iu4_npu_half_[2]{nullptr, nullptr};
+  std::size_t iu4_npu_half_bytes_[2]{0, 0};
   const detail::HipGraphCaptureKey graph_key_;
   detail::HipGraphDecodeExecutor graph_executor_;
   // The decode step of a steering-only plan, keyed by the plan's steering
