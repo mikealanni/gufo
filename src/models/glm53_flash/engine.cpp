@@ -10,7 +10,7 @@
 #include "src/models/glm53_flash/kernels/rocm/matvec.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/families/qwen/qwen4exp_legacy/mtp_sampling.hpp"
+#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 
 namespace gufo::models::glm53_flash {
 

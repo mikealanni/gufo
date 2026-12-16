@@ -6,7 +6,8 @@
   "entry": "flint_register",
   "registration_target": "gufo_flint",
   "depends": [
-    "qwen"
+    "qwen",
+    "qwen4exp_legacy"
   ],
   "platforms": [
     "linux",

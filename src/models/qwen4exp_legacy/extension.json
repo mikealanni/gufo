@@ -1,0 +1,47 @@
+{
+  "schema": 1,
+  "name": "qwen4exp_legacy",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "kind": "library",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "targets": {
+    "gufo_qwen4exp_legacy": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_qwen4exp_legacy_mmq": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_qwen4exp_legacy_runner": {
+      "requires": [
+        "hip"
+      ]
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.h",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "vendored_paths": [
+    "mmq/"
+  ]
+}

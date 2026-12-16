@@ -9,7 +9,7 @@
 
 #include "gufo/ext/gguf_reader.hpp"
 #include "src/models/laguna/runtime/config.hpp"
-#include "src/families/qwen/qwen4exp_legacy/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
 
 namespace gufo::models::laguna::gpu {
 

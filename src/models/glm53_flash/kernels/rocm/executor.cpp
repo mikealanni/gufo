@@ -23,9 +23,9 @@
 #include "src/models/glm53_flash/kernels/rocm/mtp.hpp"
 #include "src/models/glm53_flash/kernels/rocm/npu_decode.hpp"
 #include "src/models/glm53_flash/kernels/rocm/router.hpp"
-#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
-#include "src/families/qwen/qwen4exp_legacy/npu_gemm.hpp"
-#include "src/families/qwen/qwen4exp_legacy/mtp_sampling.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 
 extern "C" int ds4_mmq_init(int device);
 extern "C" int ds4_mmq_q4_K_dense_preq(const void*, const void*, std::size_t,

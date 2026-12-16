@@ -13,7 +13,7 @@
 // `npu() != nullptr` guards keep the NPU path out of the prefill and decode
 // loops, so this adds nothing to their runtime.
 
-#include "src/families/qwen/qwen4exp_legacy/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
 
 namespace gufo::models::qwen4exp_legacy::rocm {
 

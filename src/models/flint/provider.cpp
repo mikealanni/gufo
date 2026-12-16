@@ -17,8 +17,8 @@
 #include <utility>
 #include <vector>
 
-#include "src/families/qwen/qwen4exp_legacy/legacy_runner.hpp"
-#include "src/families/qwen/qwen4exp_legacy/mtp_sampling.hpp"
+#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
+#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
 #include "src/models/flint/chat_template.hpp"
 #include "src/models/flint/gpu/engine.hpp"

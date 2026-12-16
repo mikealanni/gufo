@@ -16,9 +16,9 @@
 #include "src/models/flint/gpu/kernels/kernels.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/families/qwen/qwen4exp_legacy/blaslt.hpp"
-#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
-#include "src/families/qwen/qwen4exp_legacy/mmq/qfn_mmq.h"
+#include "src/models/qwen4exp_legacy/blaslt.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/mmq/qfn_mmq.h"
 
 namespace gufo::models::flint::gpu {
 namespace {

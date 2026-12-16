@@ -6,7 +6,8 @@
   "entry": "laguna_register",
   "registration_target": "gufo_laguna",
   "depends": [
-    "qwen"
+    "qwen",
+    "qwen4exp_legacy"
   ],
   "platforms": [
     "linux",

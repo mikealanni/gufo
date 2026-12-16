@@ -1,8 +1,0 @@
-{
-  "schema": 1,
-  "name": "qwen4exp_legacy",
-  "target": "gufo_qwen_qwen4exp_legacy",
-  "kind": "static",
-  "purpose": "The fork's qwen4exp kernel tier and draft-sampling helpers, retained for the Flint, Laguna and GLM-5.3-Flash model extensions: routed-expert and dense GEMMs, W8A8, the vendored MMQ tier, blasLt, the optional XDNA2 NPU path, MTP verification and lookup drafting.",
-  "depends": ["hip_common", "kernels"]
-}

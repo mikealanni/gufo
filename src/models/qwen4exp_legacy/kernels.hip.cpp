@@ -1,4 +1,4 @@
-#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
 
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -18,7 +18,7 @@
 
 #include "src/runtime/quant/ggml_dequant.hpp"
 #include "src/families/qwen/hip_common/quant_ops.hpp"
-#include "src/families/qwen/qwen4exp_legacy/mtp_sampling.hpp"
+#include "src/models/qwen4exp_legacy/mtp_sampling.hpp"
 
 // HIP kernels follow the layouts and operator formulas in reference.cpp.
 

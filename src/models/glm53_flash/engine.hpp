@@ -14,7 +14,7 @@
 #include "gufo/ext/session_mode.hpp"
 #include "src/models/glm53_flash/kernels/rocm/executor.hpp"
 #include "src/families/qwen/text/tokenizer.hpp"
-#include "src/families/qwen/qwen4exp_legacy/lookup_draft.hpp"
+#include "src/models/qwen4exp_legacy/lookup_draft.hpp"
 
 namespace gufo::hip {
 class QwenDFlashGpuExecutor;

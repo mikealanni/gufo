@@ -1,4 +1,4 @@
-#include "src/families/qwen/qwen4exp_legacy/legacy_runner.hpp"
+#include "src/models/qwen4exp_legacy/legacy_runner.hpp"
 
 #include <hip/hip_runtime.h>
 

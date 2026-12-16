@@ -1,4 +1,4 @@
-#include "src/families/qwen/qwen4exp_legacy/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
 
 #include <fcntl.h>
 #include <unistd.h>

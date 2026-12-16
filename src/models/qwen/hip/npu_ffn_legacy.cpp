@@ -13,8 +13,8 @@
 
 #include "src/models/qwen/hip/npu_ffn.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
-#include "src/families/qwen/qwen4exp_legacy/npu_gemm.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/npu_gemm.hpp"
 
 namespace gufo::models::qwen4exp_legacy::rocm {
 namespace {

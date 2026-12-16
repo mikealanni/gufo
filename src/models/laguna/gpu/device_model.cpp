@@ -14,7 +14,7 @@
 #include "gufo/ext/experimental/weight_upload.hpp"
 #include "gufo/ext/experimental/ggml_dequant.hpp"
 #include "src/models/laguna/gpu/kernels/kernels.hpp"
-#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
 
 namespace gufo::models::laguna::gpu {
 namespace {

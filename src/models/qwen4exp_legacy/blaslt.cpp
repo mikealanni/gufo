@@ -1,4 +1,4 @@
-#include "src/families/qwen/qwen4exp_legacy/blaslt.hpp"
+#include "src/models/qwen4exp_legacy/blaslt.hpp"
 
 #include <execinfo.h>
 
@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <hipblaslt/hipblaslt-ext.hpp>
 
-#include "src/families/qwen/qwen4exp_legacy/kernels.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
 
 namespace gufo::models::qwen4exp_legacy::rocm {
 namespace {

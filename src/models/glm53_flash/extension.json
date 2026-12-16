@@ -6,7 +6,8 @@
   "entry": "glm53_flash_register",
   "registration_target": "gufo_glm53_flash",
   "depends": [
-    "qwen"
+    "qwen",
+    "qwen4exp_legacy"
   ],
   "platforms": [
     "linux",
