@@ -14,9 +14,9 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/hip/weight_upload.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
+#include "src/runtime/hip/weight_upload.hpp"
+#include "src/families/qwen/legacy_rocm/npu_gemm.hpp"
 #include "src/models/raon1/runtime/config.hpp"
 
 namespace gufo::models::raon1::rocm {

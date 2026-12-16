@@ -106,6 +106,15 @@ public:
       std::shared_ptr<const QwenGpuModel> target_model,
       std::string* error_msg = nullptr);
 
+  /// Binds a drafter to a target's tied embedding and head without a
+  /// QwenGpuModel, for engines that only share those two tensors.
+  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Create(
+      std::shared_ptr<const core::GgufReader> dflash_reader,
+      std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
+      std::uint32_t target_num_layers,
+      const models::QwenTensorRef& token_embedding,
+      const models::QwenTensorRef& output, std::string* error_msg = nullptr);
+
   [[nodiscard]] const speculative::QwenDFlashWeights& GetWeights()
       const noexcept {
     return weights_;
@@ -147,6 +156,14 @@ private:
                      std::vector<void*> allocations,
                      std::size_t packed_weight_bytes);
 
+  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> CreateImpl(
+      std::shared_ptr<const core::GgufReader> dflash_reader,
+      std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
+      std::uint32_t target_num_layers,
+      const models::QwenTensorRef& token_embedding,
+      const models::QwenTensorRef& output,
+      std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg);
+
   std::shared_ptr<const core::GgufReader> dflash_reader_;
   std::shared_ptr<const QwenGpuModel> target_model_;
   speculative::QwenDFlashWeights weights_;
@@ -173,11 +190,33 @@ public:
 
   void Reset() noexcept;
 
+  /// Rows before this distance from the end of a prefill are never attended.
+  [[nodiscard]] std::uint32_t ContextWindowRows() const noexcept {
+    return history_capacity_ + injection_capacity_;
+  }
+
+  /// Marks `num_tokens` rows at `position` as covered without injecting them;
+  /// only valid for rows the attention window will have moved past.
+  bool SkipTargetContext(std::uint32_t position, std::uint32_t num_tokens) {
+    if (position != injected_context_len_ || position > max_context_ ||
+        num_tokens > max_context_ - position) {
+      return false;
+    }
+    injected_context_len_ = position + num_tokens;
+    return true;
+  }
+
   /// Ingests target multi-layer hidden states and injects K/V into the draft
   /// cache.
   bool InjectTargetContext(std::span<const float> target_features,
                            std::uint32_t position, std::uint32_t num_tokens,
                            const DFlashTrace& trace = {});
+
+  /// Ingests target features already on the device.
+  bool InjectTargetContextDevice(const float* target_features,
+                                 std::uint32_t position,
+                                 std::uint32_t num_tokens,
+                                 const DFlashTrace& trace = {});
 
   /// Projects committed features together and writes each private cache at
   /// its original absolute positions. Reuses the coordinator's scalar scratch.

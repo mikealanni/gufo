@@ -7,7 +7,7 @@
 #include <cstring>
 #include <numeric>
 
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 
 namespace gufo::models::inkling {
 namespace {
@@ -15,6 +15,7 @@ namespace {
 using gufo::core::GgmlType;
 using Vec = std::vector<float>;
 
+constexpr GgmlType kNvfp4 = static_cast<GgmlType>(40);
 constexpr std::uint32_t kNvfp4Block = 64;
 constexpr std::uint32_t kNvfp4Bytes = 36;
 constexpr float kMixEps = 1e-6F;
@@ -117,7 +118,7 @@ void ReferenceModel::Mat::Row(std::uint64_t row, float* out) const {
     case GgmlType::kQ6_K:
       gufo::quant::DequantizeQ6_K(src, out, cols);
       break;
-    case GgmlType::kNVFP4:
+    case kNvfp4:
       DeqNvfp4(src, out, cols);
       break;
     default:

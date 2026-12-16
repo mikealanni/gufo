@@ -8,7 +8,7 @@
 #include <unordered_map>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
+#include "src/formats/gguf/cpp/gguf_reader.hpp"
 #include "src/models/ling32/runtime/config.hpp"
 
 namespace gufo::models::ling32 {

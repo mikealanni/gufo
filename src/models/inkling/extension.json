@@ -1,0 +1,117 @@
+{
+  "schema": 1,
+  "name": "inkling",
+  "version": "0.1.0",
+  "api_version": ">= 0.3.90",
+  "entry": "inkling_register",
+  "registration_target": "gufo_inkling",
+  "depends": [],
+  "platforms": [
+    "linux",
+    "windows"
+  ],
+  "providers": [
+    {
+      "id": "inkling",
+      "capability": "text_generation",
+      "keys": [
+        "gguf:inkling2_fork"
+      ],
+      "model_ids": [
+        "inkling"
+      ],
+      "target": "gufo_inkling_hip",
+      "entry": "inkling_provider_register",
+      "speculative": [
+        "dflash2"
+      ],
+      "serving": {
+        "draft_options": {
+          "dflash2": "--dflash-model"
+        }
+      }
+    }
+  ],
+  "models": [],
+  "options": [
+    {
+      "name": "--dflash-model",
+      "type": "path",
+      "commands": [
+        "serve",
+        "bench",
+        "prompt"
+      ],
+      "providers": [
+        "inkling"
+      ],
+      "help": "DSpark/DFlash draft model path for speculative decoding"
+    }
+  ],
+  "targets": {
+    "gufo_inkling": {
+      "requires": []
+    },
+    "gufo_inkling_hip": {
+      "requires": [
+        "hip"
+      ]
+    },
+    "gufo_inkling_ref_check": {
+      "requires": [
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_gpu_check": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_npu_expert_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_npu_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    },
+    "gufo_inkling_attn_probe": {
+      "requires": [
+        "hip",
+        "testing"
+      ],
+      "role": "test"
+    }
+  },
+  "production_paths": {
+    "include": [
+      "**/*.cpp",
+      "**/*.hpp",
+      "**/*.hip",
+      "extension.*"
+    ],
+    "exclude": [
+      "tests/",
+      "functional/",
+      "tools/",
+      "fixtures/"
+    ]
+  },
+  "docs": {
+    "title": "Inkling",
+    "inputs": "Inkling 2 GGUF; text",
+    "guide": "docs/models/inkling/README.md"
+  },
+  "test_labels": [
+    "inkling"
+  ]
+}

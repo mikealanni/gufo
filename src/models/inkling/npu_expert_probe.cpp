@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
+#include "src/families/qwen/legacy_rocm/npu_gemm.hpp"
 
 namespace rocm = gufo::models::qwen38_flash_next::rocm;
 

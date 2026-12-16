@@ -15,9 +15,9 @@
 #include <thread>
 #include <unordered_map>
 
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/models/glm53_flash/kernels/rocm/matvec.hpp"
-#include "src/models/qwen38_flash_next/kernels/rocm/kernels.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
+#include "src/families/qwen/legacy_rocm/glm_matvec.hpp"
+#include "src/families/qwen/legacy_rocm/kernels.hpp"
 #include "src/models/raon1/kernels/rocm/raon.hpp"
 
 namespace qfn = gufo::models::qwen38_flash_next::rocm;

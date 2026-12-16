@@ -895,6 +895,21 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
   return true;
 }
 
+bool QwenDFlashGpuExecutor::InjectTargetContextDevice(
+    const float* target_features, std::uint32_t position,
+    std::uint32_t num_tokens, const DFlashTrace& trace) {
+  if (target_features == nullptr || num_tokens == 0) {
+    return false;
+  }
+  const std::size_t width = GetTargetFeaturesSize();
+  std::vector<float> host(static_cast<std::size_t>(num_tokens) * width);
+  if (hipMemcpy(host.data(), target_features, host.size() * sizeof(float),
+                hipMemcpyDeviceToHost) != hipSuccess) {
+    return false;
+  }
+  return InjectTargetContext(host, position, num_tokens, trace);
+}
+
 bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
     std::span<const float> target_features, std::uint32_t position,
     std::uint32_t num_tokens, const DFlashTrace& trace) {

@@ -10,9 +10,9 @@
 #include <string_view>
 #include <vector>
 
-#include "src/core/sampling.hpp"
-#include "src/models/qwen38_flash_next/lookup_draft.hpp"
-#include "src/models/qwen38_flash_next/mtp_sampling.hpp"
+#include "src/runtime/sampling/sampling.hpp"
+#include "src/families/qwen/legacy_rocm/lookup_draft.hpp"
+#include "src/families/qwen/legacy_rocm/mtp_sampling.hpp"
 #include "src/models/raon1/kernels/rocm/executor.hpp"
 #include "src/models/raon1/runtime/config.hpp"
 

@@ -2,6 +2,7 @@
 
 #include <unicode/bytestream.h>
 #include <unicode/normalizer2.h>
+#include <unicode/regex.h>
 #include <unicode/uchar.h>
 
 #include <algorithm>
@@ -728,6 +729,15 @@ std::unique_ptr<QwenTokenizer> QwenTokenizer::CreateFromGguf(
   } else if (pre == std::optional<std::string_view>{"qwen2"} ||
              pre == std::optional<std::string_view>{"qwen3"}) {
     tokenizer->pre_tokenizer_ = PreTokenizer::kQwen3;
+  } else if (pre == std::optional<std::string_view>{"glm4"} ||
+             pre == std::optional<std::string_view>{"glm5"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kGlm4;
+  } else if (pre == std::optional<std::string_view>{"laguna"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kLaguna;
+  } else if (pre == std::optional<std::string_view>{"inkling2"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kInkling2;
+  } else if (pre == std::optional<std::string_view>{"raon"}) {
+    tokenizer->pre_tokenizer_ = PreTokenizer::kRaon;
   }
 
   if (auto eos = reader.GetMetadataUint32("tokenizer.ggml.eos_token_id")) {
@@ -975,7 +985,147 @@ std::vector<TokenId> QwenTokenizer::BpeMergeChunk(
   return merged;
 }
 
+std::vector<TokenId> QwenTokenizer::Glm4EncodeText(
+    std::string_view text) const {
+  // llama.cpp `LLAMA_VOCAB_PRE_TYPE_CHATGLM4`.
+  static constexpr char kPattern[] =
+      R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  return RegexEncodeText(text, kPattern, true);
+}
+
+std::vector<TokenId> QwenTokenizer::LagunaEncodeText(
+    std::string_view text) const {
+  // llama.cpp `LLAMA_VOCAB_PRE_TYPE_LAGUNA`: split on newline runs, then the
+  // main pattern inside each piece.
+  static constexpr char kPattern[] =
+      R"((?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  std::vector<TokenId> tokens;
+  std::size_t offset = 0;
+  while (offset < text.size()) {
+    const bool newline = text[offset] == '\n';
+    std::size_t end = offset;
+    while (end < text.size() && (text[end] == '\n') == newline) {
+      ++end;
+    }
+    const auto part =
+        RegexEncodeText(text.substr(offset, end - offset), kPattern, false);
+    tokens.insert(tokens.end(), part.begin(), part.end());
+    offset = end;
+  }
+  return tokens;
+}
+
+std::vector<TokenId> QwenTokenizer::Inkling2EncodeText(
+    std::string_view text) const {
+  // `inkling2` (GPT-4o family) tokenizer.json split pattern.
+  static constexpr char kPattern[] =
+      R"([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  return RegexEncodeText(text, kPattern, false);
+}
+
+std::vector<TokenId> QwenTokenizer::RaonEncodeText(
+    std::string_view text) const {
+  // `raon` tokenizer.json: NFC, then its Split regex (CJK runs isolated,
+  // letter words joined across single spaces, digits grouped by three from
+  // the right).
+  static constexpr char kPattern[] =
+      R"( ?[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+| ?(?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+(?: (?:(?:(?![\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff])\p{L})\p{M}*)+)*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)";
+  std::string normalized;
+  if (std::ranges::any_of(text,
+                          [](unsigned char byte) { return byte >= 0x80; })) {
+    UErrorCode status = U_ZERO_ERROR;
+    const auto* nfc = icu::Normalizer2::getNFCInstance(status);
+    if (U_FAILURE(status))
+      throw std::runtime_error("could not initialize Raon NFC normalization");
+    icu::StringByteSink<std::string> sink(&normalized);
+    nfc->normalizeUTF8(0, icu::StringPiece(text), sink, nullptr, status);
+    if (U_FAILURE(status))
+      throw std::runtime_error("Raon NFC normalization failed");
+    text = normalized;
+  }
+  return RegexEncodeText(text, kPattern, false);
+}
+
+std::vector<TokenId> QwenTokenizer::RegexEncodeText(std::string_view text,
+                                                    const char* pattern,
+                                                    bool ignore_merges) const {
+  UErrorCode status = U_ZERO_ERROR;
+  icu::RegexMatcher matcher(icu::UnicodeString::fromUTF8(pattern), 0, status);
+  if (U_FAILURE(status)) {
+    throw std::runtime_error("could not compile the GLM pre-tokenizer regex");
+  }
+  const icu::UnicodeString input = icu::UnicodeString::fromUTF8(
+      icu::StringPiece(text.data(), static_cast<int32_t>(text.size())));
+  matcher.reset(input);
+
+  std::vector<TokenId> tokens;
+  std::vector<TokenId> piece_tokens;
+  std::string piece;
+  std::string escaped;
+  const auto add_piece = [&](std::string_view span_text) {
+    if (span_text.empty()) {
+      return;
+    }
+    // Vocabulary keys hold GPT-2 byte-level escapes (space is U+0120, a tab
+    // is U+0109), so the whole-piece lookup has to use the same domain.
+    escaped.clear();
+    for (const unsigned char byte : span_text) {
+      escaped += ByteToGpt2Utf8(byte);
+    }
+    // `ignore_merges`: a split piece that is itself a vocabulary token is
+    // encoded as that single token without running merge ranks over it.
+    if (const auto whole =
+            ignore_merges ? token_to_id_.find(escaped) : token_to_id_.end();
+        whole != token_to_id_.end()) {
+      tokens.push_back(whole->second);
+      return;
+    }
+    piece_tokens = BpeMergeChunk(span_text);
+    tokens.insert(tokens.end(), piece_tokens.begin(), piece_tokens.end());
+  };
+
+  std::int32_t previous_end = 0;
+  while (matcher.find(status)) {
+    if (U_FAILURE(status)) {
+      throw std::runtime_error("GLM pre-tokenizer split failed");
+    }
+    const std::int32_t start = matcher.start(status);
+    const std::int32_t end = matcher.end(status);
+    if (U_FAILURE(status) || end <= start) {
+      continue;
+    }
+    if (start > previous_end) {
+      piece.clear();
+      input.tempSubStringBetween(previous_end, start).toUTF8String(piece);
+      add_piece(piece);
+    }
+    piece.clear();
+    input.tempSubStringBetween(start, end).toUTF8String(piece);
+    add_piece(piece);
+    previous_end = end;
+  }
+  if (previous_end < input.length()) {
+    piece.clear();
+    input.tempSubStringBetween(previous_end, input.length())
+        .toUTF8String(piece);
+    add_piece(piece);
+  }
+  return tokens;
+}
+
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
+  if (pre_tokenizer_ == PreTokenizer::kGlm4) {
+    return Glm4EncodeText(text);
+  }
+  if (pre_tokenizer_ == PreTokenizer::kLaguna) {
+    return LagunaEncodeText(text);
+  }
+  if (pre_tokenizer_ == PreTokenizer::kInkling2) {
+    return Inkling2EncodeText(text);
+  }
+  if (pre_tokenizer_ == PreTokenizer::kRaon) {
+    return RaonEncodeText(text);
+  }
   if (pre_tokenizer_ == PreTokenizer::kNone) {
     return BpeMergeChunk(text);
   }
