@@ -473,7 +473,7 @@ void LegacyTextRunner::ReconcileComponentState(ext::TextRunnerState& state,
     legacy.Invalidate();
     throw std::runtime_error("prefill failed: " + error);
   }
-  slot.set_position(slot.position() + static_cast<std::uint32_t>(take));
+  slot.set_position(slot.session().Position());
   slot.InvalidateSnapshot();
   return {.consumed_tokens = take,
           .decode_ready = offset + take == prompt.size()};
@@ -513,13 +513,28 @@ void LegacyTextRunner::Advance(ext::TextRunnerState& state,
     legacy.Invalidate();
     throw std::runtime_error("decode failed: " + error);
   }
-  slot.set_position(slot.position() + 1);
+  slot.set_position(slot.session().Position());
   slot.InvalidateSnapshot();
 }
 
  std::size_t LegacyTextRunner::CheckpointPosition(
     const ext::TextRunnerState& state) const {
   return dynamic_cast<const State&>(state).slot().position();
+}
+
+ext::TextDecodeStep LegacyTextRunner::DecodeStep(
+    ext::TextRunnerState& state, std::size_t max_tokens,
+    sampling::SamplerState& sampler) const {
+  if (settings_.speculative_decode) {
+    auto& legacy = dynamic_cast<State&>(state);
+    if (auto step = settings_.speculative_decode(legacy.slot().session(),
+                                                  max_tokens, sampler)) {
+      legacy.slot().set_position(legacy.slot().session().Position());
+      legacy.slot().InvalidateSnapshot();
+      return std::move(*step);
+    }
+  }
+  return ext::TextModelRunner::DecodeStep(state, max_tokens, sampler);
 }
 
 }  // namespace gufo::models::qwen4exp_legacy

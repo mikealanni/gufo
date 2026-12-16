@@ -64,6 +64,11 @@ struct LegacyRunnerSettings {
       const ext::ChatRequest&)>
       render;
   std::function<bool(ext::TextRunnerToken)> is_stop;
+  /// Optional speculative decode over the session; nullopt falls back to the
+  /// ordinary one-token step.
+  std::function<std::optional<ext::TextDecodeStep>(
+      LegacySession&, std::size_t, sampling::SamplerState&)>
+      speculative_decode;
   std::optional<sampling::TextSamplingDefaults> sampling_defaults;
   sampling::TextModelPreset sampling_preset{
       sampling::TextModelPreset::kUnspecified};
@@ -103,6 +108,9 @@ public:
       ext::TextRunnerState& state, sampling::SamplerState& sampler) const override;
   void Advance(ext::TextRunnerState& state,
                ext::TextRunnerToken token) const override;
+  [[nodiscard]] ext::TextDecodeStep DecodeStep(
+      ext::TextRunnerState& state, std::size_t max_tokens,
+      sampling::SamplerState& sampler) const override;
   [[nodiscard]] std::size_t CheckpointPosition(
       const ext::TextRunnerState& state) const override;
 
