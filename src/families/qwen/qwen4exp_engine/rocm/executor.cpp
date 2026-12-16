@@ -1,8 +1,12 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
-#include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
-#include "src/platform/os/module.hpp"
+#include <cstdio>
+#include <map>
+#include <mutex>
 
+#include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/families/qwen/qwen4exp_engine/rocm/npu_gemm.hpp"
+#include "src/platform/os/module.hpp"
 namespace gufo::models::qwen4exp::rocm {
 
 std::shared_ptr<SnapshotAllocator> Executor::GetSnapshotAllocator() const {
@@ -284,6 +288,7 @@ void Session::PreserveSnapshots(std::uint32_t position,
 }
 
 Session::~Session() {
+  ReleaseLazy();
   try {
     PreserveSnapshots(0, 0);
   } catch (...) {
@@ -311,8 +316,9 @@ void Session::RestoreVisionLayout(const qwen::vision::RopeLayout& layout,
   for (auto& attention : attention_)
     attention.rope = vision_input_.rope();
   if (previous != vision_input_.rope()) {
-    for (const auto& [key, graph] : graphs_)
+    for (auto& [key, graph] : graphs_) {
       (void)hipGraphExecDestroy(graph);
+    }
     graphs_.clear();
     warmed_.clear();
   }
@@ -334,8 +340,9 @@ void Session::ConfigureVision(
   for (auto& attention : attention_)
     attention.rope = vision_input_.rope();
   if (previous != vision_input_.rope()) {
-    for (const auto& [key, graph] : graphs_)
+    for (auto& [key, graph] : graphs_) {
       (void)hipGraphExecDestroy(graph);
+    }
     graphs_.clear();
     warmed_.clear();
   }
@@ -590,11 +597,17 @@ void Session::Reset(bool reuse_scratch) {
 }
 
 Executor::~Executor() {
+  if (gdn_chunk_scratch_ != nullptr) {
+    (void)hipStreamSynchronize(stream_);
+    (void)hipFree(gdn_chunk_scratch_);
+  }
   // Readers write pinned staging memory; drain them before freeing it,
   // including when a forward failed before reaching PLE.
   if (ple_pending_ || prefetch_.pending) {
     (void)ngram_->WaitRead();
   }
+  (void)hipFree(npu_c_dev_[0]);
+  (void)hipFree(npu_c_dev_[1]);
   (void)hipFree(batch_logits_);
   (void)hipFree(attn_batch_table_);
   (void)hipFree(attn_batch_partials_);
@@ -617,8 +630,8 @@ Executor::~Executor() {
   if (counts_ready_ != nullptr) {
     (void)hipEventDestroy(counts_ready_);
   }
-  for (hipEvent_t event :
-       {side_start_, side_done_, prefetch_fork_, prefetch_done_, step_fork_}) {
+  for (hipEvent_t event : {side_start_, side_done_, prefetch_fork_,
+                           prefetch_done_, step_fork_, bank_b_counts_ready_}) {
     if (event != nullptr)
       (void)hipEventDestroy(event);
   }
@@ -635,6 +648,22 @@ Executor::~Executor() {
     (void)hipStreamDestroy(stream_);
   }
 }
+
+namespace {
+
+bool WholeNpuEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_NPU_WHOLE");
+    return v != nullptr && v[0] != '\0' && v[0] != '0' && TwoBankEnabled();
+  }();
+  return enabled;
+}
+
+constexpr std::uint32_t kNpuSlicesMax = 12;  ///< C buffers per NPU group
+constexpr std::uint32_t kNpuWholeSlices = 16;
+// The widest dense trunk matrix: the linear-attention input stack.
+
+}  // namespace
 
 std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                                            NgramTable* ngram, Options options,
@@ -709,7 +738,14 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                "DFlash2 features", error_msg))
       return nullptr;
   }
-  if (!Check(hipStreamCreate(&e->stream_), "hipStreamCreate", error_msg)) {
+  int least_priority = 0;
+  int greatest_priority = 0;
+  if (!Check(
+          hipDeviceGetStreamPriorityRange(&least_priority, &greatest_priority),
+          "hipDeviceGetStreamPriorityRange", error_msg) ||
+      !Check(hipStreamCreateWithPriority(&e->stream_, hipStreamDefault,
+                                         greatest_priority),
+             "hipStreamCreate", error_msg)) {
     return nullptr;
   }
   if (!Check(hipEventCreateWithFlags(&e->counts_ready_, hipEventDisableTiming),
@@ -925,6 +961,23 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     }
     e->tiles_host_ = static_cast<std::int32_t*>(tiles);
     e->tiles_host_capacity_ = 3 * RoutedTileCapacity(slots, c);
+    void* counts_b = nullptr;
+    void* tiles_b = nullptr;
+    if (!Check(e->host_allocations_.Allocate(
+                   &counts_b, c.num_experts * sizeof(std::uint32_t)),
+               "pinned bank B expert counts", error_msg) ||
+        !Check(e->host_allocations_.Allocate(
+                   &tiles_b, e->tiles_host_capacity_ * sizeof(std::int32_t)),
+               "pinned bank B routed tile map", error_msg)) {
+      return nullptr;
+    }
+    e->bank_b_counts_host_ = static_cast<std::uint32_t*>(counts_b);
+    e->bank_b_tiles_host_ = static_cast<std::int32_t*>(tiles_b);
+    if (!Check(hipEventCreateWithFlags(&e->bank_b_counts_ready_,
+                                       hipEventDisableTiming),
+               "bank B expert counts event", error_msg)) {
+      return nullptr;
+    }
     e->control_host_ = static_cast<Session::Control*>(control);
     e->tokens_host_ = static_cast<std::int32_t*>(tokens);
     e->logits_host_ = static_cast<float*>(logits);
@@ -935,6 +988,98 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   e->wide_mixer_ = c.hc_count == 4 && c.hidden_size % 32 == 0 &&
                    !model.layers().empty() &&
                    model.layers()[0].hc_ffn.down.type == GgmlType::kQ8_0;
+  if (NpuGemm* npu = model.npu(); npu != nullptr) {
+    std::string npu_error;
+    constexpr std::uint32_t kMaxGroups = 4;
+    const std::uint32_t groups = std::clamp<std::uint32_t>(
+        e->options_.max_batch / npu->tokens(), 1, kMaxGroups);
+    const std::uint32_t banks = TwoBankEnabled() ? 2 : 1;
+    bool npu_alloc_ok = true;
+    for (std::uint32_t bank = 0; bank < banks && npu_alloc_ok; ++bank)
+      for (std::uint32_t g = 0; g < groups && npu_alloc_ok; ++g) {
+        const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+        const int a_lo = npu->NewBuffer(npu->ABytes(), &npu_error);
+        bool ok = a >= 0 && a_lo >= 0;
+        std::vector<int> cs;
+        for (std::uint32_t i = 0; i < kNpuSlicesMax && ok; ++i) {
+          const int id = npu->NewBuffer(npu->CBytes(), &npu_error);
+          ok = id >= 0;
+          cs.push_back(id);
+        }
+        if (!ok) {
+          for (std::uint32_t b = 0; b < banks; ++b) {
+            e->npu_a_[b].clear();
+            e->npu_a_lo_[b].clear();
+            e->npu_c_[b].clear();
+          }
+          std::fprintf(stderr, "NPU buffers unavailable: %s\n",
+                       npu_error.c_str());
+          npu_alloc_ok = false;
+          break;
+        }
+        e->npu_a_[bank].push_back(a);
+        e->npu_a_lo_[bank].push_back(a_lo);
+        e->npu_c_[bank].insert(e->npu_c_[bank].end(), cs.begin(), cs.end());
+      }
+    for (std::uint32_t bank = 0; bank < banks; ++bank) {
+      if (e->npu_c_[bank].empty()) {
+        continue;
+      }
+      std::vector<const std::uint8_t*> table;
+      for (const int id : e->npu_c_[bank]) {
+        table.push_back(
+            static_cast<const std::uint8_t*>(npu->Staged(nullptr, id)));
+      }
+      const std::size_t bytes = table.size() * sizeof(table[0]);
+      void* dev = nullptr;
+      if (hipMalloc(&dev, bytes) == hipSuccess &&
+          hipMemcpy(dev, table.data(), bytes, hipMemcpyHostToDevice) ==
+              hipSuccess) {
+        e->npu_c_dev_[bank] = static_cast<const std::uint8_t**>(dev);
+      } else if (dev != nullptr) {
+        (void)hipFree(dev);
+      }
+    }
+    if (WholeNpuEnabled() && e->model_->max_half_cols() >= npu->k()) {
+      const std::uint32_t group_tokens = npu->tokens();
+      const std::uint32_t bank_rows = e->options_.max_batch / 2;
+      if (group_tokens != 0 && bank_rows >= group_tokens) {
+        e->npu_whole_groups_ =
+            std::min<std::uint32_t>(3, bank_rows / group_tokens);
+        if (e->npu_whole_groups_ != 0) {
+          bool ok = true;
+          for (std::size_t bank = 0; bank < 2 && ok; ++bank) {
+            e->npu_whole_a_[bank].clear();
+            e->npu_whole_c_[bank].clear();
+            for (std::uint32_t g = 0; g < e->npu_whole_groups_ && ok; ++g) {
+              const int a = npu->NewBuffer(npu->ABytes(), &npu_error);
+              if (a < 0) {
+                ok = false;
+                break;
+              }
+              e->npu_whole_a_[bank].push_back(a);
+              for (std::uint32_t i = 0; i < kNpuWholeSlices; ++i) {
+                const int c = npu->NewBuffer(npu->CBytes(), &npu_error);
+                if (c < 0) {
+                  ok = false;
+                  break;
+                }
+                e->npu_whole_c_[bank].push_back(c);
+              }
+            }
+          }
+          e->npu_whole_enabled_ = ok;
+          if (!ok) {
+            for (auto& v : e->npu_whole_a_)
+              v.clear();
+            for (auto& v : e->npu_whole_c_)
+              v.clear();
+            e->npu_whole_groups_ = 0;
+          }
+        }
+      }
+    }
+  }
   if (model.has_mtp() || e->dflash2()) {
     s.mtp_argmax = Alloc<ArgmaxCandidate>(a, kArgmaxParts, error_msg);
     // The draft token and its confidence (float bits), one host transfer.
@@ -989,10 +1134,26 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       e->verification_penalty_host_.reserve(e->verification_penalty_capacity_);
     }
   }
-  for (void* p : a) {
+
+  for (void* p : e->allocations_) {
     if (p == nullptr) {
       return nullptr;
     }
+  }
+  // Loom rewrites: one tiled Q8_0 matrix and the F16 expansion of one
+  // dense K-quant/Q5_1 matrix, both rewritten per pass on stream_.
+  if (model.max_tiled_bytes() != 0) {
+    s.untiled = Alloc<std::uint8_t>(a, model.max_tiled_bytes(), error_msg);
+    if (s.untiled == nullptr)
+      return nullptr;
+  }
+  if (const std::size_t dequant =
+          std::min(model.max_dequant_elems(), kDequantHalfMaxElems);
+      dequant > 0) {
+    s.w_half = Alloc<std::uint16_t>(a, dequant, error_msg);
+    if (s.w_half == nullptr)
+      return nullptr;
+    s.w_half_capacity = dequant;
   }
   e->narrow_s_ = s;
   e->scratch_rows_ = e->narrow_batch_;
@@ -1526,7 +1687,6 @@ bool Executor::ClearDraftRows(Session& session, std::uint32_t first,
                               stream_),
                "draft table clear", error_msg);
 }
-
 namespace {
 
 /// Calls `run(first, count)` for each maximal run of consecutive extension
@@ -1551,7 +1711,6 @@ bool ForEachExtensionRun(const std::vector<std::uint32_t>& offsets,
   }
   return true;
 }
-
 }  // namespace
 
 std::uint32_t Executor::DraftTableExtension(

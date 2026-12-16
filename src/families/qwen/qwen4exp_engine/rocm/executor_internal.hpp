@@ -104,6 +104,16 @@ inline constexpr std::uint32_t kVecBatch = 8;
 inline constexpr std::uint32_t kFusedMixerRows = 12;
 /// Rows of one draft head projection: a batch drafts at most eight sessions.
 inline constexpr std::uint32_t kDraftHeadRows = 8;
+
+inline bool TwoBankEnabled() {
+  static const bool enabled = [] {
+    const char* v = std::getenv("GUFO_TWO_BANK");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+  }();
+  return enabled;
+}
+
+inline constexpr std::size_t kDequantHalfMaxElems = std::size_t{16384} * 2560;
 // Keep prompt arithmetic independent of chunk width: every prefill pass, even
 // a resumed tail of a few rows, keeps the BF16 residual and the paired routed
 // expert tiles, so splitting a prompt at any row gives the rows of one whole
@@ -486,6 +496,166 @@ struct SnapshotRegistry {
   void Preserve(std::uint32_t position, std::uint32_t mtp_position,
                 std::uint32_t blocks, std::uint32_t mtp_blocks);
 };
+
+constexpr std::array<char, 8> kSnapshotMagic{'Q', 'F', 'N', 'S',
+                                             'N', 'A', 'P', '6'};
+
+/// Fixed header ahead of the section bytes. It carries every geometry
+/// value the section sizes derive from, so a payload of another artifact
+/// or executor configuration is rejected before anything is copied.
+struct SnapshotHeader {
+  std::array<char, 8> magic;
+  std::uint32_t num_layers;
+  std::uint32_t full_attention_interval;
+  std::uint32_t conv_elems;
+  std::uint32_t state_elems;
+  std::uint32_t kv_row;
+  std::uint32_t indexer_head_dim;
+  std::uint32_t compress_ratio;
+  std::uint32_t hc_dim;
+  std::uint32_t ple_elems;
+  std::uint32_t has_mtp;
+  std::uint32_t position;
+  std::uint32_t blocks;
+  std::uint32_t mtp_position;
+  std::uint32_t mtp_blocks;
+  std::uint32_t mtp_residual_valid;
+  std::uint32_t hidden_rows;
+  std::uint32_t image_count;
+  // Rotated K depends on the rope scaling at every position.
+  float rope_factor;
+  std::uint32_t rope_original_context;
+  float rope_beta_fast;
+  float rope_beta_slow;
+  std::array<std::int32_t, Config::kMaxPleNgram - 1> ngram_prev;
+  std::uint64_t payload_bytes;
+};
+static_assert(std::is_trivially_copyable_v<SnapshotHeader>);
+// The four rope fields must not push payload_bytes off its 8-byte alignment.
+static_assert(offsetof(SnapshotHeader, payload_bytes) == 104);
+
+SnapshotHeader MakeSnapshotHeader(const Config& c, const MixerHeads& heads,
+                                  bool has_mtp, const Session& session);
+
+template<typename Visit>
+std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
+                                     const Session* session, Visit&& visit) {
+  std::uint64_t offset = sizeof(SnapshotHeader);
+  const auto region = [&](void* device, std::uint64_t bytes, const char* what,
+                          std::uint64_t row_bytes = 0, bool draft = false,
+                          bool pooled = false) {
+    if (bytes != 0 &&
+        !visit(device, offset, bytes, what, row_bytes, draft, pooled)) {
+      return false;
+    }
+    offset += bytes;
+    return true;
+  };
+  const auto linear = [&](std::uint32_t il) -> const Session::LinearState* {
+    return session != nullptr ? &session->linear_[il] : nullptr;
+  };
+  const auto attention =
+      [&](std::uint32_t il) -> const Session::AttentionState* {
+    return session != nullptr ? &session->attention_[il] : nullptr;
+  };
+  for (std::uint32_t il = 0; il < h.num_layers; ++il) {
+    if (((il + 1) % h.full_attention_interval) != 0) {
+      const auto* l = linear(il);
+      if (!region(l != nullptr ? l->conv_state : nullptr,
+                  std::uint64_t{h.conv_elems} * sizeof(float), "conv state") ||
+          !region(l != nullptr ? l->state : nullptr,
+                  std::uint64_t{h.state_elems} * sizeof(float),
+                  "recurrent state")) {
+        return 0;
+      }
+    }
+  }
+  if (!region(session != nullptr ? session->ple_history_ : nullptr,
+              std::uint64_t{h.ple_elems} * sizeof(float), "PLE history")) {
+    return 0;
+  }
+  const std::uint64_t kv_bytes =
+      std::uint64_t{h.position} * h.kv_row * sizeof(__half);
+  const std::uint64_t index_row_bytes =
+      std::uint64_t{h.indexer_head_dim} * sizeof(float);
+  const std::uint32_t index_begin = h.blocks * h.compress_ratio;
+  const std::uint32_t index_rows = h.position - index_begin;
+  const std::uint64_t block_bytes =
+      std::uint64_t{h.blocks} * h.indexer_head_dim * sizeof(__half);
+  for (std::uint32_t il = 0; il < h.num_layers; ++il) {
+    if (((il + 1) % h.full_attention_interval) == 0) {
+      const auto* at = attention(il);
+      if (!region(at != nullptr ? at->k_cache : nullptr, kv_bytes, "K cache",
+                  std::uint64_t{h.kv_row} * sizeof(__half)) ||
+          !region(at != nullptr ? at->v_cache : nullptr, kv_bytes, "V cache",
+                  std::uint64_t{h.kv_row} * sizeof(__half))) {
+        return 0;
+      }
+      // Serialize only unpooled rows, in chronological order. The physical
+      // ring may wrap, and a destination session may have another capacity.
+      if (session == nullptr) {
+        if (!region(nullptr, index_rows * index_row_bytes, "indexer keys"))
+          return 0;
+      } else {
+        const auto first = index_begin & (session->index_capacity_ - 1);
+        const auto tail =
+            std::min(index_rows, session->index_capacity_ - first);
+        if (!region(at->index_k + std::size_t{first} * h.indexer_head_dim,
+                    tail * index_row_bytes, "indexer tail") ||
+            !region(at->index_k, (index_rows - tail) * index_row_bytes,
+                    "indexer wrap"))
+          return 0;
+      }
+      if (!region(at != nullptr ? at->block_k : nullptr, block_bytes,
+                  "pooled block keys",
+                  std::uint64_t{h.indexer_head_dim} * sizeof(__half), false,
+                  true))
+        return 0;
+    }
+  }
+  if (h.has_mtp != 0) {
+    const auto* mtp = session != nullptr ? &session->mtp_ : nullptr;
+    const std::uint32_t begin = h.mtp_blocks * h.compress_ratio;
+    const std::uint32_t rows = h.mtp_position - begin;
+    if (session == nullptr) {
+      if (!region(nullptr, rows * index_row_bytes, "draft indexer keys"))
+        return 0;
+    } else {
+      const auto first = begin & (session->index_capacity_ - 1);
+      const auto tail = std::min(rows, session->index_capacity_ - first);
+      if (!region(mtp->index_k + std::size_t{first} * h.indexer_head_dim,
+                  tail * index_row_bytes, "draft indexer tail") ||
+          !region(mtp->index_k, (rows - tail) * index_row_bytes,
+                  "draft indexer wrap"))
+        return 0;
+    }
+    if (!region(
+            mtp ? mtp->block_k : nullptr,
+            std::uint64_t{h.mtp_blocks} * h.indexer_head_dim * sizeof(__half),
+            "draft pooled keys",
+            std::uint64_t{h.indexer_head_dim} * sizeof(__half), true, true))
+      return 0;
+    const std::uint64_t mtp_kv_bytes =
+        std::uint64_t{h.mtp_position} * h.kv_row * sizeof(__half);
+    if (!region(mtp != nullptr ? mtp->k_cache : nullptr, mtp_kv_bytes,
+                "draft K cache", std::uint64_t{h.kv_row} * sizeof(__half),
+                true) ||
+        !region(mtp != nullptr ? mtp->v_cache : nullptr, mtp_kv_bytes,
+                "draft V cache", std::uint64_t{h.kv_row} * sizeof(__half),
+                true) ||
+        !region(
+            mtp != nullptr ? mtp->h : nullptr,
+            h.mtp_residual_valid ? std::uint64_t{h.hc_dim} * sizeof(float) : 0,
+            "draft residual") ||
+        !region(mtp != nullptr ? mtp->target_hidden : nullptr,
+                std::uint64_t{h.hidden_rows} * h.hc_dim * sizeof(float),
+                "kept trunk rows")) {
+      return 0;
+    }
+  }
+  return offset +
+         std::uint64_t{h.image_count} * sizeof(qwen::vision::ImageGrid);
+}
 
 }  // namespace gufo::models::qwen4exp::rocm
 
