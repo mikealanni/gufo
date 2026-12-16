@@ -393,6 +393,23 @@ std::vector<ext::TextExecutionPlan> LegacyTextRunner::SupportedPlans() const {
   return {{.kind = ext::TextExecutionPlanKind::kSerial, .physical_width = 1}};
 }
 
+std::uint32_t LegacyTextRunner::VocabularySize() const {
+  return settings_.vocab_size;
+}
+
+std::shared_ptr<const sampling::ConstraintVocabulary>
+LegacyTextRunner::BuildConstraintVocabulary() const {
+  if (settings_.vocab_size == 0) {
+    return nullptr;
+  }
+  return std::make_shared<const sampling::ConstraintVocabulary>(
+      settings_.vocab_size, [this](std::uint32_t id) {
+        const std::array<ext::TextRunnerToken, 1> token{id};
+        return sampling::ConstraintVocabulary::Piece{settings_.decode(token),
+                                                     settings_.is_stop(id)};
+      });
+}
+
 std::vector<ext::TextRunnerToken> LegacyTextRunner::Tokenize(
     std::string_view text) const {
   return settings_.tokenize(text);

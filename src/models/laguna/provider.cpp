@@ -142,6 +142,11 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
 }
 
 }  // namespace
+bool ProbeLagunaGguf(const core::GgufReader& reader) {
+  return reader.GetMetadataString("general.architecture") ==
+         std::optional<std::string_view>{"laguna"};
+}
+
 }  // namespace gufo::models::laguna
 
 void laguna_provider_register(gufo::ext::Registry& registry) {
@@ -149,6 +154,7 @@ void laguna_provider_register(gufo::ext::Registry& registry) {
       gufo::ext::generated::extension_laguna::kProvider_laguna);
   registry.AddTextProvider({
       .id = "laguna",
+      .probe_gguf = &gufo::models::laguna::ProbeLagunaGguf,
       .create = &gufo::models::laguna::CreateRunner,
   });
 }

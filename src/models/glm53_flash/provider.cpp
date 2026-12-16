@@ -205,6 +205,12 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
 }
 
 }  // namespace
+bool ProbeGlm53Gguf(const core::GgufReader& reader) {
+  const auto architecture = reader.GetMetadataString("general.architecture");
+  return architecture == std::optional<std::string_view>{"glm5-next"} ||
+         architecture == std::optional<std::string_view>{"glm5next"};
+}
+
 }  // namespace gufo::models::glm53_flash
 
 void glm53_flash_provider_register(gufo::ext::Registry& registry) {
@@ -212,6 +218,7 @@ void glm53_flash_provider_register(gufo::ext::Registry& registry) {
       gufo::ext::generated::extension_glm53_flash::kProvider_glm53_flash);
   registry.AddTextProvider({
       .id = "glm53-flash",
+      .probe_gguf = &gufo::models::glm53_flash::ProbeGlm53Gguf,
       .create = &gufo::models::glm53_flash::CreateRunner,
   });
 }

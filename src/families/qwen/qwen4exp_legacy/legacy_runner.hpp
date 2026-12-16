@@ -86,6 +86,9 @@ public:
   [[nodiscard]] std::vector<ext::TextExecutionPlan> SupportedPlans()
       const override;
 
+  [[nodiscard]] std::uint32_t VocabularySize() const override;
+  [[nodiscard]] std::shared_ptr<const sampling::ConstraintVocabulary>
+  BuildConstraintVocabulary() const override;
   [[nodiscard]] std::vector<ext::TextRunnerToken> Tokenize(
       std::string_view text) const override;
   [[nodiscard]] std::optional<std::vector<ext::TextRunnerToken>>

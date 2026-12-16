@@ -387,12 +387,18 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
 }
 
 }  // namespace
+bool ProbeFlintGguf(const core::GgufReader& reader) {
+  return reader.GetMetadataString("general.architecture") ==
+         std::optional<std::string_view>{"flint"};
+}
+
 }  // namespace gufo::models::flint
 
 void flint_provider_register(gufo::ext::Registry& registry) {
   registry.AddProvider(gufo::ext::generated::extension_flint::kProvider_flint);
   registry.AddTextProvider({
       .id = "flint",
+      .probe_gguf = &gufo::models::flint::ProbeFlintGguf,
       .create = &gufo::models::flint::CreateRunner,
   });
 }
