@@ -1,5 +1,7 @@
 #include "src/models/ling32/runner.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -8,8 +10,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <hip/hip_runtime.h>
 
 #include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
 #include "src/families/qwen/legacy_rocm/legacy_text.hpp"
@@ -24,8 +24,8 @@
 namespace gufo::models::ling32 {
 namespace {
 
-using ext::ChatRequest;
 using ext::ChatMessage;
+using ext::ChatRequest;
 using ext::ChatRole;
 using ext::TextDecodeSelection;
 using ext::TextDecodeStep;
@@ -57,8 +57,8 @@ std::vector<std::int32_t> EngineTokens(
 
 class Ling32State final : public TextRunnerState {
 public:
-  Ling32State(const std::shared_ptr<gpu::Model>& model, std::uint32_t max_context,
-              bool mtp) {
+  Ling32State(const std::shared_ptr<gpu::Model>& model,
+              std::uint32_t max_context, bool mtp) {
     std::string error;
     session_ = model->CreateSession(max_context, &error);
     if (session_ == nullptr) {
@@ -107,9 +107,8 @@ class Ling32Runner final : public ext::HipTextModelRunner {
 public:
   Ling32Runner(std::shared_ptr<gpu::Model> model,
                std::unique_ptr<tokenization::QwenTokenizer> tokenizer,
-               std::vector<std::int32_t> stop_tokens,
-               std::uint32_t max_context, cache::Identity identity, bool mtp,
-               std::uint32_t mtp_drafts)
+               std::vector<std::int32_t> stop_tokens, std::uint32_t max_context,
+               cache::Identity identity, bool mtp, std::uint32_t mtp_drafts)
       : model_(std::move(model)),
         tokenizer_(std::move(tokenizer)),
         stop_tokens_(std::move(stop_tokens)),
@@ -137,10 +136,9 @@ public:
             },
         .sampling_defaults =
             sampling::TextSamplingDefaults{values, values, values},
-        .scheduling = ext::TextSchedulingProfile{
-            .pass_tokens = kPrefillChunk,
-            .max_layer_groups = 1,
-            .max_yield_decode_width = 1},
+        .scheduling = ext::TextSchedulingProfile{.pass_tokens = kPrefillChunk,
+                                                 .max_layer_groups = 1,
+                                                 .max_yield_decode_width = 1},
     };
   }
 
@@ -160,8 +158,7 @@ public:
     };
   }
 
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans()
-      const override {
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
     return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
   }
 
@@ -192,9 +189,10 @@ public:
       if (!message.images.empty()) {
         throw std::invalid_argument("Ling-3.2 does not support image input");
       }
-      messages.push_back(
-          {std::string(legacy::RoleName(message.role)),
-           message.content + message.framing_suffix, message.thought, {}});
+      messages.push_back({std::string(legacy::RoleName(message.role)),
+                          message.content + message.framing_suffix,
+                          message.thought,
+                          {}});
       if (message.role == ChatRole::kDeveloper) {
         messages.back().role = "system";
       }
@@ -413,6 +411,12 @@ private:
 
 std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
     const ext::TextRunnerOptions& options, std::string* error) {
+  if (!options.reader) {
+    if (error != nullptr) {
+      *error = "Ling-3.2 needs a GGUF reader";
+    }
+    return nullptr;
+  }
   auto model = gpu::Model::Load(options.model_path, error);
   if (model == nullptr) {
     return nullptr;
@@ -440,10 +444,10 @@ std::shared_ptr<ext::TextModelRunner> CreateLing32TextRunner(
     mtp_drafts = static_cast<std::uint32_t>(std::atoi(env));
   }
   cache::Identity identity;
-  return std::make_shared<Ling32Runner>(
-      std::move(model), std::move(tokenizer),
-      legacy::StopTokens(*options.reader), max_context,
-      std::move(identity), mtp, mtp_drafts);
+  return std::make_shared<Ling32Runner>(std::move(model), std::move(tokenizer),
+                                        legacy::StopTokens(*options.reader),
+                                        max_context, std::move(identity), mtp,
+                                        mtp_drafts);
 }
 
 }  // namespace gufo::models::ling32

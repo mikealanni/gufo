@@ -51,10 +51,8 @@ public:
       const cache::Slot&) const override {
     return {};
   }
-  [[nodiscard]] std::vector<cache::Rows> PlanPrefill(const cache::Slot&,
-                                                    cache::Rows first,
-                                                    cache::Rows end)
-      const override {
+  [[nodiscard]] std::vector<cache::Rows> PlanPrefill(
+      const cache::Slot&, cache::Rows first, cache::Rows end) const override {
     std::vector<cache::Rows> plan;
     if (first < end) {
       plan.push_back(first);
@@ -74,8 +72,7 @@ public:
   }
   [[nodiscard]] cache::Completion CopyRowsOut(const cache::Slot&,
                                               cache::ComponentId, cache::Rows,
-                                              cache::Rows,
-                                              std::span<std::byte>,
+                                              cache::Rows, std::span<std::byte>,
                                               cache::Stream&) override {
     throw std::logic_error("legacy runner has no component cache");
   }

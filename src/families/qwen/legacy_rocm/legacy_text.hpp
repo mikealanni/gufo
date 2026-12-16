@@ -39,7 +39,8 @@ inline std::vector<std::int32_t> StopTokens(const core::GgufReader& reader) {
       stops.push_back(static_cast<std::int32_t>(*id));
   }
   if (const auto* meta = reader.FindMetadata("tokenizer.ggml.eog_token_ids")) {
-    if (const auto* ids = std::get_if<std::vector<std::int64_t>>(&meta->value)) {
+    if (const auto* ids =
+            std::get_if<std::vector<std::int64_t>>(&meta->value)) {
       for (const auto id : *ids)
         stops.push_back(static_cast<std::int32_t>(id));
     } else if (const auto* ids =

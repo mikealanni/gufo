@@ -18,6 +18,8 @@ void inkling_provider_register(gufo::ext::Registry& registry) {
       .probe = &gufo::models::inkling::ProbeInkling,
       .probe_gguf = &gufo::models::inkling::ProbeInklingGguf,
       .create = &gufo::models::inkling::CreateInklingTextRunner,
+      // NVFP4 (ggml type 40) is unsized to core; the extension sizes it.
+      .accepts_unsized_tensors = true,
   });
 #endif
 }

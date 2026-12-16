@@ -10,8 +10,7 @@ namespace gufo::models::inkling {
 bool ProbeInklingGguf(const core::GgufReader& reader, std::string* reason) {
   // The looped layout is Inkling 2's upstream extension; this engine claims
   // only the plain architecture so the two never probe the same artifact.
-  const auto architecture =
-      reader.GetMetadataString("general.architecture");
+  const auto architecture = reader.GetMetadataString("general.architecture");
   if (architecture != std::optional<std::string_view>{"inkling2"}) {
     if (reason != nullptr) {
       *reason = "artifact is not inkling2";
@@ -32,7 +31,8 @@ bool ProbeInkling(std::string_view model_root) {
       return false;
     }
     std::string error;
-    const auto reader = core::GgufReader::OpenFile(path, &error);
+    const auto reader = core::GgufReader::OpenFile(
+        path, &error, {.allow_unsized_tensors = true});
     return reader && ProbeInklingGguf(*reader);
   } catch (...) {
     return false;

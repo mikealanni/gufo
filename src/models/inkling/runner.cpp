@@ -1,5 +1,7 @@
 #include "src/models/inkling/runner.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -11,8 +13,6 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-
-#include <hip/hip_runtime.h>
 
 #include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
 #include "src/families/qwen/legacy_rocm/legacy_text.hpp"
@@ -230,7 +230,8 @@ public:
     std::string error;
     auto probe = model_->CreateSession(max_context_, &error);
     if (probe == nullptr) {
-      server::Logger::Warn("loader", "event=session_probe_failed reason=" + error);
+      server::Logger::Warn("loader",
+                           "event=session_probe_failed reason=" + error);
       return;
     }
     if (draft_width_ > 0) {
@@ -279,16 +280,16 @@ public:
           break;
         }
       }
-      const auto elapsed =
-          std::chrono::duration<double>(std::chrono::steady_clock::now() -
-                                       started)
-              .count();
-      server::Logger::Info("loader",
-                   "event=warmup_completed tokens=" + std::to_string(length) +
-                       " elapsed_s=" + std::to_string(elapsed));
+      const auto elapsed = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+      server::Logger::Info(
+          "loader", "event=warmup_completed tokens=" + std::to_string(length) +
+                        " elapsed_s=" + std::to_string(elapsed));
     } catch (const std::exception& failure) {
-      server::Logger::Warn("loader",
-                   std::string("event=warmup_failed reason=") + failure.what());
+      server::Logger::Warn(
+          "loader",
+          std::string("event=warmup_failed reason=") + failure.what());
     }
   }
 
@@ -309,12 +310,11 @@ public:
                 .multi_token_decode = draft_width_ > 0,
                 .prefix_reuse = false,
             },
-        .sampling_defaults = sampling::TextSamplingDefaults{values, values,
-                                                            values},
-        .scheduling = ext::TextSchedulingProfile{
-            .pass_tokens = kPrefillChunk,
-            .max_layer_groups = 1,
-            .max_yield_decode_width = 1},
+        .sampling_defaults =
+            sampling::TextSamplingDefaults{values, values, values},
+        .scheduling = ext::TextSchedulingProfile{.pass_tokens = kPrefillChunk,
+                                                 .max_layer_groups = 1,
+                                                 .max_yield_decode_width = 1},
     };
   }
 
@@ -336,8 +336,7 @@ public:
     };
   }
 
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans()
-      const override {
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
     return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
   }
 
@@ -624,6 +623,12 @@ private:
 
 std::shared_ptr<ext::TextModelRunner> CreateInklingTextRunner(
     const ext::TextRunnerOptions& options, std::string* error) {
+  if (!options.reader) {
+    if (error != nullptr) {
+      *error = "Inkling needs a GGUF reader";
+    }
+    return nullptr;
+  }
   auto model = gpu::Model::Load(options.model_path, error);
   if (model == nullptr) {
     return nullptr;
@@ -636,7 +641,7 @@ std::shared_ptr<ext::TextModelRunner> CreateInklingTextRunner(
   const std::uint32_t model_context = model->config().context_length;
   const std::uint32_t max_context =
       options.max_context == 0 ? model_context
-                              : std::min(options.max_context, model_context);
+                               : std::min(options.max_context, model_context);
   if (max_context < 2) {
     if (error != nullptr) {
       *error = "Inkling context must be at least two tokens";
@@ -661,10 +666,10 @@ std::shared_ptr<ext::TextModelRunner> CreateInklingTextRunner(
         "adapters=none\n";
     return cache::Identity(kIdentity.begin(), kIdentity.end());
   }();
-  return std::make_shared<InklingRunner>(
-      std::move(model), std::move(tokenizer),
-      legacy::StopTokens(*options.reader), max_context, draft_width,
-      std::move(identity));
+  return std::make_shared<InklingRunner>(std::move(model), std::move(tokenizer),
+                                         legacy::StopTokens(*options.reader),
+                                         max_context, draft_width,
+                                         std::move(identity));
 }
 
 }  // namespace gufo::models::inkling

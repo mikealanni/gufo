@@ -1,5 +1,7 @@
 #include "src/models/raon1/runner.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <limits>
@@ -8,8 +10,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include <hip/hip_runtime.h>
 
 #include "src/families/qwen/legacy_rocm/legacy_cache.hpp"
 #include "src/families/qwen/legacy_rocm/legacy_text.hpp"
@@ -119,12 +119,11 @@ public:
                 .incremental_text_is_exact = true,
                 .prefix_reuse = false,
             },
-        .sampling_defaults = sampling::TextSamplingDefaults{values, values,
-                                                            values},
-        .scheduling = ext::TextSchedulingProfile{
-            .pass_tokens = kPrefillChunk,
-            .max_layer_groups = 1,
-            .max_yield_decode_width = 1},
+        .sampling_defaults =
+            sampling::TextSamplingDefaults{values, values, values},
+        .scheduling = ext::TextSchedulingProfile{.pass_tokens = kPrefillChunk,
+                                                 .max_layer_groups = 1,
+                                                 .max_yield_decode_width = 1},
     };
   }
 
@@ -144,8 +143,7 @@ public:
     };
   }
 
-  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans()
-      const override {
+  [[nodiscard]] std::vector<TextExecutionPlan> SupportedPlans() const override {
     return {{.kind = TextExecutionPlanKind::kSerial, .physical_width = 1}};
   }
 
@@ -175,8 +173,7 @@ public:
           options.reasoning_effort = tokenization::QwenReasoningEffort::kLow;
           break;
         case ReasoningEffort::kMedium:
-          options.reasoning_effort =
-              tokenization::QwenReasoningEffort::kMedium;
+          options.reasoning_effort = tokenization::QwenReasoningEffort::kMedium;
           break;
         case ReasoningEffort::kHigh:
           options.reasoning_effort = tokenization::QwenReasoningEffort::kHigh;
@@ -328,6 +325,12 @@ private:
 
 std::shared_ptr<ext::TextModelRunner> CreateRaon1TextRunner(
     const ext::TextRunnerOptions& options, std::string* error) {
+  if (!options.reader) {
+    if (error != nullptr) {
+      *error = "Raon-1 needs a GGUF reader";
+    }
+    return nullptr;
+  }
   const auto config = ParseConfig(*options.reader, error);
   if (!config) {
     return nullptr;
@@ -353,10 +356,10 @@ std::shared_ptr<ext::TextModelRunner> CreateRaon1TextRunner(
         "adapters=none\n";
     return cache::Identity(kIdentity.begin(), kIdentity.end());
   }();
-  return std::make_shared<Raon1Runner>(
-      std::move(model), std::move(tokenizer),
-      legacy::StopTokens(*options.reader), engine_options.max_context,
-      std::move(identity));
+  return std::make_shared<Raon1Runner>(std::move(model), std::move(tokenizer),
+                                       legacy::StopTokens(*options.reader),
+                                       engine_options.max_context,
+                                       std::move(identity));
 }
 
 }  // namespace gufo::models::raon1
