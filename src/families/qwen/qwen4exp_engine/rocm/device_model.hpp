@@ -312,6 +312,7 @@ public:
   std::vector<DeviceLayer>& MutableLayers() noexcept { return layers_; }
   /// The NPU GEMM engine, or null when the NPU is not in use.
   NpuGemm* npu() const noexcept { return npu_.get(); }
+  void SetNpu(std::unique_ptr<NpuGemm> npu) noexcept { npu_ = std::move(npu); }
   /// Instruction program and padded token count of an NPU group of `rows`
   /// rows (at most one full group). With the runtime-M program the group runs
   /// at the smallest multiple of 512 that fits (at least 1024); otherwise only

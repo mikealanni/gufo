@@ -2238,7 +2238,7 @@ bool StageNpuWeights(std::unique_ptr<NpuGemm> npu, DeviceModel* m,
                layers_on,
                static_cast<double>(staged) / (1024.0 * 1024.0 * 1024.0));
   if (layers_on != 0 || whole_layers != 0) {
-    m->npu_ = std::move(npu);
+    m->SetNpu(std::move(npu));
   }
   return true;
 }
