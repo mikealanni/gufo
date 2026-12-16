@@ -1,10 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 
-#include <fcntl.h>
 #include <hip/hip_runtime.h>
 #include <rocblas/rocblas.h>
-#include <sys/resource.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -19,6 +16,10 @@
 #include <utility>
 #include <vector>
 
+#include <gufo/ext/platform/mapped_file.hpp>
+#include <gufo/ext/platform/os_info.hpp>
+#include <gufo/ext/experimental/arch.hpp>
+#include <gufo/ext/experimental/rocblas_gemm.hpp>
 #include "src/models/minimax_h3/audio_vae.hpp"
 #include "src/models/minimax_h3/audio_vae_ops.hip.hpp"
 #include "src/models/minimax_h3/json.hpp"
@@ -83,29 +84,20 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!gufo::hip::IsRdna35(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 AudioVAE supports only integrated gfx1151 Gufo "
-             "Halo; detected " +
+             "MiniMax H3 AudioVAE supports only integrated RDNA 3.5 APUs "
+             "(gfx1151 Strix Halo, gfx1150 Strix Point); detected " +
                  std::string(properties.gcnArchName));
     return false;
   }
   return true;
 }
 
-struct Faults {
-  std::uint64_t minor{0};
-  std::uint64_t major{0};
-};
-
+using Faults = platform::PageFaults;
 Faults ReadFaults() {
-  struct rusage usage{};
-  if (getrusage(RUSAGE_SELF, &usage) != 0) {
-    return {};
-  }
-  return {static_cast<std::uint64_t>(usage.ru_minflt),
-          static_cast<std::uint64_t>(usage.ru_majflt)};
+  return platform::ReadPageFaults();
 }
 
 std::uint64_t ReadSwapBytes() {
@@ -216,9 +208,11 @@ bool LoadTensor(const ModelInventory& inventory,
     return false;
   }
   const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (file < 0) {
-    SetError(error, "cannot open MiniMax H3 AudioVAE shard " + path.string());
+  std::string open_error;
+  const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
+  if (!platform::FileValid(file)) {
+    SetError(error, "cannot open MiniMax H3 AudioVAE shard " + path.string() +
+                        ": " + open_error);
     output->Reset();
     return false;
   }
@@ -233,11 +227,10 @@ bool LoadTensor(const ModelInventory& inventory,
     const std::size_t chunk = std::min(staging_bytes, output->bytes() - copied);
     std::size_t read_bytes = 0;
     while (read_bytes < chunk) {
-      const ssize_t result = pread(
+      const std::size_t result = platform::ReadFileAt(
           file, static_cast<std::byte*>(staging) + read_bytes,
-          chunk - read_bytes,
-          static_cast<off_t>(descriptor.file_offset + copied + read_bytes));
-      if (result <= 0) {
+          chunk - read_bytes, descriptor.file_offset + copied + read_bytes);
+      if (result == 0) {
         SetError(error, "short read loading MiniMax H3 AudioVAE tensor " +
                             descriptor.name);
         success = false;
@@ -263,7 +256,7 @@ bool LoadTensor(const ModelInventory& inventory,
     }
     copied += chunk;
   }
-  (void)close(file);
+  platform::CloseFile(file);
   if (!success) {
     output->Reset();
   }
@@ -308,8 +301,9 @@ public:
         static_cast<rocblas_int>(reduction), &alpha, weight,
         rocblas_datatype_f32_r, static_cast<rocblas_int>(reduction), columns,
         rocblas_datatype_f32_r, static_cast<rocblas_int>(reduction), &beta,
-        output, rocblas_datatype_f32_r,
-        static_cast<rocblas_int>(output_channels), output,
+        gufo::hip::BetaZeroGemmC(output, output_channels, batch_rows),
+        rocblas_datatype_f32_r, static_cast<rocblas_int>(output_channels),
+        output,
         rocblas_datatype_f32_r, static_cast<rocblas_int>(output_channels),
         rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
     if (status != rocblas_status_success) {

@@ -20,9 +20,12 @@ from gufo.control_tokens import kImEnd, kImStart  # noqa: E402
 
 
 GENERATED_RE = re.compile(
-    # Qwen reports "on GPU"; DeepSeek V4 Flash reports "on ROCm".
-    r"Generated\s+(?P<tokens>\d+)\s+tokens on (?:GPU|ROCm) in\s+"
-    r"(?P<seconds>[0-9.]+)s\s+\((?P<tps>[0-9.]+)\s+tok/s\)"
+    # Qwen3.8-27B reports "on GPU" and DeepSeek V4.1 Flash "on ROCm" on
+    # stdout; the shared qwen4exp engine (Flash-Next, Qwen4-35B-A3B) reports
+    # only the count and rate, on stderr.
+    r"Generated\s+(?P<tokens>\d+)\s+tokens"
+    r"(?: on (?:GPU|ROCm) in\s+(?P<seconds>[0-9.]+)s)?"
+    r"\s+\((?P<tps>[0-9.]+)\s+tok/s\)"
 )
 SPECULATIVE_LINE_RE = re.compile(r"^\[Speculative\]:\s+(?P<body>.+)$", re.MULTILINE)
 TOKEN_TRACE_RE = re.compile(
@@ -54,6 +57,14 @@ def parse_speculative_stats(stderr: str) -> dict[str, int | float]:
         match.group("key"): match.group("value")
         for match in SPECULATIVE_FIELD_RE.finditer(line.group("body"))
     }
+    if "cycles" in fields and "verification_steps" not in fields:
+        # The shared qwen4exp engine reports its verification cycles and no
+        # acceptance rate.
+        fields["verification_steps"] = fields["cycles"]
+        if "acceptance" not in fields and "drafted" in fields and "accepted" in fields:
+            drafted = int(fields["drafted"])
+            fields["acceptance"] = str(
+                int(fields["accepted"]) / drafted if drafted else 0.0)
     required = ("acceptance", "drafted", "accepted", "verification_steps")
     missing = [field for field in required if field not in fields]
     if missing:
@@ -113,16 +124,6 @@ def build_prompt_command(
 
     if speculative:
         command.extend(["--speculative", args.backend])
-        command.extend(["--draft-tokens", str(args.draft_tokens)])
-        if getattr(args, "draft_policy", None) is not None:
-            command.extend(["--draft-policy", args.draft_policy])
-        if args.backend != "dspark":
-            command.extend(
-                [
-                    "--min-draft-tokens",
-                    str(args.min_draft_tokens),
-                ]
-            )
         if args.backend == "dspark":
             option = "--dspark-model"
         elif args.backend == "dflash2":
@@ -198,7 +199,11 @@ def extract_completion(stdout: str) -> str:
     marker = "--- Generation Output ---\n"
     start = stdout.find(marker)
     if start < 0:
-        raise RuntimeError("generation output marker is missing")
+        # The shared qwen4exp engine prints only the completion on stdout,
+        # then one separator newline; its statistics go to stderr.
+        if GENERATED_RE.search(stdout) is not None:
+            raise RuntimeError("generation output marker is missing")
+        return stdout.removesuffix("\n")
     tail = stdout[start + len(marker) :]
     generated = GENERATED_RE.search(tail)
     if generated is None:
@@ -206,6 +211,24 @@ def extract_completion(stdout: str) -> str:
     # The CLI adds one separator newline after the completion. Any earlier
     # trailing newlines were generated and are part of the equality check.
     return tail[: generated.start()].removesuffix("\n")
+
+
+def parse_generation(stdout: str, stderr: str) -> dict[str, object]:
+    """Completion, timing and token trace of one `gufo prompt --verbose` run."""
+    generated = GENERATED_RE.search(stdout) or GENERATED_RE.search(stderr)
+    if generated is None:
+        raise RuntimeError(f"could not parse timing output:\n{stdout}\n{stderr}")
+    tokens = int(generated.group("tokens"))
+    tps = float(generated.group("tps"))
+    seconds = generated.group("seconds")
+    return {
+        "completion": extract_completion(stdout),
+        "tokens": tokens,
+        "seconds": float(seconds) if seconds is not None else
+                   (tokens / tps if tps > 0 else 0.0),
+        "tps": tps,
+        "token_sha256": parse_token_trace(stderr, tokens),
+    }
 
 
 def run_prompt(
@@ -234,17 +257,7 @@ def run_prompt(
             f"{process.stderr}"
         )
 
-    generated = GENERATED_RE.search(process.stdout)
-    if generated is None:
-        raise RuntimeError(f"could not parse timing output:\n{process.stdout}")
-    result: dict[str, object] = {
-        "completion": extract_completion(process.stdout),
-        "tokens": int(generated.group("tokens")),
-        "seconds": float(generated.group("seconds")),
-        "tps": float(generated.group("tps")),
-        "token_sha256": parse_token_trace(
-            process.stderr, int(generated.group("tokens"))),
-    }
+    result: dict[str, object] = parse_generation(process.stdout, process.stderr)
     if speculative:
         try:
             stats = parse_speculative_stats(process.stderr)
@@ -352,12 +365,12 @@ def main() -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--draft-model", required=True)
     parser.add_argument(
-        # dspark is DeepSeek V4 Flash's own drafter; dflash/mtp are Qwen's.
+        # dspark is DeepSeek V4.1 Flash's own drafter; dflash/mtp are Qwen's.
         "--backend", choices=("dflash2", "mtp", "dspark"), default="dflash2"
     )
     parser.add_argument(
         "--suite",
-        default="docs/models/qwen3.8-27b/artifacts/speculative-corpus.json",
+        default="docs/internal/models/qwen3.8-27b/artifacts/speculative-corpus.json",
     )
     parser.add_argument("--max-tokens", type=int, default=32)
     parser.add_argument(
@@ -370,10 +383,6 @@ def main() -> int:
         "--system-prompt",
         help="chat-mode system prompt; DSpark auto mode uses the upstream default",
     )
-    parser.add_argument("--draft-tokens", type=int, default=7)
-    parser.add_argument("--draft-policy", choices=("fixed", "adaptive"),
-                        help="DFlash2 controller; omitted uses the binary default")
-    parser.add_argument("--min-draft-tokens", type=int, default=1)
     parser.add_argument("--repetitions", type=int, default=1)
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--quick", action="store_true")
@@ -404,16 +413,11 @@ def main() -> int:
         help="Free-form tag recorded in the JSON report",
     )
     args = parser.parse_args()
-    if args.draft_policy is not None and args.backend != "dflash2":
-        parser.error("--draft-policy requires a DFlash2 backend")
     if args.llama_binary and args.backend != "dflash2":
         parser.error("--llama-binary currently supports Qwen DFlash2 only")
 
     if (
         args.max_tokens <= 0
-        or args.draft_tokens <= 0
-        or args.min_draft_tokens <= 0
-        or args.min_draft_tokens > args.draft_tokens
         or args.repetitions <= 0
         or args.min_verification_steps < 0
     ):
@@ -689,7 +693,7 @@ def main() -> int:
                     "suite": str(args.suite),
                     "suite_hash": suite_hash,
                     "max_tokens": args.max_tokens,
-                    "draft_tokens": args.draft_tokens,
+                    "draft_settings_source": "model",
                     "cases": rows,
                     "aggregate": {
                         "prompts": len(prompts),

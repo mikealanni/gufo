@@ -15,12 +15,28 @@ import impact
 HERE = Path(__file__).resolve().parent
 
 
+class RegistryTest(unittest.TestCase):
+    def test_every_sdk_suite_has_a_dispatch_entry(self):
+        import ast
+        import suites
+        tables = [{key.value for key in node.keys if isinstance(key, ast.Constant)}
+                  for node in ast.walk(ast.parse((HERE / "openai_sdk.py").read_text()))
+                  if isinstance(node, ast.Dict)]
+        dispatch = max(tables, key=len)
+        # `tools` dispatches as native-tools plus auto-tools.
+        self.assertEqual(set(suites.SDK_SUITES) - dispatch, {"tools"})
+        self.assertLessEqual({"native-tools", "auto-tools"}, dispatch)
+        self.assertLessEqual(set(suites.INCLUDED_IN) | set(suites.INCLUDED_IN.values()) | set(suites.MIN_CONTEXT)
+                             | set(suites.NEEDS_CACHE_RAM) | set(suites.NOT_IN_ALL) | set(suites.VISION),
+                             set(suites.SUITES))
+
+
 class ImpactTest(unittest.TestCase):
     def setUp(self):
         self.manifest = json.loads((HERE / "impact.json").read_text())
 
     def test_registry_must_be_complete(self):
-        names = impact.suite_names(HERE / "run.py")
+        names = impact.suite_names(HERE / "suites.py")
         impact.validate(self.manifest, names)
         with self.assertRaises(ValueError):
             impact.validate(self.manifest, [*names, "new-suite"])
@@ -29,21 +45,21 @@ class ImpactTest(unittest.TestCase):
         result = impact.plan(self.manifest, ["src/models/qwen38_flash_next/continuation_adapter.cpp"])
         self.assertEqual(result["paths"][0]["rules"], ["flash-next-continuation"])
         self.assertEqual({row["profile"] for row in result["selected"]},
-                         {"flash-next-q4/off", "flash-next-q4/mtp"})
+                         {"flash-next-q4/off", "flash-next-q4/dflash2"})
         names = {row["suite"] for row in result["selected"]}
         self.assertLessEqual({"cache", "long-context", "cache-edits", "discovery", "state-edges"}, names)
 
     def test_shared_qwen_is_not_private_qwen27(self):
-        result = impact.plan(self.manifest, ["src/models/qwen/tokenizer.cpp"])
+        result = impact.plan(self.manifest, ["src/families/qwen/text/tokenizer.cpp"])
         profiles = {row["profile"] for row in result["selected"]}
-        self.assertIn("flash-next-q4/mtp", profiles)
+        self.assertIn("flash-next-q4/dflash2", profiles)
         self.assertIn("qwen27-q8/dflash2", profiles)
-        self.assertNotIn("deepseek4/off", profiles)
+        self.assertNotIn("deepseek41/off", profiles)
         self.assertTrue(result["obligations"])
 
     def test_multiple_changes_preserve_independent_reasons(self):
         result = impact.plan(self.manifest, ["src/models/qwen38_flash_next/engine.cpp",
-                                             "src/models/deepseek_v4_flash/model.cpp"])
+                                             "src/models/deepseek41flash/model.cpp"])
         for row in result["selected"]:
             if row["profile"].startswith("flash-next"):
                 self.assertTrue(all("qwen38_flash_next" in reason["path"] for reason in row["reasons"]))
@@ -58,7 +74,7 @@ class ImpactTest(unittest.TestCase):
         self.assertEqual(result["timing_qualification"], "not performed; candidate correctness only")
 
     def test_docs_select_nothing_but_graph_changes_expand(self):
-        self.assertFalse(impact.plan(self.manifest, ["docs/SERVER.md"])["groups"])
+        self.assertFalse(impact.plan(self.manifest, ["docs/server.md"])["groups"])
         self.assertTrue(impact.plan(self.manifest, ["tests/functional/impact.json"])["groups"])
 
     def test_deleted_and_renamed_paths_are_retained(self):
@@ -85,23 +101,23 @@ class ImpactTest(unittest.TestCase):
         bad = copy.deepcopy(self.manifest)
         bad["rules"][0]["affects"] = ["typo"]
         with self.assertRaises(ValueError):
-            impact.validate(bad, impact.suite_names(HERE / "run.py"))
+            impact.validate(bad, impact.suite_names(HERE / "suites.py"))
         with self.assertRaises(ValueError):
             impact.plan(self.manifest, [], ["typo"])
 
     def test_profile_filter_keeps_one_mode(self):
         paths = ["src/models/qwen38_flash_next/engine.cpp"]
-        plan = impact.plan(self.manifest, paths, ["flash-next-q4/mtp"])
+        plan = impact.plan(self.manifest, paths, ["flash-next-q4/dflash2"])
         self.assertTrue(plan["groups"])
-        self.assertEqual({group["profile"] for group in plan["groups"]}, {"flash-next-q4/mtp"})
+        self.assertEqual({group["profile"] for group in plan["groups"]}, {"flash-next-q4/dflash2"})
         self.assertIn("flash-next-q4/off", {row["profile"] for row in plan["out_of_scope"]})
         with self.assertRaises(ValueError):
             impact.plan(self.manifest, paths, ["flash-next-q4/typo"])
 
     def test_pr_tier_defers_release_suites_unless_escalated(self):
-        mtp = ["flash-next-q4/mtp"]
-        full = impact.plan(self.manifest, ["src/cli/serve/openai_chat.cpp"], mtp)
-        pr = impact.plan(self.manifest, ["src/cli/serve/openai_chat.cpp"], mtp, "pr")
+        dflash2 = ["flash-next-q4/dflash2"]
+        full = impact.plan(self.manifest, ["src/serving/api/openai_chat.cpp"], dflash2)
+        pr = impact.plan(self.manifest, ["src/serving/api/openai_chat.cpp"], dflash2, "pr")
         self.assertEqual((full["tier"], pr["tier"]), ("full", "pr"))
         self.assertFalse(full["release_only"])
         deferred = {row["suite"] for row in pr["release_only"]}
@@ -110,27 +126,27 @@ class ImpactTest(unittest.TestCase):
         self.assertEqual({row["suite"] for row in full["selected"]},
                          deferred | {row["suite"] for row in pr["selected"]})
         # Cache code escalates the deep cache suites; model kernels escalate depth only.
-        cache = impact.plan(self.manifest, ["src/cache/ledger.cpp"], mtp, "pr")
+        cache = impact.plan(self.manifest, ["src/runtime/cache/ledger.cpp"], dflash2, "pr")
         self.assertNotIn("cache-stalls", {row["suite"] for row in cache["release_only"]})
         stalls = next(row for row in cache["selected"] if row["suite"] == "cache-stalls")
-        self.assertEqual(stalls["escalated_by"], ["src/cache/ledger.cpp"])
-        kernel = impact.plan(self.manifest, ["src/models/qwen38_flash_next/engine.cpp"], mtp, "pr")
+        self.assertEqual(stalls["escalated_by"], ["src/runtime/cache/ledger.cpp"])
+        kernel = impact.plan(self.manifest, ["src/models/qwen38_flash_next/engine.cpp"], dflash2, "pr")
         names = {row["suite"] for row in kernel["selected"]}
         self.assertIn("cache-depth", names)
         self.assertNotIn("cache-stalls", names)
         # Editing a release suite runs it.
-        own = impact.plan(self.manifest, ["tests/functional/cache_stalls.py"], mtp, "pr")
+        own = impact.plan(self.manifest, ["tests/functional/cache_stalls.py"], dflash2, "pr")
         self.assertIn("cache-stalls", {row["suite"] for row in own["selected"]})
         with self.assertRaises(ValueError):
-            impact.plan(self.manifest, [], mtp, "nightly")
+            impact.plan(self.manifest, [], dflash2, "nightly")
         broken = copy.deepcopy(self.manifest)
         broken["suites"]["discovery"]["escalate"] = ["src/**"]
         with self.assertRaises(ValueError):
-            impact.validate(broken, impact.suite_names(HERE / "run.py"))
+            impact.validate(broken, impact.suite_names(HERE / "suites.py"))
 
-    def test_executor_passes_the_plan_tier(self):
-        plan = impact.plan(self.manifest, ["src/cli/serve/openai_chat.cpp"],
-                           ["flash-next-q4/mtp"], "pr")
+    def test_executor_reports_the_plan_tier(self):
+        plan = impact.plan(self.manifest, ["src/serving/api/openai_chat.cpp"],
+                           ["flash-next-q4/dflash2"], "pr")
         with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {}, clear=True):
             output = Path(directory) / "results"
             with patch("cluster.subprocess.run",
@@ -139,8 +155,8 @@ class ImpactTest(unittest.TestCase):
             report = json.loads((output / "summary.json").read_text())
         self.assertEqual(report["tier"], "pr")
         self.assertTrue(report["release_only"])
-        args = report["groups"][0]["command"]
-        self.assertEqual(args[args.index("--tier") + 1], "pr")
+        # Every tier runs the same transport rotation; the runner takes no tier.
+        self.assertNotIn("--tier", report["groups"][0]["command"])
 
     def test_executor_retains_failed_groups_and_runs_both_modes(self):
         plan = impact.plan(self.manifest, ["src/models/qwen38_flash_next/engine.cpp"], ["flash-next-q4"])
@@ -154,10 +170,11 @@ class ImpactTest(unittest.TestCase):
             report = json.loads((output / "summary.json").read_text())
             self.assertEqual(report["status"], "failed")
             self.assertEqual({row["profile"] for row in report["groups"]},
-                             {"flash-next-q4/off", "flash-next-q4/mtp"})
+                             {"flash-next-q4/off", "flash-next-q4/dflash2"})
             for row in report["groups"]:
                 args = row["command"]
-                self.assertIn("--mtp-model", args)
+                self.assertIn("--dflash-model" if row["profile"].endswith("/dflash2")
+                              else "--mtp-model", args)
                 self.assertIn("--mmproj", args)
                 self.assertIn("--record-baseline", args)
 

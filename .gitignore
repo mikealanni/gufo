@@ -44,6 +44,9 @@ build/
 Build/
 build-*/
 
+# Cargo output when the Rust workspace is built outside CMake
+/target/
+
 # CMake generated files
 CMakeFiles/
 CMakeCache.txt
@@ -82,7 +85,7 @@ test-results/
 # source control. Keep the root anchored so similarly named fixture paths are
 # unaffected.
 /artifacts/
-/models/
+/models
 *.safetensors
 *.gguf
 *.ckpt
@@ -95,8 +98,6 @@ __pycache__/
 # Temporary DS4 source trees and downloads
 /ds4*
 /llama.cpp*
-!src/models/deepseek_v4_flash/
-!src/models/deepseek_v4_flash/**
 
 # Keep intentional test fixtures trackable regardless of generated-file suffixes
 !fixtures/

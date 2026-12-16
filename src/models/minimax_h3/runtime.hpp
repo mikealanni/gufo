@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <gufo/ext/platform/mapped_file.hpp>
 #include <memory>
 #include <optional>
 #include <span>
@@ -100,7 +101,6 @@ public:
       std::string_view name) const noexcept;
   [[nodiscard]] std::vector<const TensorDescriptor*> TensorsForPhase(
       Phase phase) const;
-  [[nodiscard]] std::uint64_t TensorBytesForPhase(Phase phase) const noexcept;
 
 private:
   std::filesystem::path model_root_;
@@ -247,6 +247,7 @@ public:
 private:
   struct Mapping {
     std::filesystem::path shard;
+    platform::RawMappedFile mapping_file;
     void* host{nullptr};
     void* device_alias{nullptr};
     std::size_t bytes{0};

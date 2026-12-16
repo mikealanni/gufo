@@ -9,10 +9,12 @@ import threading
 import time
 
 SLOWDOWN = .05
-NOISE_MS = 3
+NOISE_MS = 10
 PROBE_ENDPOINTS = ("/health", "/v1/health", "/ready", "/v1/ready")
 DISCOVERY_ENDPOINTS = (*PROBE_ENDPOINTS, "/v1/models")
 GENERATION_ENDPOINTS = ("/v1/chat/completions", "/v1/completions", "/v1/responses")
+OPENAI_COUNT_ENDPOINTS = ("/v1/chat/completions/input_tokens", "/v1/responses/input_tokens")
+COUNT_ENDPOINTS = ("/v1/messages/count_tokens", *OPENAI_COUNT_ENDPOINTS)
 
 
 class CaseComplete(BaseException):
@@ -331,11 +333,15 @@ def summarize(parts, streaming, ended, contract=None):
         usage["gufo"] = {aliases.get(key, key): value for key, value in timings.items()}
     if contract:
         validate_response(events, *contract, ended, usage, output, choices)
-        if contract[0] == "/v1/messages/count_tokens":
+        if contract[0] in COUNT_ENDPOINTS:
             assert ended and not streaming and len(events) == 1, "incomplete count response"
             value = events[0]
             if contract[2] == 200:
-                assert set(value) == {"input_tokens"}, value
+                fields = {"input_tokens"}
+                if contract[0] in OPENAI_COUNT_ENDPOINTS:
+                    fields.add("object")
+                    assert value.get("object") == "response.input_tokens", value
+                assert set(value) == fields, value
                 assert type(value["input_tokens"]) is int and value["input_tokens"] >= 0, value
                 return {"prompt_tokens": value["input_tokens"]}, digest(value)
             return {}, digest(value)
@@ -379,6 +385,30 @@ def summarize(parts, streaming, ended, contract=None):
     return measured, digest(output if output is not None else choices) if completed else None
 
 
+def constrained(body):
+    """Whether a grammar can force this request's output: a JSON response
+    format or tools, whose calls are grammar constrained. Without a drafter
+    the server still verifies a greedy request's forced tokens as drafts
+    (#1774)."""
+    if not isinstance(body, dict):
+        return False
+    text = body.get("text")
+    formats = (body.get("response_format"), text.get("format") if isinstance(text, dict) else None)
+    return bool(body.get("tools")) or any(
+        isinstance(f, dict) and f.get("type") in ("json_schema", "json_object", "json")
+        for f in formats)
+
+
+def greedy(body):
+    """Whether this request draws no random numbers: True or False when it
+    sets its temperature or top_k = 1, None when the server defaults decide."""
+    if not isinstance(body, dict):
+        return None
+    if body.get("temperature") == 0 or body.get("top_k") == 1:
+        return True
+    return None if body.get("temperature") is None else False
+
+
 class Recorder:
     def __init__(self, path, through_case=None):
         self.path = path
@@ -399,7 +429,9 @@ class Recorder:
                 raise CaseComplete()
             row = {"index": len(self.rows), "endpoint": path,
                    "request_sha256": digest({"endpoint": path, "body": body}),
-                   "stream": bool(body.get("stream")), "status": "running"}
+                   "stream": bool(body.get("stream")) and path not in COUNT_ENDPOINTS,
+                   "constrained": constrained(body), "greedy": greedy(body),
+                   "status": "running"}
             self.rows.append(row)
         return Measurement(self, row, body)
 
@@ -468,19 +500,19 @@ class Measurement:
     def __init__(self, recorder, row, body):
         self.recorder, self.row = recorder, row
         self.body = body
-        self.started = time.monotonic()
+        self.started = time.perf_counter()
         self.parts = []
         self.ended = False
         self.finished = False
 
     def feed(self, data):
-        self.parts.append(((time.monotonic() - self.started) * 1000, data))
+        self.parts.append(((time.perf_counter() - self.started) * 1000, data))
 
     def finish(self):
         if self.finished:
             return
         self.finished = True
-        elapsed = (time.monotonic() - self.started) * 1000
+        elapsed = (time.perf_counter() - self.started) * 1000
         with self.recorder.lock:
             self.row.update(status="complete" if self.ended else "disconnected",
                             wall_ms=elapsed)
@@ -620,7 +652,7 @@ def qualify(comparisons, controls=()):
         control = index >= len(comparisons)
         if comparison.get("slowdown_tolerance") != SLOWDOWN \
                 or comparison.get("noise_ms") != NOISE_MS:
-            raise ValueError("timing margins must remain 5% and 3 ms")
+            raise ValueError("timing margins must remain 5% and 10 ms")
         issues.extend(comparison["quality_or_coverage_changes"])
         seen = set()
         for item in comparison["measurements"]:

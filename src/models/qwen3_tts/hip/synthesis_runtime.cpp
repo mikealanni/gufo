@@ -1,12 +1,20 @@
 #include "src/models/qwen3_tts/hip/synthesis_runtime.hpp"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -15,6 +23,12 @@
 #include "src/models/qwen3_tts/hip/speech_decoder_runtime.hpp"
 #include "src/models/qwen3_tts/hip/speech_encoder_runtime.hpp"
 #include "src/models/qwen3_tts/hip/talker_runtime.hpp"
+#include "src/models/qwen3_tts/npu/speaker_encoder_npu.hpp"
+#include "src/models/qwen3_tts/npu/speech_decoder_npu.hpp"
+#include "src/models/qwen3_tts/npu/speech_encoder_npu.hpp"
+#include "src/models/qwen3_tts/npu/talker_npu.hpp"
+#include "src/models/qwen3_tts/prefix_cache.hpp"
+#include "src/models/qwen3_tts/sampling.hpp"
 #include "src/models/qwen3_tts/tokenizer.hpp"
 
 namespace gufo::models::qwen3_tts::hip {
@@ -29,6 +43,30 @@ void SetError(std::string* error, std::string_view message) {
 bool SameAudio(const AudioBuffer& left, const AudioBuffer& right) {
   return left.sample_rate == right.sample_rate &&
          left.channels == right.channels && left.samples == right.samples;
+}
+
+/// Progressive streaming chunk schedule (2 -> 2 -> 4 -> 6 -> 10 -> 16 frames).
+///
+/// Emitting the first chunk at 2 frames (160 ms of 24 kHz audio) cuts first-
+/// audio latency sharply compared to waiting for 4 frames, while ramping the
+/// chunk size gradually keeps every chunk's talker + waveform-decoder time
+/// inside the accumulated real-time playout buffer (eliminating the ~245 ms
+/// chunk-1 -> chunk-2 stall of jumping straight from 4 to 16 frames) before
+/// settling at 16-frame steady-state decoder efficiency.
+std::size_t NextStreamChunkFrames(std::size_t emitted_frames) noexcept {
+  if (emitted_frames < 4) {
+    return 2;
+  }
+  if (emitted_frames < 8) {
+    return 4;
+  }
+  if (emitted_frames < 14) {
+    return 6;
+  }
+  if (emitted_frames < 24) {
+    return 10;
+  }
+  return 16;
 }
 
 struct PromptTokens {
@@ -57,13 +95,25 @@ struct SynthesisHipRuntime::Impl {
 
   [[nodiscard]] static std::unique_ptr<Impl> Create(
       const std::string& model_root, std::size_t maximum_context_tokens,
-      ModelVariant variant, std::string* error) {
+      ModelVariant variant, std::string* error, SynthesisDevice device) {
     auto impl =
         std::unique_ptr<Impl>(new Impl(maximum_context_tokens, variant));
+    impl->device_ = device;
     if (!impl->Initialize(model_root, error)) {
       return nullptr;
     }
     return impl;
+  }
+
+  ~Impl() {
+    if (worker_thread_.joinable()) {
+      {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        stopping_ = true;
+      }
+      queue_cv_.notify_all();
+      worker_thread_.join();
+    }
   }
 
   [[nodiscard]] bool Generate(const SynthesisRequest& request,
@@ -78,6 +128,12 @@ struct SynthesisHipRuntime::Impl {
       return false;
     }
 
+    if (device_ == SynthesisDevice::kGpu && talker_hip_ != nullptr &&
+        decoder_hip_ != nullptr) {
+      return GenerateBatchedGpu(request, std::move(tokens), is_cancelled,
+                                result, error);
+    }
+
     NativePrompt prompt;
     if (!(this->*prompt_builder_)(request, tokens, &prompt, error) ||
         !FitsContext(prompt.talker, request.max_new_tokens, error)) {
@@ -86,6 +142,9 @@ struct SynthesisHipRuntime::Impl {
 
     if (request.on_audio) {
       return GenerateStreaming(request, prompt, is_cancelled, result, error);
+    }
+    if (device_ == SynthesisDevice::kNpu) {
+      return GenerateOverlapped(request, prompt, is_cancelled, result, error);
     }
     TalkerGenerationOutput generated;
     if (!GenerateCodecFrames(request, prompt.talker, is_cancelled, &generated,
@@ -112,7 +171,8 @@ private:
     std::string stream_error;
     const auto emit = [&](const TalkerGenerationOutput& generated, bool flush) {
       const std::size_t pending = generated.frames - emitted_frames;
-      if (pending == 0 || (!flush && pending < (emitted_frames == 0 ? 4 : 16)))
+      if (pending == 0 ||
+          (!flush && pending < NextStreamChunkFrames(emitted_frames)))
         return true;
       if (IsCancelled(is_cancelled, &stream_error))
         return false;
@@ -154,6 +214,69 @@ private:
     return true;
   }
 
+  /// Buffered synthesis on the NPU: each 16-frame chunk decodes as soon as
+  /// it is generated, between frames. Every model step runs on the NPU, and
+  /// the talker/predictor program and the decoder's are separate hardware
+  /// contexts, so decoding in between (rather than on a concurrent thread)
+  /// costs one context switch each way per chunk instead of one per frame.
+  /// The incremental decoder keeps every convolution and attention history, so
+  /// the samples equal those of one Decode after generation.
+  [[nodiscard]] bool GenerateOverlapped(const SynthesisRequest& request,
+                                        const NativePrompt& prompt,
+                                        const CancellationCheck& is_cancelled,
+                                        SynthesisResult* result,
+                                        std::string* error) {
+    const std::size_t reference_frames =
+        prompt.prepend_reference_audio ? prompt.reference_codes.frames : 0;
+    bool failed = false;
+    std::string decode_error;
+    std::vector<float> samples;
+    std::size_t decoded = 0, emitted = 0;
+    const auto emit = [&](const TalkerGenerationOutput& generated, bool flush) {
+      const std::size_t pending = generated.frames - emitted;
+      if (failed || pending == 0 || (!flush && pending < 16))
+        return !failed;
+      std::vector<std::uint32_t> codes;
+      if (reference_frames != 0)
+        codes = prompt.reference_codes.codes;
+      codes.resize(reference_frames * 16);
+      codes.insert(codes.end(), generated.codes.begin(), generated.codes.end());
+      const std::size_t frames = reference_frames + generated.frames;
+      SpeechDecoderOutput audio;
+      const bool first_reference = decoded == 0 && reference_frames != 0;
+      if (!(first_reference
+                ? decoder_->DecodeAfterReference(
+                      codes, frames, reference_frames, &audio, &decode_error)
+                : decoder_->DecodeIncremental(codes, frames, decoded, &audio,
+                                              &decode_error))) {
+        failed = true;
+        return false;
+      }
+      decoded = frames;
+      emitted = generated.frames;
+      samples.insert(samples.end(), audio.samples.begin(), audio.samples.end());
+      return true;
+    };
+    TalkerGenerationOutput generated;
+    const bool generated_ok =
+        talker_->Generate(
+            prompt.talker, request.max_new_tokens, request.sampling,
+            is_cancelled, &generated, error,
+            [&](const auto& progress) { return emit(progress, false); }) &&
+        emit(generated, true) && generated.frames != 0;
+    if (!generated_ok || failed) {
+      if (!decode_error.empty())
+        SetError(error, decode_error);
+      *result = {};
+      return false;
+    }
+    SpeechDecoderOutput audio;
+    audio.samples = std::move(samples);
+    audio.sample_rate = 24000;
+    PopulateResult(generated, std::move(audio), result);
+    return true;
+  }
+
   Impl(std::size_t maximum_context_tokens, ModelVariant variant)
       : maximum_context_tokens_(maximum_context_tokens), variant_(variant) {}
 
@@ -167,17 +290,37 @@ private:
         !Tokenizer::Load(model_root, &tokenizer_, error)) {
       return false;
     }
-    talker_ =
-        TalkerHipRuntime::Create(model_root, maximum_context_tokens_, error);
+    if (device_ == SynthesisDevice::kNpu) {
+      talker_ = npu::TalkerNpuRuntime::Create(model_root,
+                                              maximum_context_tokens_, error);
+    } else {
+      auto hip_talker =
+          TalkerHipRuntime::Create(model_root, maximum_context_tokens_, error);
+      talker_hip_ = hip_talker.get();
+      talker_ = std::move(hip_talker);
+    }
     if (talker_ == nullptr) {
       return false;
     }
-    decoder_ = SpeechDecoderHipRuntime::Create(model_root, error);
+    if (device_ == SynthesisDevice::kNpu) {
+      decoder_ = npu::SpeechDecoderNpuRuntime::Create(model_root, error);
+    } else {
+      auto hip_decoder = SpeechDecoderHipRuntime::Create(model_root, error);
+      decoder_hip_ = hip_decoder.get();
+      decoder_ = std::move(hip_decoder);
+    }
     if (decoder_ == nullptr) {
       return false;
     }
-    return variant_ != ModelVariant::kBase ||
-           InitializeBaseEncoders(model_root, error);
+    if (variant_ == ModelVariant::kBase &&
+        !InitializeBaseEncoders(model_root, error)) {
+      return false;
+    }
+    if (device_ == SynthesisDevice::kGpu && talker_hip_ != nullptr &&
+        decoder_hip_ != nullptr) {
+      worker_thread_ = std::thread([this] { WorkerLoop(); });
+    }
+    return true;
   }
 
   [[nodiscard]] bool SelectPromptBuilder(std::string* error) {
@@ -201,11 +344,18 @@ private:
 
   [[nodiscard]] bool InitializeBaseEncoders(const std::string& model_root,
                                             std::string* error) {
-    speech_encoder_ = SpeechEncoderHipRuntime::Create(model_root, error);
+    if (device_ == SynthesisDevice::kNpu)
+      speech_encoder_ = npu::SpeechEncoderNpuRuntime::Create(model_root, error);
+    else
+      speech_encoder_ = SpeechEncoderHipRuntime::Create(model_root, error);
     if (speech_encoder_ == nullptr) {
       return false;
     }
-    speaker_encoder_ = SpeakerEncoderHipRuntime::Create(model_root, error);
+    if (device_ == SynthesisDevice::kNpu)
+      speaker_encoder_ =
+          npu::SpeakerEncoderNpuRuntime::Create(model_root, error);
+    else
+      speaker_encoder_ = SpeakerEncoderHipRuntime::Create(model_root, error);
     return speaker_encoder_ != nullptr;
   }
 
@@ -300,18 +450,24 @@ private:
       SetError(error, "Qwen3-TTS Base encoders are not initialized");
       return nullptr;
     }
-    if (base_audio_features_ != nullptr &&
-        SameAudio(base_audio_features_->audio, audio)) {
-      return base_audio_features_.get();
+    if (auto* hit = MruFind(base_audio_cache_, [&](const auto& cached) {
+          return SameAudio(cached->audio, audio);
+        })) {
+      return hit->get();
     }
 
     SpeakerEncoderOutput speaker;
     if (!speaker_encoder_->Encode(audio, &speaker, error)) {
       return nullptr;
     }
-    base_audio_features_ = std::make_unique<BaseAudioFeatures>(
-        BaseAudioFeatures{audio, std::move(speaker), nullptr});
-    return base_audio_features_.get();
+    return MruInsert(base_audio_cache_,
+                     std::make_unique<BaseAudioFeatures>(
+                         BaseAudioFeatures{audio, std::move(speaker), nullptr}),
+                     kMaxCachedBaseVoices, kMaxCachedBaseVoiceBytes,
+                     [](const std::unique_ptr<BaseAudioFeatures>& cached) {
+                       return cached->audio.samples.size() * sizeof(float);
+                     })
+        .get();
   }
 
   [[nodiscard]] bool PrepareBaseReference(
@@ -417,21 +573,610 @@ private:
     }
   }
 
+  struct BatchJob {
+    const SynthesisRequest* request{nullptr};
+    PromptTokens tokens;
+    SynthesisResult* result{nullptr};
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::vector<float>> ready_chunks;
+    std::atomic<bool> stream_aborted{false};
+    // Set by the caller's thread, which alone runs the request's cancellation
+    // check: the check may read state the caller's audio callback writes.
+    std::atomic<bool> cancel_requested{false};
+    std::string error;
+    bool ok{false};
+    bool done{false};
+
+    [[nodiscard]] bool Cancelled() const {
+      return stream_aborted.load(std::memory_order_acquire) ||
+             cancel_requested.load(std::memory_order_acquire);
+    }
+
+    void PushChunk(std::vector<float> samples) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        ready_chunks.push_back(std::move(samples));
+      }
+      cv.notify_one();
+    }
+
+    void FinishOk() {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (done) {
+          return;
+        }
+        ok = true;
+        done = true;
+      }
+      cv.notify_one();
+    }
+
+    void FinishError(std::string message) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (done) {
+          return;
+        }
+        error = std::move(message);
+        ok = false;
+        done = true;
+      }
+      cv.notify_one();
+    }
+  };
+
+  struct ActiveSlot {
+    std::size_t slot_idx{0};
+    std::shared_ptr<BatchJob> job;
+    NativePrompt prompt;
+    TalkerPrefillOutput current;
+    TalkerGenerationOutput generated;
+    std::mt19937 rng;
+    std::vector<std::uint8_t> generated_first_codes;
+    std::vector<std::uint32_t> stream_codes;
+    std::size_t step{0};
+    std::size_t trailing_rows{0};
+    std::size_t reference_frames{0};
+    std::size_t decoded_frames{0};
+    std::size_t emitted_frames{0};
+  };
+
+  [[nodiscard]] bool GenerateBatchedGpu(const SynthesisRequest& request,
+                                        PromptTokens tokens,
+                                        const CancellationCheck& is_cancelled,
+                                        SynthesisResult* result,
+                                        std::string* error) {
+    auto job = std::make_shared<BatchJob>();
+    job->request = &request;
+    job->tokens = std::move(tokens);
+    job->result = result;
+    {
+      // The same bound and refusal as the service's gate, which a concurrent
+      // runner bypasses.
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      if (pending_jobs_.size() >= kMaximumQueuedJobs) {
+        SetError(error, "audio request queue is full");
+        *result = {};
+        return false;
+      }
+      pending_jobs_.push_back(job);
+    }
+    queue_cv_.notify_one();
+
+    std::string caller_stream_error;
+    for (;;) {
+      std::deque<std::vector<float>> chunks;
+      bool finished = false;
+      {
+        std::unique_lock<std::mutex> lock(job->mutex);
+        job->cv.wait_for(lock, std::chrono::milliseconds(10), [&] {
+          return job->done || !job->ready_chunks.empty();
+        });
+        chunks.swap(job->ready_chunks);
+        finished = job->done;
+      }
+      if (request.on_audio) {
+        for (const auto& samples : chunks) {
+          if (job->stream_aborted.load(std::memory_order_acquire)) {
+            break;
+          }
+          if (!request.on_audio(std::span<const float>(samples))) {
+            caller_stream_error = "Qwen3-TTS audio stream cancelled";
+            job->stream_aborted.store(true, std::memory_order_release);
+            queue_cv_.notify_one();
+            break;
+          }
+          result->sample_count += samples.size();
+        }
+      }
+      if (!finished && is_cancelled && is_cancelled()) {
+        job->cancel_requested.store(true, std::memory_order_release);
+        // A job still waiting for a slot ends here instead of waiting for
+        // one to free up.
+        bool dequeued = false;
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex_);
+          const auto queued =
+              std::find(pending_jobs_.begin(), pending_jobs_.end(), job);
+          if (queued != pending_jobs_.end()) {
+            pending_jobs_.erase(queued);
+            dequeued = true;
+          }
+        }
+        if (dequeued) {
+          job->FinishError("audio request cancelled while queued");
+        }
+        continue;
+      }
+      if (finished) {
+        if (!job->stream_aborted.load(std::memory_order_acquire) &&
+            request.on_audio) {
+          std::deque<std::vector<float>> tail;
+          {
+            std::lock_guard<std::mutex> lock(job->mutex);
+            tail.swap(job->ready_chunks);
+          }
+          for (const auto& samples : tail) {
+            if (!request.on_audio(std::span<const float>(samples))) {
+              caller_stream_error = "Qwen3-TTS audio stream cancelled";
+              job->stream_aborted.store(true, std::memory_order_release);
+              break;
+            }
+            result->sample_count += samples.size();
+          }
+        }
+        break;
+      }
+    }
+
+    if (!caller_stream_error.empty()) {
+      SetError(error, caller_stream_error);
+      *result = {};
+      return false;
+    }
+    if (!job->ok) {
+      SetError(error, job->error);
+      *result = {};
+      return false;
+    }
+    return true;
+  }
+
+  [[nodiscard]] bool EmitStreamChunk(ActiveSlot& slot, bool flush,
+                                     std::string* error) {
+    const std::size_t pending = slot.generated.frames - slot.emitted_frames;
+    if (pending == 0 ||
+        (!flush && pending < NextStreamChunkFrames(slot.emitted_frames))) {
+      return true;
+    }
+    if (slot.job->Cancelled()) {
+      SetError(error, slot.job->stream_aborted.load(std::memory_order_acquire)
+                          ? "Qwen3-TTS audio stream cancelled"
+                          : "Qwen3-TTS native generation cancelled");
+      return false;
+    }
+    slot.stream_codes.resize(slot.reference_frames * 16);
+    slot.stream_codes.insert(slot.stream_codes.end(),
+                             slot.generated.codes.begin(),
+                             slot.generated.codes.end());
+    SpeechDecoderOutput audio;
+    const bool first_reference =
+        slot.decoded_frames == 0 && slot.reference_frames != 0;
+    const std::size_t total_frames =
+        slot.reference_frames + slot.generated.frames;
+    if (!(first_reference ? decoder_hip_->DecodeAfterReferenceSlot(
+                                slot.slot_idx, slot.stream_codes, total_frames,
+                                slot.reference_frames, &audio, error)
+                          : decoder_hip_->DecodeIncrementalSlot(
+                                slot.slot_idx, slot.stream_codes, total_frames,
+                                slot.decoded_frames, &audio, error))) {
+      return false;
+    }
+    slot.decoded_frames = total_frames;
+    slot.emitted_frames = slot.generated.frames;
+    slot.job->PushChunk(std::move(audio.samples));
+    return true;
+  }
+
+  void FinalizeSlot(ActiveSlot& slot, bool slot0_streaming) {
+    std::string err;
+    const bool streaming = static_cast<bool>(slot.job->request->on_audio);
+    if (slot.job->Cancelled()) {
+      decoder_hip_->ReleaseSlot(slot.slot_idx);
+      slot.job->FinishError(
+          slot.job->stream_aborted.load(std::memory_order_acquire)
+              ? "Qwen3-TTS audio stream cancelled"
+              : "Qwen3-TTS native generation cancelled");
+      return;
+    }
+    if (slot.generated.frames == 0 || slot.generated.code_groups != 16 ||
+        slot.generated.codes.size() !=
+            slot.generated.frames * slot.generated.code_groups) {
+      decoder_hip_->ReleaseSlot(slot.slot_idx);
+      slot.job->FinishError(
+          "Qwen3-TTS native talker produced invalid codec frames");
+      return;
+    }
+    if (streaming) {
+      if (!EmitStreamChunk(slot, /*flush=*/true, &err)) {
+        decoder_hip_->ReleaseSlot(slot.slot_idx);
+        slot.job->FinishError(std::move(err));
+        return;
+      }
+      auto* res = slot.job->result;
+      res->sample_rate = 24000;
+      res->code_groups = static_cast<std::uint32_t>(slot.generated.code_groups);
+      res->codes.assign(slot.generated.codes.begin(),
+                        slot.generated.codes.end());
+      decoder_hip_->ReleaseSlot(slot.slot_idx);
+      slot.job->FinishOk();
+      return;
+    }
+    // Buffered WAV decode runs synchronously on the worker thread. Reuse slot
+    // 0's decoder history whenever no other request is actively streaming on
+    // slot 0 so buffered Base ICL bursts avoid allocating per-slot histories.
+    std::vector<std::uint32_t> decoder_codes;
+    std::span<const std::uint32_t> codes_to_decode = slot.generated.codes;
+    std::size_t decoder_frames = slot.generated.frames;
+    if (slot.prompt.prepend_reference_audio) {
+      decoder_codes.reserve(slot.prompt.reference_codes.codes.size() +
+                            slot.generated.codes.size());
+      decoder_codes.insert(decoder_codes.end(),
+                           slot.prompt.reference_codes.codes.begin(),
+                           slot.prompt.reference_codes.codes.end());
+      decoder_codes.insert(decoder_codes.end(), slot.generated.codes.begin(),
+                           slot.generated.codes.end());
+      codes_to_decode = decoder_codes;
+      decoder_frames += slot.prompt.reference_codes.frames;
+    }
+    SpeechDecoderOutput audio;
+    const std::size_t decode_slot = slot0_streaming ? slot.slot_idx : 0;
+    const bool decoded =
+        slot.prompt.prepend_reference_audio
+            ? decoder_hip_->DecodeAfterReferenceSlot(
+                  decode_slot, codes_to_decode, decoder_frames,
+                  slot.prompt.reference_codes.frames, &audio, &err)
+            : decoder_hip_->Decode(codes_to_decode, decoder_frames, &audio,
+                                   nullptr, &err);
+    decoder_hip_->ReleaseSlot(decode_slot);
+    if (!decoded) {
+      slot.job->FinishError(std::move(err));
+      return;
+    }
+    PopulateResult(slot.generated, std::move(audio), slot.job->result);
+    slot.job->FinishOk();
+  }
+
+  /// Runs the batches. An exception that escapes them (an allocation failure,
+  /// for example) fails every request the worker holds instead of ending the
+  /// process, and the worker starts again with every slot free.
+  void WorkerLoop() {
+    std::vector<std::shared_ptr<BatchJob>> owned;
+    for (;;) {
+      std::string message;
+      try {
+        RunBatches(&owned);
+        return;
+      } catch (const std::exception& exception) {
+        message = exception.what();
+      } catch (...) {
+        message = "Qwen3-TTS batch worker failed";
+      }
+      for (std::size_t slot = 0; slot < TalkerHipRuntime::kMaxBatchSlots;
+           ++slot) {
+        decoder_hip_->ReleaseSlot(slot);
+      }
+      talker_hip_->ReleaseExtraSlots();
+      decoder_hip_->ReleaseExtraSlots();
+      for (const auto& job : owned) {
+        job->FinishError(message);
+      }
+      owned.clear();
+    }
+  }
+
+  void RunBatches(std::vector<std::shared_ptr<BatchJob>>* owned) {
+    constexpr std::size_t kMaxSlots = TalkerHipRuntime::kMaxBatchSlots;
+    const std::size_t max_slots = std::min(
+        kMaxSlots, std::max<std::size_t>(1, maximum_context_tokens_ / 2));
+    std::array<bool, kMaxSlots> slot_in_use{};
+    std::array<bool, kMaxSlots> slot_streaming{};
+    std::vector<ActiveSlot> active;
+    active.reserve(max_slots);
+
+    const std::size_t vocab_size = talker_hip_->TalkerVocabSize();
+    const std::size_t hidden_size = talker_hip_->TalkerHiddenSize();
+    const std::size_t code_groups = talker_hip_->TalkerCodeGroups();
+    const std::uint32_t eos_id = talker_hip_->TalkerEosTokenId();
+
+    auto pick_free_slot = [&]() -> std::size_t {
+      for (std::size_t i = 0; i < max_slots; ++i) {
+        if (!slot_in_use[i]) {
+          return i;
+        }
+      }
+      return max_slots;
+    };
+
+    auto release_slot = [&](ActiveSlot& slot) {
+      slot_in_use[slot.slot_idx] = false;
+      slot_streaming[slot.slot_idx] = false;
+    };
+
+    std::vector<std::size_t> step_slots;
+    std::vector<std::span<const float>> step_hiddens;
+    std::vector<std::uint32_t> step_first_codes;
+    std::vector<SamplingOptions> step_samplings;
+    std::vector<std::mt19937*> step_rngs;
+    std::vector<std::vector<std::uint32_t>> predicted_frames;
+    std::vector<std::span<const std::uint32_t>> dec_frames;
+    std::vector<std::span<const float>> dec_texts;
+    std::vector<TalkerPrefillOutput> next_outputs;
+
+    for (;;) {
+      if (active.empty()) {
+        bool idle = false;
+        {
+          std::lock_guard<std::mutex> lock(queue_mutex_);
+          idle = pending_jobs_.empty() && !stopping_;
+        }
+        if (idle) {
+          talker_hip_->ReleaseExtraSlots();
+          decoder_hip_->ReleaseExtraSlots();
+        }
+      }
+      std::deque<std::shared_ptr<BatchJob>> admitted;
+      {
+        std::unique_lock<std::mutex> lock(queue_mutex_);
+        if (active.empty()) {
+          queue_cv_.wait(lock,
+                         [&] { return stopping_ || !pending_jobs_.empty(); });
+          if (stopping_ && pending_jobs_.empty()) {
+            return;
+          }
+        }
+        while (active.size() + admitted.size() < max_slots &&
+               !pending_jobs_.empty()) {
+          admitted.push_back(std::move(pending_jobs_.front()));
+          pending_jobs_.pop_front();
+        }
+      }
+      std::erase_if(*owned, [](const std::shared_ptr<BatchJob>& job) {
+        std::lock_guard<std::mutex> lock(job->mutex);
+        return job->done;
+      });
+      owned->insert(owned->end(), admitted.begin(), admitted.end());
+
+      for (auto& job : admitted) {
+        if (job->Cancelled()) {
+          job->FinishError("Qwen3-TTS native generation cancelled");
+          continue;
+        }
+        const auto& req = *job->request;
+        if (req.max_new_tokens == 0) {
+          job->FinishError("Qwen3-TTS generation prompt is invalid");
+          continue;
+        }
+        if (!ValidSamplingOptions(req.sampling)) {
+          job->FinishError("Qwen3-TTS sampling options are invalid");
+          continue;
+        }
+        ActiveSlot slot;
+        std::string err;
+        if (!(this->*prompt_builder_)(req, job->tokens, &slot.prompt, &err) ||
+            !FitsContext(slot.prompt.talker, req.max_new_tokens, &err)) {
+          job->FinishError(std::move(err));
+          continue;
+        }
+        if (job->Cancelled()) {
+          job->FinishError("Qwen3-TTS native generation cancelled");
+          continue;
+        }
+        const std::size_t slot_idx = pick_free_slot();
+        if (!talker_hip_->PrefillSlot(slot_idx, slot.prompt.talker.embeddings,
+                                      slot.prompt.talker.tokens, &slot.current,
+                                      &err)) {
+          job->FinishError(std::move(err));
+          continue;
+        }
+        slot_in_use[slot_idx] = true;
+        slot_streaming[slot_idx] = static_cast<bool>(req.on_audio);
+        slot.slot_idx = slot_idx;
+        slot.job = std::move(job);
+        slot.rng.seed(req.sampling.seed);
+        slot.generated_first_codes.assign(vocab_size, 0);
+        slot.generated.code_groups = code_groups;
+        slot.generated.codes.reserve(req.max_new_tokens * code_groups);
+        slot.trailing_rows =
+            slot.prompt.talker.trailing_text.size() / hidden_size;
+        slot.reference_frames = slot.prompt.prepend_reference_audio
+                                    ? slot.prompt.reference_codes.frames
+                                    : 0;
+        if (slot.reference_frames != 0) {
+          slot.stream_codes = slot.prompt.reference_codes.codes;
+        }
+        active.push_back(std::move(slot));
+      }
+
+      if (active.empty()) {
+        continue;
+      }
+
+      // 1. Check cancellation and select next first-codebook token per slot.
+      step_slots.clear();
+      step_hiddens.clear();
+      step_first_codes.clear();
+      step_samplings.clear();
+      step_rngs.clear();
+
+      std::vector<ActiveSlot> surviving;
+      surviving.reserve(active.size());
+      for (auto& slot : active) {
+        if (slot.job->Cancelled()) {
+          decoder_hip_->ReleaseSlot(slot.slot_idx);
+          release_slot(slot);
+          slot.job->FinishError(
+              slot.job->stream_aborted.load(std::memory_order_acquire)
+                  ? "Qwen3-TTS audio stream cancelled"
+                  : "Qwen3-TTS native generation cancelled");
+          continue;
+        }
+        std::uint32_t first_code = 0;
+        try {
+          first_code = talker_hip_->SelectMainToken(
+              slot.current.logits, slot.generated_first_codes, slot.step,
+              slot.job->request->sampling, &slot.rng);
+        } catch (const std::exception& exc) {
+          decoder_hip_->ReleaseSlot(slot.slot_idx);
+          release_slot(slot);
+          slot.job->FinishError(exc.what());
+          continue;
+        }
+        if (first_code == eos_id) {
+          FinalizeSlot(slot, slot_streaming[0]);
+          release_slot(slot);
+          continue;
+        }
+        slot.generated_first_codes[first_code] = 1;
+        surviving.push_back(std::move(slot));
+        step_first_codes.push_back(first_code);
+      }
+      active = std::move(surviving);
+      if (active.empty()) {
+        continue;
+      }
+      for (auto& slot : active) {
+        step_slots.push_back(slot.slot_idx);
+        step_hiddens.push_back(slot.current.last_hidden);
+        step_samplings.push_back(slot.job->request->sampling);
+        step_rngs.push_back(&slot.rng);
+      }
+
+      // 2. Batched 15-step Code Predictor across all active slots.
+      std::string batch_err;
+      if (!talker_hip_->PredictCodeFramesBatch(
+              step_slots, step_hiddens, step_first_codes, step_samplings,
+              step_rngs, &predicted_frames, &batch_err)) {
+        for (auto& slot : active) {
+          decoder_hip_->ReleaseSlot(slot.slot_idx);
+          release_slot(slot);
+          slot.job->FinishError(batch_err);
+        }
+        active.clear();
+        continue;
+      }
+
+      // 3. Append predicted frames, emit streaming chunks, finalize completed
+      // slots.
+      std::vector<ActiveSlot> continuing;
+      continuing.reserve(active.size());
+      std::vector<std::vector<std::uint32_t>> continuing_frames;
+      continuing_frames.reserve(active.size());
+
+      for (std::size_t i = 0; i < active.size(); ++i) {
+        auto& slot = active[i];
+        auto& frame = predicted_frames[i];
+        slot.generated.codes.insert(slot.generated.codes.end(), frame.begin(),
+                                    frame.end());
+        ++slot.generated.frames;
+
+        if (slot.job->request->on_audio) {
+          std::string stream_err;
+          if (!EmitStreamChunk(slot, /*flush=*/false, &stream_err)) {
+            decoder_hip_->ReleaseSlot(slot.slot_idx);
+            release_slot(slot);
+            slot.job->FinishError(std::move(stream_err));
+            continue;
+          }
+        }
+        if (slot.step + 1 == slot.job->request->max_new_tokens) {
+          FinalizeSlot(slot, slot_streaming[0]);
+          release_slot(slot);
+          continue;
+        }
+        if (slot.job->Cancelled()) {
+          decoder_hip_->ReleaseSlot(slot.slot_idx);
+          release_slot(slot);
+          slot.job->FinishError(
+              slot.job->stream_aborted.load(std::memory_order_acquire)
+                  ? "Qwen3-TTS audio stream cancelled"
+                  : "Qwen3-TTS native generation cancelled");
+          continue;
+        }
+        continuing.push_back(std::move(slot));
+        continuing_frames.push_back(std::move(frame));
+      }
+      active = std::move(continuing);
+      if (active.empty()) {
+        continue;
+      }
+
+      // 4. Batched 28-layer Talker decode across all remaining active slots.
+      step_slots.clear();
+      dec_frames.clear();
+      dec_texts.clear();
+      for (std::size_t i = 0; i < active.size(); ++i) {
+        auto& slot = active[i];
+        step_slots.push_back(slot.slot_idx);
+        dec_frames.push_back(continuing_frames[i]);
+        const std::span<const float> text_embedding =
+            slot.step < slot.trailing_rows
+                ? std::span<const float>(
+                      slot.prompt.talker.trailing_text.data() +
+                          (slot.step * hidden_size),
+                      hidden_size)
+                : std::span<const float>(slot.prompt.talker.tts_pad);
+        dec_texts.push_back(text_embedding);
+      }
+      if (!talker_hip_->DecodeCodeFramesBatch(step_slots, dec_frames, dec_texts,
+                                              &next_outputs, &batch_err)) {
+        for (auto& slot : active) {
+          decoder_hip_->ReleaseSlot(slot.slot_idx);
+          release_slot(slot);
+          slot.job->FinishError(batch_err);
+        }
+        active.clear();
+        continue;
+      }
+      for (std::size_t i = 0; i < active.size(); ++i) {
+        active[i].current = std::move(next_outputs[i]);
+        ++active[i].step;
+      }
+    }
+  }
+
   std::size_t maximum_context_tokens_;
   ModelVariant variant_;
   PromptBuilder prompt_builder_{nullptr};
   Tokenizer tokenizer_;
-  std::unique_ptr<TalkerHipRuntime> talker_;
-  std::unique_ptr<SpeechDecoderHipRuntime> decoder_;
-  std::unique_ptr<SpeechEncoderHipRuntime> speech_encoder_;
-  std::unique_ptr<SpeakerEncoderHipRuntime> speaker_encoder_;
-  std::unique_ptr<BaseAudioFeatures> base_audio_features_;
+  SynthesisDevice device_{SynthesisDevice::kGpu};
+  static constexpr std::size_t kMaxCachedBaseVoices = 8;
+  // Reference audio is bounded only by the request size; cap the sum so a
+  // few long clips cannot pin unbounded host memory. One clip always stays.
+  static constexpr std::size_t kMaxCachedBaseVoiceBytes = 64UL << 20U;
+  std::unique_ptr<TalkerBackend> talker_;
+  TalkerHipRuntime* talker_hip_{nullptr};
+  std::unique_ptr<SpeechDecoderBackend> decoder_;
+  SpeechDecoderHipRuntime* decoder_hip_{nullptr};
+  std::unique_ptr<SpeechEncoderBackend> speech_encoder_;
+  std::unique_ptr<SpeakerEncoderBackend> speaker_encoder_;
+  std::vector<std::unique_ptr<BaseAudioFeatures>> base_audio_cache_;
+  std::mutex queue_mutex_;
+  std::condition_variable queue_cv_;
+  static constexpr std::size_t kMaximumQueuedJobs = 16;
+  std::deque<std::shared_ptr<BatchJob>> pending_jobs_;
+  bool stopping_{false};
+  std::thread worker_thread_;
 };
 
 std::unique_ptr<SynthesisHipRuntime> SynthesisHipRuntime::Create(
     const std::string& model_root, std::size_t maximum_context_tokens,
-    ModelVariant variant, std::string* error) {
-  auto impl = Impl::Create(model_root, maximum_context_tokens, variant, error);
+    ModelVariant variant, std::string* error, SynthesisDevice device) {
+  auto impl =
+      Impl::Create(model_root, maximum_context_tokens, variant, error, device);
   if (impl == nullptr) {
     return nullptr;
   }

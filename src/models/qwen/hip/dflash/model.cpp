@@ -4,17 +4,16 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/experimental/hip_utils.hpp>
+#include <gufo/ext/mapped_prefetch.hpp>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/hip_utils.hpp"
-#include "src/core/mapped_prefetch.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
+#include "src/families/qwen/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
 
 namespace gufo::hip {
@@ -32,7 +31,7 @@ constexpr std::size_t kPackChunkBytes = 8ULL << 20;
 [[nodiscard]] const void* QuantizedRow(const models::QwenTensorRef& tensor,
                                        std::size_t row,
                                        std::size_t columns) noexcept {
-  const std::size_t row_bytes = quant::QuantizedRowBytes(tensor.type, columns);
+  const std::size_t row_bytes = core::QuantizedRowBytes(tensor.type, columns);
   if (row_bytes == 0) {
     return nullptr;
   }
@@ -170,7 +169,7 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
     return PackMatrixBf16(source, rows, columns, allocations, packed_bytes);
   }
 
-  const std::size_t row_bytes = quant::QuantizedRowBytes(source.type, columns);
+  const std::size_t row_bytes = core::QuantizedRowBytes(source.type, columns);
   if (source.empty() || rows == 0 || columns == 0 || row_bytes == 0) {
     return {};
   }
@@ -193,10 +192,10 @@ models::QwenTensorRef PackBlockMatrix(const models::QwenTensorRef& source,
     const models::QwenTensorRef& source, std::vector<void*>& allocations,
     std::size_t& packed_bytes) {
   const std::size_t block_elements =
-      quant::QuantizedBlockElements(core::GgmlType::kQ8_0);
+      core::QuantizedBlockElements(core::GgmlType::kQ8_0);
   const std::size_t blocks = source.num_elements / block_elements;
   const std::size_t total_bytes =
-      blocks * quant::QuantizedRowBytes(core::GgmlType::kQ8_0, block_elements);
+      blocks * core::QuantizedRowBytes(core::GgmlType::kQ8_0, block_elements);
   void* device = detail::AllocateDevice(total_bytes);
   allocations.push_back(device);
   kernels::LaunchDFlashQuantizeBf16ToQ8_0(source.data, device,
@@ -220,9 +219,7 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
   const std::size_t attention = cfg.AttentionSize();
   const std::size_t kv =
       static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  const std::size_t enc_in_dim =
-      df_cfg.target_layer_ids.size() *
-      (df_cfg.target_hidden_size != 0 ? df_cfg.target_hidden_size : hidden);
+  const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden;
 
   // Feature Fusion Encoder
   weights.fc_norm =
@@ -234,17 +231,15 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
       CopyVectorF32(weights.output_norm, hidden, allocations, packed_bytes);
 
   // Candidate selector.
-  if (!df_cfg.is_v1) {
-    weights.selector_predecessor =
-        PackMatrixBf16(weights.selector_predecessor, cfg.vocab_size,
-                       df_cfg.selector_rank, allocations, packed_bytes);
-    weights.selector_successor =
-        PackMatrixBf16(weights.selector_successor, cfg.vocab_size,
-                       df_cfg.selector_rank, allocations, packed_bytes);
-    weights.selector_hidden =
-        PackBlockMatrix(weights.selector_hidden, df_cfg.selector_rank, hidden,
-                        allocations, packed_bytes);
-  }
+  weights.selector_predecessor =
+      PackMatrixBf16(weights.selector_predecessor, cfg.vocab_size,
+                     df_cfg.selector_rank, allocations, packed_bytes);
+  weights.selector_successor =
+      PackMatrixBf16(weights.selector_successor, cfg.vocab_size,
+                     df_cfg.selector_rank, allocations, packed_bytes);
+  weights.selector_hidden =
+      PackBlockMatrix(weights.selector_hidden, df_cfg.selector_rank, hidden,
+                      allocations, packed_bytes);
 
   // Draft Transformer Layers
   for (std::size_t i = 0; i < weights.layers.size(); ++i) {
@@ -276,22 +271,20 @@ void PackDFlashWeights(speculative::QwenDFlashWeights& weights,
     transformer.ffn_down = PackBlockMatrix(
         transformer.ffn_down, hidden, intermediate, allocations, packed_bytes);
 
-    if (!df_cfg.is_v1) {
-      const std::size_t groups = hidden / df_cfg.conv_group_size;
-      const std::size_t dynamic_size = 2U * df_cfg.conv_kernel_size * groups;
-      layer.attention_conv_base = CopyVectorF32(
-          layer.attention_conv_base, hidden * df_cfg.conv_kernel_size * 2U,
-          allocations, packed_bytes);
-      layer.ffn_conv_base = CopyVectorF32(layer.ffn_conv_base,
-                                          hidden * df_cfg.conv_kernel_size * 2U,
-                                          allocations, packed_bytes);
-      layer.attention_conv_projection =
-          PackBlockMatrix(layer.attention_conv_projection, dynamic_size, hidden,
-                          allocations, packed_bytes);
-      layer.ffn_conv_projection =
-          PackBlockMatrix(layer.ffn_conv_projection, dynamic_size, hidden,
-                          allocations, packed_bytes);
-    }
+    const std::size_t groups = hidden / df_cfg.conv_group_size;
+    const std::size_t dynamic_size = 2U * df_cfg.conv_kernel_size * groups;
+    layer.attention_conv_base = CopyVectorF32(
+        layer.attention_conv_base, hidden * df_cfg.conv_kernel_size * 2U,
+        allocations, packed_bytes);
+    layer.ffn_conv_base = CopyVectorF32(layer.ffn_conv_base,
+                                        hidden * df_cfg.conv_kernel_size * 2U,
+                                        allocations, packed_bytes);
+    layer.attention_conv_projection =
+        PackBlockMatrix(layer.attention_conv_projection, dynamic_size, hidden,
+                        allocations, packed_bytes);
+    layer.ffn_conv_projection =
+        PackBlockMatrix(layer.ffn_conv_projection, dynamic_size, hidden,
+                        allocations, packed_bytes);
   }
 }
 
@@ -313,11 +306,11 @@ QwenDFlashGpuModel::QwenDFlashGpuModel(
   const auto& config = weights_.config;
   const auto& head = weights_.output;
   const std::size_t row_bytes =
-      quant::EncodedSizeBytes(head.type, config.hidden_size);
-  if (head.data == nullptr || target_model_ == nullptr ||
+      core::EncodedSizeBytes(head.type, config.hidden_size);
+  if (head.data == nullptr ||
       config.vocab_size <= speculative::kDraftVocabPrefix || row_bytes == 0 ||
       row_bytes % sizeof(std::uint32_t) != 0 ||
-      quant::EncodedSizeBytes(head.type, head.num_elements) !=
+      core::EncodedSizeBytes(head.type, head.num_elements) !=
           row_bytes * config.vocab_size)
     return;
   std::vector<std::int32_t> specials;
@@ -353,44 +346,6 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
     }
     return nullptr;
   }
-  const auto& target_config = target_model->GetConfig();
-  const auto& target_weights = target_model->GetWeights();
-  return CreateImpl(std::move(dflash_reader), target_config.hidden_size,
-                    target_config.vocab_size, target_config.num_layers,
-                    target_weights.token_embd, target_weights.output,
-                    std::move(target_model), error_msg);
-}
-
-std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::Create(
-    std::shared_ptr<const core::GgufReader> dflash_reader,
-    std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
-    std::uint32_t target_num_layers,
-    const models::QwenTensorRef& token_embedding,
-    const models::QwenTensorRef& output, std::string* error_msg) {
-  if (token_embedding.empty() || output.empty()) {
-    if (error_msg != nullptr) {
-      *error_msg = "DFlash target embedding and output head are required";
-    }
-    return nullptr;
-  }
-  return CreateImpl(std::move(dflash_reader), target_hidden_size,
-                    target_vocab_size, target_num_layers, token_embedding,
-                    output, nullptr, error_msg);
-}
-
-std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
-    std::shared_ptr<const core::GgufReader> dflash_reader,
-    std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
-    std::uint32_t target_num_layers,
-    const models::QwenTensorRef& token_embedding,
-    const models::QwenTensorRef& output,
-    std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg) {
-  if (dflash_reader == nullptr) {
-    if (error_msg != nullptr) {
-      *error_msg = "DFlash reader is required";
-    }
-    return nullptr;
-  }
 
   auto raw_weights =
       speculative::QwenDFlashWeights::LoadFromGguf(*dflash_reader, error_msg);
@@ -398,21 +353,20 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
     return nullptr;
   }
 
-  if (raw_weights->dflash_config.is_v1) {
-    raw_weights->config.vocab_size = target_vocab_size;
-  }
+  const auto& target_config = target_model->GetConfig();
   const auto& draft_config = raw_weights->config;
-  if (target_hidden_size != draft_config.hidden_size ||
-      target_vocab_size != draft_config.vocab_size) {
+  if (target_config.hidden_size != draft_config.hidden_size ||
+      target_config.vocab_size != draft_config.vocab_size) {
     if (error_msg != nullptr) {
       *error_msg =
-          "DFlash target hidden/vocabulary dimensions do not match the "
+          "DFlash-2 target hidden/vocabulary dimensions do not match the "
           "draft";
     }
     return nullptr;
   }
   if (raw_weights->dflash_config.target_layer_ids.empty() ||
-      raw_weights->dflash_config.target_layer_ids.back() >= target_num_layers) {
+      raw_weights->dflash_config.target_layer_ids.back() >=
+          target_config.num_layers) {
     if (error_msg != nullptr) {
       *error_msg =
           "DFlash-2 target layer taps exceed the target model layer count";
@@ -424,34 +378,19 @@ std::shared_ptr<const QwenDFlashGpuModel> QwenDFlashGpuModel::CreateImpl(
   std::size_t packed_bytes = 0;
   try {
     speculative::QwenDFlashWeights weights = *raw_weights;
-    {
-      // The selector and conv paths are length-generic, so a dense target
-      // verifies a wider block than the draft was trained with: code that it
-      // predicts well accepts most of sixteen. A MoE target reads more experts
-      // for sixteen rows and gains nothing. GUFO_DFLASH_BLOCK sets the width.
-      constexpr std::uint32_t kDenseRuntimeBlock = 16;
-      const char* wide = std::getenv("GUFO_DFLASH_BLOCK");
-      const bool dense =
-          target_model != nullptr && !target_model->GetConfig().IsMoe();
-      const auto requested = wide != nullptr
-                                 ? static_cast<std::uint32_t>(std::atoi(wide))
-                                 : (dense ? kDenseRuntimeBlock : 0U);
-      if (requested > weights.dflash_config.block_size)
-        weights.dflash_config.block_size = requested;
-    }
     for (const auto& region : dflash_reader->GetMappedRegions())
       core::PrefaultMappedRange(region.data, region.size);
 
     // Pack all private DFlash matrices and vectors into GPU device memory
     PackDFlashWeights(weights, allocations, packed_bytes);
 
-    // Bind the target's tied embedding and output head, which the draft does
-    // not carry.
-    weights.token_embedding = token_embedding;
-    weights.output = output;
+    // Unconditionally bind GPU device pointers from the target model for tied
+    // weights
+    weights.token_embedding = target_model->GetWeights().token_embd;
+    weights.output = target_model->GetWeights().output;
     if (weights.output.type == core::GgmlType::kBF16 &&
         weights.output.num_elements %
-                quant::QuantizedBlockElements(core::GgmlType::kQ8_0) ==
+                core::QuantizedBlockElements(core::GgmlType::kQ8_0) ==
             0) {
       weights.output =
           QuantizeDraftHead(weights.output, allocations, packed_bytes);

@@ -17,9 +17,49 @@
       }
     },
     {
+      "name": "windows-base",
+      "hidden": true,
+      "inherits": "base",
+      "description": "Windows MSVC host + TheRock HIP SDK device toolchain",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "VCPKG_MANIFEST_INSTALL": "ON",
+        "VCPKG_TARGET_TRIPLET": "x64-windows-release",
+        "VCPKG_HOST_TRIPLET": "x64-windows-release",
+        "VCPKG_CHAINLOAD_TOOLCHAIN_FILE": "${sourceDir}/cmake/toolchains/windows-therock.cmake"
+      }
+    },
+    {
+      "name": "windows-cpu-test",
+      "displayName": "Windows CPU Tests",
+      "description": "Host-contract suite on Windows without HIP",
+      "inherits": "windows-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "ON",
+        "ENGINE_ENABLE_HIP": "OFF"
+      }
+    },
+    {
+      "name": "windows-release",
+      "displayName": "Windows Release",
+      "description": "Windows gfx1151 build used by the Devlab Windows checks",
+      "inherits": "windows-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "RelWithDebInfo",
+        "BUILD_TESTING": "OFF",
+        "ENGINE_ENABLE_HIP": "ON"
+      }
+    },
+    {
       "name": "release",
       "displayName": "Release",
-      "description": "Production gfx1151 build; same optimization as the Nix package",
+      "description": "Production RDNA 3.5 build; same optimization as the Nix package",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
@@ -52,7 +92,7 @@
     },
     {
       "name": "gpu-test",
-      "displayName": "gfx1151 GPU Tests",
+      "displayName": "RDNA 3.5 GPU Tests",
       "description": "Optimized correctness build with debug symbols and active test assertions",
       "inherits": "base",
       "cacheVariables": {
@@ -64,6 +104,16 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "windows-cpu-test",
+      "displayName": "Windows CPU Tests",
+      "configurePreset": "windows-cpu-test"
+    },
+    {
+      "name": "windows-release",
+      "displayName": "Windows Release",
+      "configurePreset": "windows-release"
+    },
     {
       "name": "release",
       "displayName": "Release",
@@ -81,7 +131,7 @@
     },
     {
       "name": "gpu-test",
-      "displayName": "gfx1151 GPU Tests",
+      "displayName": "RDNA 3.5 GPU Tests",
       "configurePreset": "gpu-test"
     },
     {
@@ -116,7 +166,7 @@
     },
     {
       "name": "gpu-full",
-      "displayName": "All gfx1151 GPU Tests",
+      "displayName": "All RDNA 3.5 GPU Tests",
       "configurePreset": "gpu-test",
       "output": {
         "outputOnFailure": true
@@ -124,7 +174,7 @@
     },
     {
       "name": "gpu-fast",
-      "displayName": "Fast gfx1151 GPU Tests",
+      "displayName": "Fast RDNA 3.5 GPU Tests",
       "configurePreset": "gpu-test",
       "output": {
         "outputOnFailure": true
@@ -132,19 +182,6 @@
       "filter": {
         "exclude": {
           "label": "slow|external-model"
-        }
-      }
-    },
-    {
-      "name": "deepseek-gpu",
-      "displayName": "DeepSeek V4 Flash Checks",
-      "configurePreset": "gpu-test",
-      "output": {
-        "outputOnFailure": true
-      },
-      "filter": {
-        "include": {
-          "label": "ds4"
         }
       }
     },

@@ -3,19 +3,18 @@
 
 #include <cstdint>
 
-#include "src/models/qwen/hip/ops/ssm.hpp"
-#include "src/models/qwen/tokenizer.hpp"
-#include "src/models/qwen/vision/device_input.hpp"
+#include "gufo/ext/families/qwen/text/tokenizer.hpp"
+#include "gufo/ext/families/qwen/vision/device_input.hpp"
+#include "src/families/qwen/kernels/ops/ssm.hpp"
 
 namespace gufo::models {
 struct QwenModelWeights;
 }
 
-#include "src/models/qwen/hip/iu4_weights.hpp"
-
 namespace gufo::hip {
 
 class QwenGpuArena;
+struct DeviceLoraPlan;
 struct QwenExecutionPolicy;
 
 /// Emits pure decode route decisions before entering graph capture. This must
@@ -27,14 +26,31 @@ void EmitDecodeRouteTelemetry(const models::QwenModelWeights& weights,
 /// `recurrent_state` is the pass's QwenGpuArena::BeginRecurrentWrite result;
 /// a captured graph bakes its pointers, so the graph key must carry
 /// QwenGpuArena::RecurrentIoIdentity.
-void ExecuteDecodeStep(QwenGpuArena& arena,
-                       const models::QwenModelWeights& weights,
-                       const QwenExecutionPolicy& policy,
-                       tokenization::TokenId token_id, std::uint32_t pos,
-                       bool compute_logits,
-                       QwenRecurrentStateIo recurrent_state,
-                       models::qwen::vision::DeviceInput* image_input = nullptr,
-                       const Iu4Weights* iu4 = nullptr);
+void ExecuteDecodeStep(
+    QwenGpuArena& arena, const models::QwenModelWeights& weights,
+    const QwenExecutionPolicy& policy, tokenization::TokenId token_id,
+    std::uint32_t pos, bool compute_logits,
+    QwenRecurrentStateIo recurrent_state,
+    models::qwen::vision::DeviceInput* image_input = nullptr);
+/// ExecuteDecodeStep with a steering-only plan fused into its residual adds;
+/// capture-safe like ExecuteDecodeStep (the graph key must name
+/// DeviceLoraPlan::SteeringGraphIdentity).
+void ExecuteSteeredDecodeStep(QwenGpuArena& arena,
+                              const models::QwenModelWeights& weights,
+                              const QwenExecutionPolicy& policy,
+                              tokenization::TokenId token_id, std::uint32_t pos,
+                              bool compute_logits,
+                              QwenRecurrentStateIo recurrent_state,
+                              models::qwen::vision::DeviceInput* image_input,
+                              const DeviceLoraPlan& steering);
+void ExecuteAdaptedDecodeStep(QwenGpuArena& arena,
+                              const models::QwenModelWeights& weights,
+                              const QwenExecutionPolicy& policy,
+                              tokenization::TokenId token_id, std::uint32_t pos,
+                              bool compute_logits,
+                              QwenRecurrentStateIo recurrent_state,
+                              models::qwen::vision::DeviceInput* image_input,
+                              const DeviceLoraPlan& lora);
 
 }  // namespace gufo::hip
 

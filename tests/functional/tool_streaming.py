@@ -70,7 +70,7 @@ def request(model, api, thinking=False):
 
 
 def collect(client, api, body):
-    started = time.monotonic()
+    started = time.perf_counter()
     if api == "chat":
         stream = client.chat.completions.create(
             **body, stream=True, stream_options={"include_usage": True})
@@ -85,7 +85,7 @@ def collect(client, api, body):
         for item in stream:
             event = item if isinstance(item, dict) else item.to_dict()
             events.append(event)
-            arrivals.append((time.monotonic() - started) * 1000)
+            arrivals.append((time.perf_counter() - started) * 1000)
     return analyze(api, events, arrivals)
 
 
@@ -169,7 +169,9 @@ def check_tool_streaming(client, model, checks, chat_result):
             assert len(result["arguments"]) == 1, result
             assert json.loads(result["arguments"][0]) == EXPECTED, result
             assert not result["content"].strip(), result
-            assert bool(result["reasoning"].strip()) == thinking, result
+            # Thinking allows reasoning but cannot require it: at low effort a
+            # model may close its reasoning at once and call the tool.
+            assert thinking or not result["reasoning"].strip(), result
             assert len(result["fragments"]) > 3, ("tool arguments were buffered", result)
             assert result["fragments"][0]["ms"] < result["fragments"][-1]["ms"] < result["terminal_ms"], result
 
@@ -225,7 +227,7 @@ def check_tool_streaming(client, model, checks, chat_result):
                 raise AssertionError("no partial argument reached the cancelling client")
         checks[f"tool_streaming_cancel_{thinking}"] = {
             "partial_arguments": received, "reasoning": reasoning}
-        assert bool(reasoning.strip()) == thinking, reasoning
+        assert thinking or not reasoning.strip(), reasoning
         resumed = chat_result(client, body, True)
         checks[f"tool_streaming_after_cancel_{thinking}"] = resumed
         assert resumed["finish"] == "tool_calls" and len(resumed["tools"]) == 1, resumed

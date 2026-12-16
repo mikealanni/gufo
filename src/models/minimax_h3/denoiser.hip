@@ -1,10 +1,7 @@
 #if defined(ENGINE_ENABLE_HIP)
 
-#include <fcntl.h>
 #include <hip/hip_runtime.h>
 #include <rocblas/rocblas.h>
-#include <sys/resource.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -22,6 +19,10 @@
 #include <utility>
 #include <vector>
 
+#include <gufo/ext/platform/mapped_file.hpp>
+#include <gufo/ext/platform/os_info.hpp>
+#include <gufo/ext/experimental/arch.hpp>
+#include <gufo/ext/experimental/rocblas_gemm.hpp>
 #include "src/models/minimax_h3/denoiser.hpp"
 #include "src/models/minimax_h3/dit.hpp"
 #include "src/models/minimax_h3/dit_ops.hip.hpp"
@@ -82,29 +83,20 @@ bool ValidateTarget(int* device, std::string* error) {
     SetError(error, HipError("hipGetDeviceProperties", status));
     return false;
   }
-  if (!std::string_view(properties.gcnArchName).starts_with("gfx1151") ||
+  if (!gufo::hip::IsRdna35(properties.gcnArchName) ||
       properties.integrated == 0) {
     SetError(error,
-             "MiniMax H3 denoising supports only integrated gfx1151 Gufo "
-             "Halo; detected " +
+             "MiniMax H3 denoising supports only integrated RDNA 3.5 APUs "
+             "(gfx1151 Strix Halo, gfx1150 Strix Point); detected " +
                  std::string(properties.gcnArchName));
     return false;
   }
   return true;
 }
 
-struct Faults {
-  std::uint64_t minor{0};
-  std::uint64_t major{0};
-};
-
+using Faults = platform::PageFaults;
 Faults ReadFaults() {
-  struct rusage usage{};
-  if (getrusage(RUSAGE_SELF, &usage) != 0) {
-    return {};
-  }
-  return {static_cast<std::uint64_t>(usage.ru_minflt),
-          static_cast<std::uint64_t>(usage.ru_majflt)};
+  return platform::ReadPageFaults();
 }
 
 std::uint64_t ReadSwapBytes() {
@@ -214,9 +206,11 @@ bool LoadTensor(const ModelInventory& inventory,
     return false;
   }
   const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (file < 0) {
-    SetError(error, "cannot open MiniMax H3 shard " + path.string());
+  std::string open_error;
+  const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
+  if (!platform::FileValid(file)) {
+    SetError(error, "cannot open MiniMax H3 shard " + path.string() + ": " +
+                        open_error);
     output->Reset();
     return false;
   }
@@ -232,11 +226,10 @@ bool LoadTensor(const ModelInventory& inventory,
     const std::size_t chunk = std::min(staging_bytes, bytes - copied);
     std::size_t read_bytes = 0;
     while (read_bytes < chunk) {
-      const ssize_t result = pread(
+      const std::size_t result = platform::ReadFileAt(
           file, static_cast<std::byte*>(staging) + read_bytes,
-          chunk - read_bytes,
-          static_cast<off_t>(descriptor.file_offset + copied + read_bytes));
-      if (result <= 0) {
+          chunk - read_bytes, descriptor.file_offset + copied + read_bytes);
+      if (result == 0) {
         SetError(error,
                  "short read loading MiniMax H3 tensor " + descriptor.name);
         success = false;
@@ -262,7 +255,7 @@ bool LoadTensor(const ModelInventory& inventory,
     }
     copied += chunk;
   }
-  (void)close(file);
+  platform::CloseFile(file);
   if (!success) {
     output->Reset();
   }
@@ -277,25 +270,27 @@ bool ReadTensorHost(const ModelInventory& inventory,
     return false;
   }
   const std::filesystem::path path = inventory.model_root() / descriptor.shard;
-  const int file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (file < 0) {
-    SetError(error, "cannot open MiniMax H3 shard " + path.string());
+  std::string open_error;
+  const platform::PlatformFile file = platform::OpenReadFile(path, &open_error);
+  if (!platform::FileValid(file)) {
+    SetError(error, "cannot open MiniMax H3 shard " + path.string() + ": " +
+                        open_error);
     return false;
   }
   std::size_t completed = 0;
   while (completed < bytes) {
-    const ssize_t result = pread(
+    const std::size_t result = platform::ReadFileAt(
         file, static_cast<std::byte*>(output) + completed, bytes - completed,
-        static_cast<off_t>(descriptor.file_offset + completed));
-    if (result <= 0) {
-      (void)close(file);
+        descriptor.file_offset + completed);
+    if (result == 0) {
+      platform::CloseFile(file);
       SetError(error,
                "short host read loading MiniMax H3 tensor " + descriptor.name);
       return false;
     }
     completed += static_cast<std::size_t>(result);
   }
-  (void)close(file);
+  platform::CloseFile(file);
   return true;
 }
 
@@ -350,9 +345,16 @@ public:
     }
     if (Execute(weight, input, output, batch, rows, columns) !=
         rocblas_status_success) {
-      SetError(error,
-               "pinned gfx1151 MiniMax H3 BF16 GEMM solution is unavailable");
-      return false;
+      // Solution indices belong to a rocBLAS database, not to a matrix
+      // shape. Validate the current library's default when that database
+      // no longer contains the pinned index (as the DiT GEMM does).
+      solution_index_ = 0;
+      if (Execute(weight, input, output, batch, rows, columns) !=
+          rocblas_status_success) {
+        SetError(error,
+                 "pinned gfx1151 MiniMax H3 BF16 GEMM solution is unavailable");
+        return false;
+      }
     }
     hipError_t status =
         hipMemcpyAsync(reference->data(), output, reference->bytes(),
@@ -455,11 +457,12 @@ private:
         output, rocblas_datatype_bf16_r, static_cast<rocblas_int>(rows), output,
         rocblas_datatype_bf16_r, static_cast<rocblas_int>(rows),
         rocblas_datatype_f32_r, rocblas_gemm_algo_solution_index,
-        kGfx1151RocblasBf16Solution, 0);
+        solution_index_, 0);
   }
 
   rocblas_handle handle_{nullptr};
   std::vector<Plan> plans_;
+  rocblas_int solution_index_{kGfx1151RocblasBf16Solution};
 };
 
 class F32Gemm {
@@ -508,9 +511,10 @@ public:
         static_cast<rocblas_int>(columns), &alpha, weight,
         rocblas_datatype_f32_r, static_cast<rocblas_int>(columns), input,
         rocblas_datatype_f32_r, static_cast<rocblas_int>(columns), &beta,
-        output, rocblas_datatype_f32_r, static_cast<rocblas_int>(rows), output,
-        rocblas_datatype_f32_r, static_cast<rocblas_int>(rows),
-        rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+        gufo::hip::BetaZeroGemmC(output, rows, batch), rocblas_datatype_f32_r,
+        static_cast<rocblas_int>(rows), output, rocblas_datatype_f32_r,
+        static_cast<rocblas_int>(rows), rocblas_datatype_f32_r,
+        rocblas_gemm_algo_standard, 0, 0);
     if (status != rocblas_status_success) {
       SetError(error, "MiniMax H3 F32 projection GEMM failed: " +
                           std::to_string(static_cast<int>(status)));
@@ -607,6 +611,7 @@ struct DenoiserSession::Impl {
   std::vector<std::uint16_t> final_modulation_host;
   std::vector<float> video_rows_host;
   std::vector<float> audio_rows_host;
+  std::vector<float> condition_rows_host;
   std::vector<std::unique_ptr<DitBlockSession>> blocks;
   std::vector<double> forward_history;
 
@@ -629,6 +634,7 @@ struct DenoiserSession::Impl {
 
   DeviceBuffer video_sample;
   DeviceBuffer audio_sample;
+  DeviceBuffer condition_sample;
   DeviceBuffer projection_scratch_f32;
   DeviceBuffer hidden_device;
   DeviceBuffer block_row_map;
@@ -946,6 +952,12 @@ struct DenoiserSession::Impl {
       const std::size_t index = static_cast<std::size_t>(step);
       times[time_rows.video_rows[index]] = 1.0F - schedule.video[index];
       times[time_rows.audio_rows[index]] = 1.0F - schedule.audio[index];
+    }
+    for (std::size_t index = 0; index < time_rows.condition_rows.size();
+         ++index) {
+      times[time_rows.condition_rows[index]] =
+          std::max(1.0F - schedule.video[index],
+                   kH3KeyframeConditionTimestep);
     }
     std::vector<float> features(time_rows.time_rows * kTimeInputWidth);
     for (std::size_t row = 0; row < time_rows.time_rows; ++row) {
@@ -1437,6 +1449,8 @@ struct DenoiserSession::Impl {
         static_cast<std::size_t>(geometry.temporal.audio_latent_frames);
     const std::size_t video_rows = layout.video_target_rows;
     const std::size_t audio_rows = layout.audio_target_rows;
+    const std::size_t condition_elements =
+        layout.video_condition_rows * kH3VideoPatchWidth;
     const std::size_t hidden_elements = layout.rows() * kDitHiddenSize;
     const std::size_t maximum_projection_rows =
         std::max(video_rows, audio_rows);
@@ -1445,6 +1459,9 @@ struct DenoiserSession::Impl {
     };
     if (!video_sample.Allocate(video_elements * sizeof(float), error) ||
         !audio_sample.Allocate(audio_elements * sizeof(float), error) ||
+        (condition_elements != 0 &&
+         !condition_sample.Allocate(condition_elements * sizeof(float),
+                                    error)) ||
         !projection_scratch_f32.Allocate(
             maximum_projection_rows * kDitHiddenSize * sizeof(float), error) ||
         !hidden_device.Allocate(bf16(hidden_elements), error) ||
@@ -1461,9 +1478,10 @@ struct DenoiserSession::Impl {
     audio_rows_host.resize(audio_elements);
     forward_history.reserve(static_cast<std::size_t>(schedule.evaluations()) +
                             16U);
-    const std::array<const DeviceBuffer*, 9> buffers = {
+    const std::array<const DeviceBuffer*, 10> buffers = {
         &video_sample,
         &audio_sample,
+        &condition_sample,
         &projection_scratch_f32,
         &hidden_device,
         &block_row_map,
@@ -1516,6 +1534,27 @@ struct DenoiserSession::Impl {
     return true;
   }
 
+  // Anchor rows are frozen for the whole Euler trajectory (the reference
+  // writes them once before the loop; updates touch generated rows only),
+  // so they upload once at session creation and never see another copy.
+  bool UploadConditionRows(std::string* error) {
+    if (condition_rows_host.empty()) {
+      return true;
+    }
+    if (!CopyAsync(condition_sample.data(), condition_rows_host.data(),
+                   condition_rows_host.size() * sizeof(float),
+                   hipMemcpyHostToDevice, "copy H3 keyframe anchor rows",
+                   error)) {
+      return false;
+    }
+    const hipError_t status = hipStreamSynchronize(stream);
+    if (status != hipSuccess) {
+      SetError(error, HipError("synchronize H3 anchor upload", status));
+      return false;
+    }
+    return true;
+  }
+
   bool ForwardDevice(int step, const CancellationToken* cancellation,
                      bool read_velocity, DenoiserVelocity* velocity,
                      std::string* error) {
@@ -1528,9 +1567,12 @@ struct DenoiserSession::Impl {
       return false;
     }
     const auto begin = Clock::now();
-    const std::size_t audio_offset = layout.text_rows * kDitHiddenSize;
+    const std::size_t condition_offset = layout.text_rows * kDitHiddenSize;
+    const std::size_t audio_offset =
+        (layout.text_rows + layout.video_condition_rows) * kDitHiddenSize;
     const std::size_t video_offset =
-        (layout.text_rows + layout.audio_target_rows) * kDitHiddenSize;
+        (layout.text_rows + layout.video_condition_rows +
+         layout.audio_target_rows) * kDitHiddenSize;
     // Compose the token sequence directly in its first trunk input buffer.
     // Separate projected-token allocations and D2D copies serve no purpose.
     if (!projection_gemm.Run(
@@ -1555,6 +1597,22 @@ struct DenoiserSession::Impl {
         hidden_device.As<std::uint16_t>() + audio_offset,
         static_cast<std::uint32_t>(layout.audio_target_rows), kDitHiddenSize,
         stream);
+    if (layout.video_condition_rows != 0) {
+      // Anchors share the generated-video projection (reference proj_in over
+      // the leading conditioned rows) but never receive velocity updates.
+      if (!projection_gemm.Run(
+              video_patch_weight.As<float>(), condition_sample.As<float>(),
+              projection_scratch_f32.As<float>(),
+              layout.video_condition_rows, kDitHiddenSize,
+              kH3VideoPatchWidth, stream, error)) {
+        return false;
+      }
+      dit_ops::LaunchAddBiasF32ToBf16(
+          projection_scratch_f32.As<float>(), video_patch_bias.As<float>(),
+          hidden_device.As<std::uint16_t>() + condition_offset,
+          static_cast<std::uint32_t>(layout.video_condition_rows),
+          kDitHiddenSize, stream);
+    }
     const std::size_t text_bytes =
         refined_text_host.size() * sizeof(std::uint16_t);
     if (!CheckLaunch("H3 patch projections", error) ||
@@ -1694,16 +1752,32 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
           options.text_rows * kH3TextConditionWidth ||
       (!conditioning.tags.empty() &&
        conditioning.tags.size() != options.text_rows) ||
+      (!conditioning.anchor_temporal.empty()) !=
+          (options.condition_video_rows != 0) ||
+      conditioning.condition_rows.size() !=
+          options.condition_video_rows * kH3VideoPatchWidth ||
       IsCancelled(cancellation)) {
     SetError(error, "invalid MiniMax H3 denoiser creation arguments");
     return nullptr;
   }
-  auto layout = BuildTextOnlyLayout(options.text_rows, options.geometry, error);
+  const bool conditioned = !conditioning.anchor_temporal.empty();
+  auto layout =
+      conditioned ? BuildKeyframeLayout(options.text_rows, options.geometry,
+                                        conditioning.anchor_temporal, error)
+                  : BuildTextOnlyLayout(options.text_rows, options.geometry,
+                                        error);
   auto schedule = BuildServingSchedule(options.evaluations, error);
   if (!layout || !schedule) {
     return nullptr;
   }
-  auto time_rows = BuildTimeRowSchedule(*schedule, error);
+  if (conditioned &&
+      layout->video_condition_rows != options.condition_video_rows) {
+    SetError(error, "MiniMax H3 anchor rows differ from the packed layout");
+    return nullptr;
+  }
+  auto time_rows = conditioned
+                       ? BuildConditionedTimeRowSchedule(*schedule, error)
+                       : BuildTimeRowSchedule(*schedule, error);
   if (!time_rows) {
     return nullptr;
   }
@@ -1726,6 +1800,8 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
   if (impl->text_tags.empty()) {
     impl->text_tags.assign(options.text_rows, 1);
   }
+  impl->condition_rows_host.assign(conditioning.condition_rows.begin(),
+                                   conditioning.condition_rows.end());
   impl->row_maps.reserve(static_cast<std::size_t>(options.evaluations));
   for (int step = 0; step < options.evaluations; ++step) {
     auto rows = BuildModulationRowMap(impl->time_rows, step, impl->layout,
@@ -1750,7 +1826,8 @@ std::unique_ptr<DenoiserSession> DenoiserSession::Create(
   }
   if (!impl->RefineText(conditioning.layer50, cancellation, error) ||
       !impl->BuildBlocks(cancellation, error) ||
-      !impl->LoadHeads(cancellation, error) || !impl->AllocateIo(error)) {
+      !impl->LoadHeads(cancellation, error) || !impl->AllocateIo(error) ||
+      !impl->UploadConditionRows(error)) {
     return nullptr;
   }
   // Text refinement and modulation precomputation are complete. Inference

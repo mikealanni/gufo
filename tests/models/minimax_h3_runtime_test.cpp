@@ -1,9 +1,7 @@
-#include <unistd.h>
-
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -19,7 +17,7 @@
 
 #include "src/models/minimax_h3/json.hpp"
 #include "src/models/minimax_h3/runtime.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
+#include "tests/support/temporary_directory.hpp"
 
 namespace {
 
@@ -39,23 +37,6 @@ void Expect(bool condition, const std::string& message) {
     std::exit(1);
   }
 }
-
-struct TemporaryDirectory {
-  TemporaryDirectory() {
-    std::array<char, 64> pattern{};
-    std::strcpy(pattern.data(), "/tmp/gufo-h3-runtime-XXXXXX");
-    char* result = mkdtemp(pattern.data());
-    if (result == nullptr) {
-      throw std::runtime_error("mkdtemp failed");
-    }
-    path = result;
-  }
-  ~TemporaryDirectory() {
-    std::error_code error;
-    std::filesystem::remove_all(path, error);
-  }
-  std::filesystem::path path;
-};
 
 struct TensorSpec {
   std::string name;
@@ -310,16 +291,11 @@ void TestStrictJson() {
     duplicate_rejected = true;
   }
   Expect(duplicate_rejected, "JSON duplicate keys rejected");
-  const std::string abc = "abc";
-  Expect(gufo::minimax_h3::Sha256(std::span(
-             reinterpret_cast<const unsigned char*>(abc.data()), abc.size())) ==
-             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-         "SHA-256 known-answer test");
 }
 
 void TestInspectionAndInventory() {
-  TemporaryDirectory temporary;
-  ModelFixture fixture(temporary.path);
+  TemporaryDirectory temporary("gufo-h3-runtime");
+  ModelFixture fixture(temporary.path());
   const ModelInventory inventory = InspectFixture(fixture);
   Expect(inventory.tensors().size() == 5, "all fixture tensors inspected");
   Expect(inventory.shards().size() == 4, "all fixture shards inspected");
@@ -336,8 +312,8 @@ void TestInspectionAndInventory() {
 }
 
 void TestUnknownArchitectureRejected() {
-  TemporaryDirectory temporary;
-  ModelFixture fixture(temporary.path);
+  TemporaryDirectory temporary("gufo-h3-runtime");
+  ModelFixture fixture(temporary.path());
   fixture.WriteIndexes(true);
   std::string error;
   const auto inventory = ModelInventory::Inspect(
@@ -349,8 +325,8 @@ void TestUnknownArchitectureRejected() {
 }
 
 void TestPinnedManifestRequiredByDefault() {
-  TemporaryDirectory temporary;
-  ModelFixture fixture(temporary.path);
+  TemporaryDirectory temporary("gufo-h3-runtime");
+  ModelFixture fixture(temporary.path());
   std::string error;
   const auto inventory = ModelInventory::Inspect(
       fixture.root, fixture.root / "source-manifest.json", &error);
@@ -362,8 +338,8 @@ void TestPinnedManifestRequiredByDefault() {
 }
 
 void TestDeviceCopyAndMappedResidency() {
-  TemporaryDirectory temporary;
-  ModelFixture fixture(temporary.path);
+  TemporaryDirectory temporary("gufo-h3-runtime");
+  ModelFixture fixture(temporary.path());
   const ModelInventory inventory = InspectFixture(fixture);
   FakeBackend backend;
   {
@@ -405,8 +381,8 @@ void TestDeviceCopyAndMappedResidency() {
 }
 
 void TestFailureInjectionIsTransactional() {
-  TemporaryDirectory temporary;
-  ModelFixture fixture(temporary.path);
+  TemporaryDirectory temporary("gufo-h3-runtime");
+  ModelFixture fixture(temporary.path());
   const ModelInventory inventory = InspectFixture(fixture);
   for (const ResidencyMode mode :
        {ResidencyMode::kMappedReadOnly, ResidencyMode::kDeviceCopy}) {
@@ -447,8 +423,8 @@ void TestFailureInjectionIsTransactional() {
 }
 
 void TestCancellationAndPhasePeaks() {
-  TemporaryDirectory temporary;
-  ModelFixture fixture(temporary.path);
+  TemporaryDirectory temporary("gufo-h3-runtime");
+  ModelFixture fixture(temporary.path());
   const ModelInventory inventory = InspectFixture(fixture);
   FakeBackend backend;
   CancellationToken cancelled;

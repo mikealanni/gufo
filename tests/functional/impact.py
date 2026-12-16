@@ -5,6 +5,7 @@ import argparse
 import ast
 import fnmatch
 import json
+import re
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
@@ -50,6 +51,8 @@ def validate(manifest, names):
             raise ValueError("Unknown suite status: " + name)
         if suite.get("tier", "pr") not in ("pr", "release"):
             raise ValueError("Unknown suite tier: " + name)
+        if not re.fullmatch(r"[a-z][a-z-]*", suite.get("isolation", "shared")):
+            raise ValueError("Unknown suite isolation: " + name)
         if "escalate" in suite and (suite.get("tier") != "release" or not suite["escalate"]):
             raise ValueError("Only release suites escalate, by path: " + name)
     if not set(manifest["baseline_suites"]) <= set(names):
@@ -68,7 +71,7 @@ def plan(manifest, paths, models=None, tier="full"):
     if tier not in ("pr", "full"):
         raise ValueError("Unknown tier: " + tier)
     selected, deferred, excluded, obligations, resolutions = {}, {}, {}, [], []
-    # Entries name a model (all its modes) or one profile such as flash-next-q4/mtp.
+    # Entries name a model (all its modes) or one profile such as flash-next-q4/dflash2.
     model_filter = set(models) if models else None
     known_models = {row["model"] for row in manifest["profiles"].values()}
     if model_filter is not None and not model_filter <= known_models | set(manifest["profiles"]):
@@ -155,7 +158,7 @@ def main():
     args = parser.parse_args()
     try:
         manifest = json.loads(args.manifest.read_text())
-        validate(manifest, suite_names(HERE / "run.py"))
+        validate(manifest, suite_names(HERE / "suites.py"))
         if any((args.repo, args.base, args.head)):
             if not all((args.repo, args.base, args.head)) or args.paths:
                 raise ValueError("Use either paths or --repo/--base/--head together")

@@ -11,7 +11,7 @@ benchmark/tuning executables; Python tools run from this source tree.
 | `bench/` | Kernel microbenchmarks, hipBLASLt tuning, and direct speculative-corpus checks; `model-bench.py` drives per-model BENCHMARKS.md tables against each model's reference |
 | `prof/` | rocprofv3 capture, stage summaries, and ISA inspection |
 | `serving/` | HTTP serving benchmarks |
-| `ds4/` | DeepSeek-specific validation and experiments |
+| `expert_stream/` | Offline replay of the experimental expert store's routing traces |
 | `qwen27b/` | Qwen27B/DFlash2 kernels, reference checks, and vision validation |
 | `qwen-flash/` | Flash-Next projection and MoE microbenchmarks |
 | `h3/` | MiniMax inventory and quality-artifact commands |
@@ -24,9 +24,9 @@ benchmark/tuning executables; Python tools run from this source tree.
 Qwen reference tests. `gufo/safetensors.py` validates source snapshots used by
 MiniMax's manifest and quality tooling. Both support model verification.
 
-See [performance commands](../docs/PERFORMANCE.md),
-[benchmark methodology](../docs/BENCHMARKS.md), and
-[MiniMax validation](../docs/models/minimax-h3/QUALITY.md).
+See [performance commands](../docs/internal/performance.md),
+[benchmark methodology](../docs/internal/benchmarks.md), and
+[MiniMax validation](../docs/internal/models/minimax-h3/QUALITY.md).
 
 Functional and regression tests live in [tests/functional/](../tests/functional/README.md),
 including the OpenAI SDK suites and interrupted-chat/disk replay. Use its runner
@@ -69,7 +69,7 @@ Injection repeats one weight matrix and uses the production cache hint
 `qwen27b/deltanet_bench.hip` checks exact recurrence and state-only replay
 while rotating the 144 MiB target state; `qwen27b/prefill_deltanet_bench.hip`
 contains the separate prefill ablations. Both use the same fast Nix builder.
-`qwen27b/attention_bench.hip` compares scalar and batched attention. It checks exact outputs
+`qwen27b/attention_bench.hip` compares per-row and batched decode attention. It checks exact outputs
 beside component timings, including the 4K split-K boundary; its `rope` mode
 compares separate and fused draft normalization/RoPE.
 `qwen27b/prefill_gemm_bench.hip` compares production Q8_0 gate/up GEMM
@@ -80,5 +80,13 @@ It replaces the old standalone W8A8 kernel copies.
 dispatch (exact outputs, weights rotated beyond the MALL cache); build the
 `qwen27b_verify_sweep` target and run `sweep.py`, see its README.
 `qwen27b/dflash_reference.py` checks a GPU trace against
-pinned upstream PyTorch operators using the same GGUF weights. See
-`docs/models/qwen3.8-27b/BENCHMARKS.md` and its quality report for commands and evidence.
+pinned upstream PyTorch operators using the same GGUF weights.
+`qwen27b/hidden_state_reference.py` records unquantized Hugging Face pre- and
+post-norm last-layer states for `qwen_text_hidden_states_test`, which checks
+`TextModelRunner::EncodeHiddenStates` (`GUFO_QWEN_HIDDEN_REFERENCE`);
+`--device cuda --dtype bfloat16` loads the checkpoint onto the GPU instead of
+host RAM (needs `accelerate`). See
+`docs/internal/models/qwen3.8-27b/BENCHMARKS.md` and its quality report for commands and evidence.
+`models/inkling2/convert_dflash2.py` converts incoai's Inkling 2 Mini DFlash2
+drafter (safetensors) to a BF16 GGUF for `llama-quantize ... Q4_K_M`; see
+`docs/models/inkling-2-mini.md`.

@@ -1,20 +1,29 @@
 function(add_qwen_cpu_test target source labels)
   add_executable(${target} ${PROJECT_SOURCE_DIR}/${source})
-  target_link_libraries(${target} PRIVATE gufo_core)
+  target_link_libraries(${target} PRIVATE gufo_core
+    ${GUFO_QWEN_LIBRARIES})
   add_test(NAME ${target} COMMAND ${target})
   set_tests_properties(${target} PROPERTIES LABELS "${labels}")
 endfunction()
 
-# Qwen tests mirror src/models/qwen so focused module, policy, and runtime
-# changes have an obvious validation target while preserving CTest names.
+# Qwen tests mirror the family libraries under src/families/qwen and the Qwen
+# 27B model in src/models/qwen, so focused module, policy, and runtime changes
+# have an obvious validation target while preserving CTest names. Shared code
+# changes and model changes are covered from here, so the helpers link the
+# whole Qwen set (src/models/qwen/CMakeLists.txt defines GUFO_QWEN_LIBRARIES).
+add_qwen_cpu_test(qwen_vision_cache_test
+  tests/models/qwen/vision_cache_test.cpp
+  "cpu;vision;qwen;correctness")
 add_qwen_cpu_test(qwen_tokenizer_test
   tests/models/qwen/tokenization/tokenizer_test.cpp
   "cpu;tokenization;qwen")
+target_compile_definitions(qwen_tokenizer_test PRIVATE
+  GUFO_QWEN3_SPLIT_GOLDENS="${PROJECT_SOURCE_DIR}/tests/fixtures/tokenization/qwen3_split_goldens.json")
 add_qwen_cpu_test(qwen_chat_template_test
   tests/models/qwen/tokenization/chat_template_test.cpp
   "cpu;tokenization;chat_template")
 target_compile_definitions(qwen_chat_template_test PRIVATE
-  GUFO_QWEN38_CHAT_TEMPLATE_REFERENCE="${PROJECT_SOURCE_DIR}/src/models/qwen/reference/chat_template.jinja"
+  GUFO_QWEN38_CHAT_TEMPLATE_REFERENCE="${PROJECT_SOURCE_DIR}/src/families/qwen/text/reference/chat_template.jinja"
   GUFO_CHAT_TEMPLATE_HF_GOLDENS="${PROJECT_SOURCE_DIR}/tests/fixtures/chat_template_hf_goldens.json")
 
 add_qwen_cpu_test(qwen_cpu_oracles_test
@@ -33,12 +42,6 @@ add_qwen_cpu_test(qwen_oracle_test
   tests/models/qwen/cpu/model_oracle_test.cpp
   "cpu;models;qwen;oracles")
 
-if (GUFO_BUILD_TOOLS)
-  add_executable(qwen35moe_logits_tool
-    ${PROJECT_SOURCE_DIR}/tests/models/qwen/cpu/qwen35moe_logits_tool.cpp)
-  target_link_libraries(qwen35moe_logits_tool PRIVATE gufo_core)
-endif()
-
 add_qwen_cpu_test(qwen_l1_norm_module_test
   tests/models/qwen/modules/norm_test.cpp
   "cpu;models;qwen;module;norm")
@@ -48,6 +51,13 @@ add_qwen_cpu_test(qwen_l1_ffn_module_test
 add_qwen_cpu_test(qwen_l1_ssm_module_test
   tests/models/qwen/modules/ssm_test.cpp
   "cpu;models;qwen;module;ssm")
+
+# These four report candidate logits through the shared comparison support
+# (src/tooling/logit_compare) via tests/support/test_common.hpp.
+target_link_libraries(qwen_oracle_test PRIVATE gufo_compare)
+target_link_libraries(qwen_l1_norm_module_test PRIVATE gufo_compare)
+target_link_libraries(qwen_l1_ffn_module_test PRIVATE gufo_compare)
+target_link_libraries(qwen_l1_ssm_module_test PRIVATE gufo_compare)
 
 add_qwen_cpu_test(qwen_fusion_route_test
   tests/models/qwen/hip/execution_policy_test.cpp
@@ -63,7 +73,8 @@ if (ENGINE_ENABLE_HIP)
   function(add_qwen_hip_test target source labels)
     add_executable(${target} ${PROJECT_SOURCE_DIR}/${source})
     target_link_libraries(${target} PRIVATE
-      gufo_core hip::host roc::hipblas roc::rocblas)
+      gufo_core ${GUFO_QWEN_LIBRARIES} gufo_qwen_kernels gufo_qwen_vision
+      hip::host roc::hipblas roc::rocblas)
     add_test(NAME ${target} COMMAND ${target})
     set_tests_properties(${target} PROPERTIES
       LABELS "${labels}"
@@ -76,7 +87,11 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_prompt_hidden_buffer_test
     tests/models/qwen/hip/prompt_hidden_buffer_test.cpp
     "hip;gpu;qwen")
-  target_link_libraries(qwen_prompt_hidden_buffer_test PRIVATE gufo_cache)
+  # TextModelRunner::EncodeHiddenStates on GUFO_QWEN_HIDDEN_MODEL, optionally
+  # against tools/qwen27b/hidden_state_reference.py output.
+  add_qwen_hip_test(qwen_text_hidden_states_test
+    tests/models/qwen/hip/text_hidden_states_test.cpp
+    "hip;gpu;qwen;external-model")
 
   add_qwen_hip_test(qwen_gpu_ops_test
     tests/models/qwen/hip/basic/blas_ops_test.cpp
@@ -97,6 +112,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_fusion_ops_test
     tests/models/qwen/hip/attention/qk_rope_kv_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;fusion;opt-c010-qk-rope-kv")
+  add_qwen_hip_test(qwen_attention_wmma_decode_ops_test
+    tests/models/qwen/hip/attention/wmma_decode_ops_test.cpp
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;decode")
   add_qwen_hip_test(qwen_attention_wmma_prefill_ops_test
     tests/models/qwen/hip/attention/wmma_prefill_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;prefill;opt-c177-attn-wmma")
@@ -106,6 +124,9 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_attention_component_ops_test
     tests/models/qwen/hip/attention/component_ops_test.cpp
     "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;component")
+  add_qwen_hip_test(qwen_attention_bf16_context_ops_test
+    tests/models/qwen/hip/attention/bf16_context_ops_test.cpp
+    "hip;gpu;kernels;qwen;qwen-kernel-oracle;slow;attention;bf16;context")
 
   add_qwen_hip_test(qwen_ssm_ops_test
     tests/models/qwen/hip/ssm_ops_test.cpp
@@ -135,11 +156,4 @@ if (ENGINE_ENABLE_HIP)
   add_qwen_hip_test(qwen_l2_gpu_integration_test
     tests/models/qwen/hip/integration_test.cpp
     "hip;gpu;kernels;qwen;module;l2")
-
-  if (GUFO_BUILD_TOOLS)
-    add_executable(qwen35moe_gpu_logits_tool
-      ${PROJECT_SOURCE_DIR}/tests/models/qwen/hip/qwen35moe_gpu_logits_tool.cpp)
-    target_link_libraries(qwen35moe_gpu_logits_tool PRIVATE
-      gufo_core gufo_qwen38_flash_next hip::host roc::hipblas roc::rocblas)
-  endif()
 endif()

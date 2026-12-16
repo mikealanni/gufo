@@ -76,8 +76,8 @@ def check_options(binary):
             result = subprocess.run(
                 [binary, *command, "--speculative", "dflash2", "--dflash-model",
                  "/dev/null", flag, value], text=True, capture_output=True, timeout=30)
-            if result.returncode != 2:
-                raise AssertionError(f"invalid DFlash2 config not rejected: {command} {flag}")
+            if "deprecated" not in result.stdout + result.stderr:
+                raise AssertionError(f"deprecated draft flag not reported: {command} {flag}")
     invalid_sampling = (
         ("--temperature", "-0.1"), ("--top-k", "-1"), ("--top-p", "-0.01"),
         ("--min-p", "1.1"), ("--min-keep", "-1"), ("--seed", "-2"),
@@ -120,6 +120,24 @@ def run(binary, model, mode, backend, sampling=None):
     if backend and (len(steps) != count or any(int(s) == 0 for s in steps)):
         raise AssertionError(f"{mode} ignored speculative backend: {result.stderr}")
     return traces
+
+
+def check_default_sampling(binary, model):
+    # Without sampling flags the model defaults sample, so the seed matters;
+    # an explicit temperature of 0 stays greedy for any seed.
+    def trace(seed, *flags):
+        result = subprocess.run(
+            [binary, "prompt", "--model", model, "--verbose", "--think", "off",
+             "--speculative", "off", "--max-tokens", "48", "--seed", str(seed),
+             "--prompt", "Write a short poem about a river.", *flags],
+            text=True, capture_output=True, timeout=180, check=True)
+        return TRACE.findall(result.stderr)
+
+    if trace(1) == trace(2):
+        raise AssertionError("prompt ignored the model sampling defaults")
+    if trace(1, "--temperature", "0") != trace(2, "--temperature", "0"):
+        raise AssertionError("explicit greedy prompt depends on the seed")
+    print("prompt model sampling defaults and explicit greedy checks passed")
 
 
 def sampling_backends(draft, policies, selection):
@@ -201,12 +219,19 @@ def check_http(binary, model, draft, policies, selection="both"):
                         log.seek(0)
                         raise AssertionError(f"server startup failed: {log.read()}")
                     try:
-                        request("/health")
-                        break
-                    except (urllib.error.URLError, ConnectionError):
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError("server readiness")
-                        time.sleep(0.1)
+                        with urllib.request.urlopen(
+                                f"http://127.0.0.1:{port}/health", timeout=1):
+                            break
+                    except urllib.error.HTTPError as error:
+                        # The port answers 503 `Loading model` while the weights load.
+                        payload = error.read().decode()
+                        if error.code != 503 or '"loading"' not in payload:
+                            raise AssertionError(f"/health: {error.code} {payload}")
+                    except OSError:
+                        pass
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("server readiness")
+                    time.sleep(0.1)
                 if request("/v1/models")["data"][0]["id"] != "qwen27b-wiring-test":
                     raise AssertionError("served model name was not wired")
                 defaulted = request("/v1/completions", {"prompt": prompt})
@@ -236,21 +261,27 @@ def check_http(binary, model, draft, policies, selection="both"):
                     if (raw["choices"] != replay["choices"] or
                             (drafts > 0) != bool(backend)):
                         raise AssertionError(f"HTTP sampling backend or replay differs: {config}")
-                    for path, payload in (("/completion", {"prompt": prompt}),
-                                          ("/infill", {"input_prefix": prompt})):
-                        if request(path, {**payload, **sampling})["content"] != text:
-                            raise AssertionError(f"{path} sampling differs from completions")
+                    if request("/completion", {"prompt": prompt, **sampling})["content"] != text:
+                        raise AssertionError("/completion sampling differs from completions")
                     chat = request("/v1/chat/completions", {"messages": messages, **sampling})
-                    chat_text = chat["choices"][0]["message"]["content"]
+                    # Qwen27B chat thinks by default, so compare every generated
+                    # token, reasoning included, across the adapters.
+                    message = chat["choices"][0]["message"]
+                    chat_text = message.get("reasoning_content", "") + message["content"]
                     anthropic = request("/v1/messages", {"messages": messages, **sampling})
                     responses = request("/v1/responses", {"input": prompt, **sampling})
-                    if (anthropic["content"][0]["text"] != chat_text or
-                            responses["output"][0]["content"][0]["text"] != chat_text):
+                    anthropic_text = "".join(block.get("thinking", block.get("text", ""))
+                                             for block in anthropic["content"])
+                    responses_text = "".join(
+                        part["text"] for item in responses["output"]
+                        for part in item.get("summary", item.get("content", [])))
+                    if anthropic_text != chat_text or responses_text != chat_text:
                         raise AssertionError("chat API adapters use different sampling")
                 streamed = request("/v1/chat/completions", {
                     "messages": messages, **sampling, "stream": True,
                     "stream_options": {"include_usage": True}})
-                streamed_text = "".join(choice.get("delta", {}).get("content", "")
+                streamed_text = "".join(choice.get("delta", {}).get("reasoning_content", "") +
+                                        choice.get("delta", {}).get("content", "")
                                         for chunk in streamed for choice in chunk.get("choices", []))
                 if streamed_text != chat_text:
                     raise AssertionError("streaming changed sampled output")
@@ -272,21 +303,20 @@ def check_http(binary, model, draft, policies, selection="both"):
                     ("/v1/responses", {"input": prompt}),
                     ("/v1/messages", {"messages": messages}),
                     ("/completion", {"prompt": prompt}),
-                    ("/infill", {"input_prefix": prompt}),
                 ):
                     for field, value in (
                             ("draft_temperature", 0.8), ("top_p", -0.01),
                             ("temperature", -1), ("seed", 1.5),
                             ("samplers", ["top_k", "temperature"]),
-                            ("typical_p", 0.9), ("tfs_z", 0.9),
-                            ("mirostat", 2), ("mirostat_eta", 0.1),
-                            ("mirostat_tau", 5), ("dynatemp_range", 0.5),
-                            ("dynatemp_exponent", 1),
+                            ("typical_p", 0.9), ("mirostat", 2),
+                            ("dynatemp_range", 0.5),
                             ("xtc_probability", 0.5), ("dry_multiplier", 0.8),
                             ("top_n_sigma", 2), ("logit_bias", {"42": 1})):
                         request(path, {**payload, field: value}, expected=400)
+                # Suffix-conditioned infill is not implemented (docs/internal/server.md).
+                request("/infill", {"input_prefix": prompt}, expected=501)
                 print(f"{policy}: {len(SAMPLING_CASES)} sampling configurations, "
-                      "serve defaults, six HTTP adapters, replay, SSE and C2 exact")
+                      "serve defaults, five HTTP adapters, replay, SSE and C2 exact")
             finally:
                 process.terminate()
                 try:
@@ -361,6 +391,7 @@ def main():
         print("Qwen27B CLI test is missing a selected model artifact")
         return 77
     if args.scope in ("all", "sampling"):
+        check_default_sampling(binary, model)
         check_sampling(binary, model, artifacts[1], policies, args.backend)
     if args.scope in ("all", "http"):
         check_http(binary, model, artifacts[1], policies, args.backend)

@@ -1,0 +1,56 @@
+{
+  "assets": {
+    "asr": {
+      "repo": "Qwen/Qwen3-ASR-1.7B",
+      "revision": "7278e1e70fe206f11671096ffdd38061171dd6e5",
+      "patterns": [
+        "*.json",
+        "*.safetensors",
+        "*.model",
+        "*.txt",
+        "*.jinja",
+        "*.tiktoken"
+      ],
+      "required": [
+        "config.json",
+        "model.safetensors.index.json",
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors"
+      ]
+    }
+  },
+  "models": {
+    "qwen3-asr": {
+      "title": "Qwen3-ASR",
+      "category": "asr",
+      "asset": "asr",
+      "service": "asr"
+    },
+    "qwen3-asr-npu": {
+      "title": "Qwen3-ASR NPU",
+      "category": "asr",
+      "asset": "asr",
+      "service": "asr",
+      "npu": true
+    }
+  },
+  "rules": [
+    {
+      "id": "asr",
+      "priority": 20,
+      "paths": [
+        "src/models/qwen3_asr/**",
+        "src/serving/*/asr*",
+        "src/serving/*/audio_asr*",
+        "src/serving/*/voice_*",
+        "src/cli/transcribe*",
+        "src/protocol/realtime_voice/**",
+        "tests/functional/asr_service.py"
+      ],
+      "owners": [
+        "asr",
+        "qwen3-asr-npu"
+      ]
+    }
+  ]
+}

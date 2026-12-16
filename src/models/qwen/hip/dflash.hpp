@@ -5,20 +5,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/draft_backend.hpp>
+#include <gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp>
+#include <gufo/ext/families/qwen/text/tokenizer.hpp>
+#include <gufo/ext/gguf_reader.hpp>
+#include <gufo/ext/prompt_lookup.hpp>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "src/core/gguf_reader.hpp"
-#include "src/core/speculative/draft_backend.hpp"
-#include "src/core/speculative/prompt_lookup.hpp"
 #include "src/models/qwen/dflash_policy.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
-#include "src/models/qwen/draft_vocab.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -106,15 +106,6 @@ public:
       std::shared_ptr<const QwenGpuModel> target_model,
       std::string* error_msg = nullptr);
 
-  /// Creates a draft bound to a target whose embedding and output head are
-  /// already on the device (no `QwenGpuModel` incarnation required).
-  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> Create(
-      std::shared_ptr<const core::GgufReader> dflash_reader,
-      std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
-      std::uint32_t target_num_layers,
-      const models::QwenTensorRef& token_embedding,
-      const models::QwenTensorRef& output, std::string* error_msg = nullptr);
-
   [[nodiscard]] const speculative::QwenDFlashWeights& GetWeights()
       const noexcept {
     return weights_;
@@ -156,14 +147,6 @@ private:
                      std::vector<void*> allocations,
                      std::size_t packed_weight_bytes);
 
-  [[nodiscard]] static std::shared_ptr<const QwenDFlashGpuModel> CreateImpl(
-      std::shared_ptr<const core::GgufReader> dflash_reader,
-      std::uint32_t target_hidden_size, std::uint32_t target_vocab_size,
-      std::uint32_t target_num_layers,
-      const models::QwenTensorRef& token_embedding,
-      const models::QwenTensorRef& output,
-      std::shared_ptr<const QwenGpuModel> target_model, std::string* error_msg);
-
   std::shared_ptr<const core::GgufReader> dflash_reader_;
   std::shared_ptr<const QwenGpuModel> target_model_;
   speculative::QwenDFlashWeights weights_;
@@ -192,30 +175,9 @@ public:
 
   /// Ingests target multi-layer hidden states and injects K/V into the draft
   /// cache.
-  /// Rows before this distance from the end of a prefill are never attended.
-  [[nodiscard]] std::uint32_t ContextWindowRows() const noexcept {
-    return history_capacity_ + injection_capacity_;
-  }
-  /// Marks `num_tokens` rows at `position` as covered without injecting them;
-  /// only valid for rows the attention window will have moved past.
-  bool SkipTargetContext(std::uint32_t position, std::uint32_t num_tokens) {
-    if (position != injected_context_len_ || position > max_context_ ||
-        num_tokens > max_context_ - position)
-      return false;
-    injected_context_len_ = position + num_tokens;
-    return true;
-  }
   bool InjectTargetContext(std::span<const float> target_features,
                            std::uint32_t position, std::uint32_t num_tokens,
                            const DFlashTrace& trace = {});
-
-  /// Ingests target features already on the device. Positions may leave a
-  /// gap after the recorded frontier; rows that fall out of the sliding
-  /// window are skipped.
-  bool InjectTargetContextDevice(const float* target_features,
-                                 std::uint32_t position,
-                                 std::uint32_t num_tokens,
-                                 const DFlashTrace& trace = {});
 
   /// Projects committed features together and writes each private cache at
   /// its original absolute positions. Reuses the coordinator's scalar scratch.
@@ -258,10 +220,7 @@ public:
     return model_->GetConfig().hidden_size;
   }
   [[nodiscard]] std::size_t GetTargetFeaturesSize() const noexcept {
-    const auto& df = model_->GetDFlashConfig();
-    return df.target_layer_ids.size() * (df.target_hidden_size != 0
-                                             ? df.target_hidden_size
-                                             : GetHiddenSize());
+    return model_->GetDFlashConfig().target_layer_ids.size() * GetHiddenSize();
   }
   [[nodiscard]] std::uint32_t GetInjectedContextLength() const noexcept {
     return injected_context_len_;
@@ -270,36 +229,22 @@ public:
     return *model_;
   }
 
-  /// Keeps this drafter's own RoPE aligned with a YaRN-extended target
-  /// session (Flash-Next, this worktree only - see dflash/executor.cpp's
-  /// NormalizeAndRotateQK). `yarn_inv_freq` is a device pointer the caller
-  /// owns and must outlive this executor; null (the default) reproduces
-  /// the plain rope_theta math exactly. Set once, right after Create().
-  void SetYarnScaling(const float* yarn_inv_freq, float mscale) noexcept {
-    yarn_inv_freq_ = yarn_inv_freq;
-    yarn_mscale_ = mscale;
-  }
-
 private:
   [[nodiscard]] kernels::DFlashSampling PrepareDraftSampling(
       const sampling::SamplerState* sampler, hipStream_t stream);
   QwenDFlashGpuExecutor(std::shared_ptr<const QwenDFlashGpuModel> model,
                         std::uint32_t max_context);
-
-  const float* yarn_inv_freq_{nullptr};
-  float yarn_mscale_{1.0F};
+  friend class models::qwen::ContinuationAdapter;
+  void CheckContinuation() const {
+    if (continuation_hooks_)
+      continuation_hooks_->BeforeExecution();
+  }
+  models::qwen::ContinuationHooks* continuation_hooks_{};
 
   bool InjectTargetContextChunk(std::span<const float> target_features,
                                 std::uint32_t position,
                                 std::uint32_t num_tokens,
                                 const DFlashTrace& trace);
-  bool InjectTargetContextDeviceChunk(const float* target_features,
-                                      std::uint32_t position,
-                                      std::uint32_t num_tokens,
-                                      const DFlashTrace& trace);
-  bool InjectTargetContextRows(std::uint32_t position, std::uint32_t num_tokens,
-                               const DFlashTrace& trace);
-  bool ZeroTargetContextGap(std::uint32_t position, std::uint32_t num_tokens);
   void Allocate();
   void Free() noexcept;
   [[nodiscard]] static std::size_t BatchScratchBytes(
@@ -322,7 +267,6 @@ private:
   hipStream_t stream_{nullptr};
   hipblasHandle_t hipblas_handle_{nullptr};
   std::unique_ptr<HipblasLtGemm> hipblaslt_gemm_;
-  std::unique_ptr<HipblasLtGemm> inject_gemm_;
 
   // GPU Allocations for draft KV cache
   std::vector<float*> d_injected_k_;
@@ -339,13 +283,6 @@ private:
   float* d_k_block_{nullptr};
   float* d_v_block_{nullptr};
   float* d_attn_out_{nullptr};
-  float* d_attn_gate_{nullptr};
-  // DEBUG: per-layer device-resident copy of attn_gate.weight, to test
-  // whether the host/GGUF-mmap pointer is the problem (see
-  // laguna-port-state.md).
-  std::vector<void*> d_attn_gate_weight_;
-  // VRAM-staged copy of enc.aux_norm.weight, same reason as above.
-  float* d_aux_norm_{nullptr};
   float* d_ffn_gate_{nullptr};
   float* d_ffn_up_{nullptr};
   float* d_ffn_down_{nullptr};
@@ -357,8 +294,6 @@ private:
   float* d_confidences_{nullptr};
   std::uint32_t* d_out_token_{nullptr};
   hip_bfloat16* d_bf16_input_{nullptr};
-  hip_bfloat16* d_inject_bf16_{nullptr};
-  std::size_t inject_bf16_elements_{0};
   // The request's draft table (draft_vocab.hpp): head rows, their IDs (-1:
   // empty) and one block of their scores. Rebuilt from the token history.
   std::uint8_t* d_draft_rows_{nullptr};
@@ -368,9 +303,6 @@ private:
   std::size_t scratch_bytes_{0};
   void* d_batch_scratch_{nullptr};
   std::size_t batch_scratch_bytes_{0};
-  std::uint32_t draft_head_rows_{0};
-  std::uint32_t draft_tail_rows_{0};
-  std::uint32_t draft_tail_base_{0};
 };
 
 struct QwenDFlashGpuDraftConfig {
@@ -421,16 +353,6 @@ public:
   [[nodiscard]] bool AppendTargetContext(
       const speculative::DraftTargetContext& context,
       std::uint32_t position) override;
-  /// True when the chunk at `position` ends before the final attention window
-  /// of its prefill, so its features need not be injected.
-  [[nodiscard]] bool CanSkipTargetContext(
-      const speculative::DraftTargetContext& context,
-      std::uint32_t position) const {
-    return context.final_position != 0 &&
-           position + context.prompt_tokens.size() +
-                   executor_->ContextWindowRows() <=
-               context.final_position;
-  }
 
   void UpdateTargetHidden(std::span<const float> hidden) override;
 
@@ -462,21 +384,25 @@ public:
 
   void Reset() noexcept override;
   void BeginRequest() noexcept override {
-    controller_.Reset();
-    lookup_.BeginRequest();
-    ResetCopyWidth();
+    try {
+      CheckContinuation();
+      controller_.Reset();
+      lookup_.BeginRequest();
+      ResetCopyWidth();
+    } catch (...) {
+      if (continuation_hooks_)
+        continuation_hooks_->WriteFailed();
+    }
   }
   /// The most recent verification has not yet injected these target rows.
   /// Discard them when the target returns to its saved verification frontier.
-  void DiscardPendingTargetContext(std::uint32_t position) override;
+  void DiscardPendingTargetContext(std::uint32_t position);
 
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const noexcept {
     return executor_->GetMemoryUsage();
   }
-  [[nodiscard]] std::pair<std::size_t, std::size_t> RequestMemoryBytes()
-      const override {
-    const auto usage = executor_->GetMemoryUsage();
-    return {usage.request_state_bytes, usage.temporary_scratch_bytes};
+  [[nodiscard]] std::uint32_t GetInjectedContextLength() const noexcept {
+    return executor_->GetInjectedContextLength();
   }
   /// Neural drafts that scored the draft vocabulary (draft_vocab.hpp).
   [[nodiscard]] std::uint64_t DraftSubsetBlocks() const noexcept {
@@ -491,6 +417,12 @@ private:
   [[nodiscard]] bool UseDraftSubset(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       bool allowed);
+  friend class models::qwen::ContinuationAdapter;
+  void CheckContinuation() const {
+    if (continuation_hooks_)
+      continuation_hooks_->BeforeExecution();
+  }
+  models::qwen::ContinuationHooks* continuation_hooks_{};
   [[nodiscard]] std::uint32_t PendingFeatureCount(std::uint32_t position) const;
   QwenDFlashGpuDraftBackend(std::unique_ptr<QwenDFlashGpuExecutor> executor,
                             QwenDFlashGpuDraftConfig config);
@@ -506,6 +438,12 @@ private:
   [[nodiscard]] std::optional<speculative::DraftProposal> TryLookup(
       std::span<const tokenization::TokenId> tokens, std::uint32_t position,
       std::uint32_t limit, bool sampled, std::uint32_t cap);
+  [[nodiscard]] std::optional<speculative::DraftProposal> TryGrammarDraft(
+      std::uint32_t position, std::uint32_t limit, bool sampled,
+      const sampling::SamplerState* sampler, std::size_t minimum);
+  void FitGreedyGrammarDraft(speculative::DraftProposal& proposal,
+                             std::uint32_t limit,
+                             const sampling::SamplerState* sampler);
   [[nodiscard]] std::uint32_t OrdinaryRows() const noexcept {
     return config_.max_draft_tokens + 1;
   }
@@ -528,6 +466,7 @@ private:
   speculative::PromptLookup<tokenization::TokenId> lookup_;
   std::size_t lookup_start_{0};
   bool lookup_proposal_{false};
+  bool grammar_proposal_{false};
   /// The pending copy may verify wider than an ordinary block.
   bool lookup_wide_{false};
   /// Rows (anchor included) the next wide-eligible copy may verify; 0 means

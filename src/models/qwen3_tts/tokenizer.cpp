@@ -10,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <gufo/ext/families/qwen/control_tokens/control_tokens.hpp>
+#include <gufo/ext/json.hpp>
 #include <limits>
 #include <optional>
 #include <sstream>
@@ -17,9 +19,6 @@
 #include <string>
 #include <utility>
 #include <vector>
-
-#include "src/core/json.hpp"
-#include "src/models/qwen/control_tokens.hpp"
 
 namespace gufo::models::qwen3_tts {
 namespace {

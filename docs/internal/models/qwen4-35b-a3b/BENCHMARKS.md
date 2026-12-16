@@ -1,0 +1,288 @@
+# Qwen4 35B-A3B benchmarks
+
+As of December 7, 2026 (Gufo columns; llama.cpp as of December 4).
+
+`gufo bench -p 2048 -n 128 -r 2` (release build, PR #1712 on `9dd5a068`) against
+`llama-bench -fa 1` at llama.cpp `59b71652`, ROCm 10.1, Strix Halo 128 GB.
+
+| Depth | Gufo pp | llama.cpp pp | Gufo tg | llama.cpp tg |
+| ---: | ---: | ---: | ---: | ---: |
+| 0 | 3638 | 1282 | 60.3 | 42.5 |
+| 8,192 | 3510 | 1119 | 57.8 | 40.0 |
+| 32,768 | 3302 | 752 | 57.5 | 35.4 |
+
+An AR decode step reads about 3.14 GB of weights, 189 GB/s at 60.3 tok/s.
+
+MTP over the same bench text (`-p 2048 -n 128 -r 3`): the model file's own
+Q5_K MTP block (re-encoded as Q8_0 at upload) 82.1 tok/s with 56 of 100
+drafts accepted; the separate Q8_0 sidecar 75.9 tok/s, 47 of 93.
+
+On December 7, 2026, PR #1712 against main `9dd5a068` (two alternating
+pairs): tg128 59.16 → 60.34 (depth 0), 56.63 → 57.76 (8,192), 56.40 → 57.48
+(32,768); pp2048 3615 → 3638, flat at depth. Flash-Next Q4: identical greedy
+output (AR and MTP), tg 31.99 → 32.04, pp2048 1954 → 1954, MTP 69.9 → 70.1.
+
+On December 6, 2026 (release build of this round against main 616aafff9 on
+the same host): AR tg128 59.05 → 60.01 (depth 0), 56.53 → 57.39 (8,192),
+56.25 → 57.15 (32,768); pp2048 3617 → 3633. The built-in MTP block on the
+bench text: 82.9 → 86.7 tok/s (56 of 100 → 60 of 103 drafts accepted; the
+Q6_K experts change the text). Served greedy MTP over the 11 prompts of
+`docs/internal/models/qwen3.8-27b/artifacts/speculative-corpus.json`
+(256 tokens, one session): geometric mean 93.7 → 94.5 tok/s.
+
+## Batched decode series, December 13, 2026
+
+UD-Q4_K_XL with the built-in MTP head and the Q8_0 MTP file (`--sessions 8 --context 262144`), gfx1151 at
+the 120 W limit, main `3a21d3c3` against main with this series (the batched-decode PRs through the WMMA
+head). Greedy, 512 tokens per user over 3K-token prompts, legs main, series, series, main, main, series;
+aggregate decode tok/s, median and range of the legs that held at least 117 W (main's third leg drew
+116.5 W and 114.9 W on its rerun, so main has two):
+
+| Users | main | series | Change (median) | Change (range) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 136.6 (131.2–141.9) | 146.9 (145.7–148.5) | +7.6 % | +2.7 to +13.2 % |
+| 4 | 120.5 (120.4–120.7) | 129.9 (129.7–132.0) | +7.8 % | +7.5 to +9.6 % |
+| 8 | 137.8 (136.8–138.7) | 152.1 (152.0–153.4) | +10.4 % | +9.6 to +12.1 % |
+
+A 43K-token prompt prefills at 2,908 tok/s on main and 2,912 with the series. The series runs at a lower
+shader clock under the same power (2,339–2,362 against 2,445–2,467 MHz at 118 W). One-rep legs of a single
+PR move within about ±3 % of each other. Flash-Next UD-Q4_K_XL with the shared Q8_0 MTP head at 2 sessions
+× 40960, greedy, three legs each: one user 50.0 → 55.5 tok/s, two users 55.2 → 57.7 (+4.6 %); identical
+output.
+
+## UD-Q8_K_XL
+
+As of December 6, 2026: `gufo bench -p 2048 -n 128 -d 0,8192,32768 -r 2`
+(release build) against `llama-bench -fa 1` at llama.cpp `59b71652` on the
+same file. MTP uses the model file's own head (`--mtp-model` set to the
+first shard).
+
+| Depth | Gufo pp | llama.cpp pp | Gufo tg | llama.cpp tg | Gufo MTP tg |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | 2806 | 1135 | 34.7 | 27.4 | 42.7 |
+| 8,192 | 2816 | 1013 | 34.0 | 26.4 | 120.1 |
+| 32,768 | 2689 | 705 | 33.9 | 24.3 | 125.9 |
+
+`main` at `b06368af` on the same file: pp 1543 / 1554 / 1514, tg 29.6 /
+29.1 / 29.1; it cannot load the BF16 MTP block. With MTP the prompt runs
+the draft block too (pp 2508 / 2494 / 2385). An AR step reads about 4.3 GB
+of weights; the BF16 projections are 2.4 GB of it.
+
+Qwen4 Q4 and Flash-Next Q4 (`-p 2048 -n 128 -r 2`, two alternating runs,
+main `b06368af` against this change): identical greedy output hashes for Q4
+AR, Q4 MTP and Flash-Next; Q4 pp 3582/3584 → 3577/3569, tg 58.0/59.2 →
+59.2/59.2; Flash-Next pp 1529 (stalled arm)/1909 → 1917/1908, tg 31.9/31.9
+→ 31.9/31.9.
+
+## Updated MTP head and DFlash2 GGUF
+
+As of December 7, 2026: release build of the change that installs the
+DFlash2 GGUF from `gufo-org/Qwen4-35B-A3B-DFlash2-GGUF` (`66d7eb47`) and
+Unsloth revision `400b9113` (Qwen's December 7 MTP update; shard 1 of each
+quant and the separate MTP files changed). UD-Q4_K_XL, the harness of the
+next section (21 prompts of 384 tokens at 1-8 users, then one user at
+depth, then four users at 32K; `--sessions 8 --context 73728`, greedy,
+thinking off). Servers alternated old built-in MTP (`85a51187`), new
+built-in MTP, new separate `mtp-Qwen4-35B-A3B-Q8_0.gguf`, DFlash2, then the
+reverse; the two rounds of each mode agree within 1.5 %. All 31 outputs are
+the same text in all four modes.
+
+| Users | MTP, old head | MTP, new built-in | MTP, new Q8_0 file | DFlash2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 103.4 | 124.6 | 124.0 | 134.6 |
+| 2 | 135.5 | 156.8 | 156.0 | 171.3 |
+| 4 | 167.1 | 188.9 | 187.3 | 206.8 |
+| 8 | 203.5 | 219.6 | 217.5 | 241.9 |
+
+Tokens per step at one user: old MTP 2.70, new built-in 4.04, new file
+4.12, DFlash2 4.46.
+
+| Depth (prompt tokens) | Question | MTP, old | MTP, new built-in | MTP, new file | DFlash2 |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 7,957 | code | 101.5 | 134.1 | 133.1 | 141.0 |
+| 7,952 | summary | 99.3 | 120.0 | 122.9 | 114.6 |
+| 30,133 | code | 103.7 | 135.5 | 139.0 | 144.3 |
+| 30,128 | summary | 102.6 | 122.7 | 121.3 | 107.9 |
+| 56,033 | code | 103.3 | 146.0 | 143.1 | 149.2 |
+| 56,028 | summary | 100.8 | 123.0 | 122.1 | 104.6 |
+
+Four users at 32K, aggregate: old MTP 145.7, new built-in 159.7, new file
+160.1, DFlash2 154.9. The new head gains 8-21 % over the old at 1-8 users
+and 21-41 % at depth; DFlash2 stays
+ahead on short prompts (+8-10 %) and code at depth (+2-7 %), and the new MTP
+now leads summaries at depth (+5-18 %) and four users at 32K (+3 %). The
+GGUF drafter is byte-identical to what the removed startup quantization
+produced from RadixArk's checkpoint, so DFlash2 matches the previous
+section's numbers (C1 134.6 both).
+
+## DFlash2 against MTP: users and depth
+
+As of December 7, 2026: release build of the DFlash2 branch, UD-Q4_K_XL,
+RadixArk's checkpoint loaded with `--dflash-model` (quantized at startup),
+MTP from the built-in head; `--sessions 8 --context 73728`, HTTP, greedy
+(temperature 0, presence penalty 0), thinking off. Servers alternated MTP,
+DFlash2, DFlash2, MTP; the two rounds of a mode agree within 1.5 %. Every
+output is the same text in both modes, every round and every user count.
+
+21 prompts (two each of code, JSON, repetitive output, math and SQL, and
+the 27B speculative corpus), 384 tokens, sent by 1-8 clients; aggregate
+tokens/s over wall time:
+
+| Users | MTP | DFlash2 | Gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 98.7 | 129.1 | +31 % |
+| 2 | 130.7 | 163.3 | +25 % |
+| 4 | 158.5 | 191.9 | +21 % |
+| 8 | 184.9 | 219.9 | +19 % |
+
+Context depth (the repository's documentation as the prompt, a question
+after it, 256 tokens; decode tokens/s):
+
+| Prompt tokens | Question | MTP | DFlash2 | Gain |
+| ---: | --- | ---: | ---: | ---: |
+| 7,957 | Python script | 100.1 | 144.3 | +44 % |
+| 7,952 | Summary | 97.8 | 134.2 | +37 % |
+| 30,133 | Python script | 97.9 | 140.8 | +44 % |
+| 30,128 | Summary | 96.0 | 105.5 | +10 % |
+| 56,033 | Python script | 101.5 | 144.3 | +42 % |
+| 56,028 | Summary | 93.0 | 102.7 | +10 % |
+
+Four users at 30K tokens (four questions, one document): 141.2 against 155.8
+tokens/s aggregate (+10 %).
+
+UD-Q8_K_XL, same runs (branch merged with the UD-Q8_K_XL support):
+
+| Users | MTP | DFlash2 | Gain |
+| ---: | ---: | ---: | ---: |
+| 1 | 59.0 | 77.0 | +31 % |
+| 2 | 79.7 | 91.8 | +15 % |
+| 4 | 89.5 | 101.8 | +14 % |
+| 8 | 99.4 | 114.1 | +15 % |
+
+| Prompt tokens | Question | MTP | DFlash2 | Gain |
+| ---: | --- | ---: | ---: | ---: |
+| 7,957 | Python script | 60.9 | 90.8 | +49 % |
+| 7,952 | Summary | 58.4 | 68.5 | +17 % |
+| 30,133 | Python script | 59.6 | 88.0 | +48 % |
+| 30,128 | Summary | 60.4 | 70.4 | +17 % |
+| 56,033 | Python script | 62.8 | 89.7 | +43 % |
+| 56,028 | Summary | 58.0 | 61.1 | +5 % |
+
+Four users at 30K tokens: 84.3 against 88.9 tokens/s aggregate (+5 %).
+
+## Text LoRA overhead (December 7, 2026)
+
+UD-Q4_K_XL on gfx1151 in the balanced power profile, engine API, each adapter
+at scale 1e-20 against no selection on fresh sessions: a 2,048-token prefill
+followed by 32 greedy tokens in AR and with the built-in MTP head. Seven
+alternating pairs, the first dropped; IDs and MTP acceptance (25/25) matched
+in every pair. Median paired changes (adapted targets run without decode
+graphs):
+
+| Adapter | Sites | Prefill | AR decode | MTP decode |
+| --- | --- | ---: | ---: | ---: |
+| UnderTides, rank 3 | 80 dense | +2.8% | +2.4% | +0.7% |
+| nchapman, rank 1 | 44 dense, 22 routed | +5.9% | +2.5% | +0.8% |
+| SC117 P3, rank 2 | 52 dense, 26 routed | +7.8% | +2.7% | +1.2% |
+| rockerBOO trial-217, rank 50 | 80 dense | +18.6% | +13.1% | +5.3% |
+
+Routed stacks cost mostly in prefill, where each one updates eight rows per
+token. At scale 1, measured for SC117 and trial-217 only, prefill and AR
+decode stayed within 0.2 points. MTP decode rose to +1.8% for SC117 (25/25
+drafts accepted) and +14.9% for trial-217, whose 24/24 against stock's 25/25
+costs one more verification cycle.
+
+## Split text LoRA decode (December 12, 2026)
+
+On gfx1151 in the balanced power profile, UD-Q4_K_XL release builds before and after the split decode change served the same two prompts in `gufo serve --sessions 1` with a 16,384-token context and speculation off. After a stock warm-up, each request skipped the prompt cache and generated 128 greedy tokens with top-5 logprobs. rockerBOO trial-217 ran at scale 1. To reproduce the comparison, use the split decode commit and its parent. These measurements predate slot-owned scratch and the revised F16 storage cutoff. Dense sites now reuse the same scratch address within a slot. Kernel signatures and launch shapes are unchanged. The table gives mean times and paired changes over two back-to-back comparisons, reversing build order in the second round. The returned choices matched byte for byte. All 8 measured requests recorded 0 ms of desktop GPU time.
+
+| Adapter | Prefill change, 1,917 / 2,120 tokens | Decode, 1,917 tokens (ms/token) | Decode, 2,120 tokens (ms/token) |
+| --- | ---: | ---: | ---: |
+| trial-217, rank 50 | 602.76 → 542.62 (-9.97%) | 674.29 → 610.87 (-9.41%) | -0.08% / -0.08% |
+
+With two simultaneous streams, one stock and one trial-217 at scale 1, the client measured 35.96 → 34.51 ms/token for stock and 34.95 → 33.47 for trial-217. Each stream generated 96 tokens on a two-session server. The interval from the first to the last text chunk divided by 95 includes waiting for the other selection. All 8 measured requests recorded 0 ms of desktop GPU time.
+
+## Tiled text LoRA prefill (December 12, 2026)
+
+On gfx1151 in the balanced power profile, UD-Q4_K_XL release builds before and after the dense tile change, both with the revised F16 storage cutoff, served the same two prompts in `gufo serve --sessions 1` with a 16,384-token context and speculation off. After a stock warm-up, each request skipped the prompt cache and generated 32 greedy tokens with top-5 logprobs. trial-217 ran at scale 1. All 160 trial-217 tensors now fit F16, so all 80 rank-50 dense pairs take the tile. Each pair ran back to back under one GPU lock, base first in rounds 1 and 3. The table gives mean times and the mean paired change over three rounds. In the refreshed run the maximum desktop GPU time per request was 0 ms (20 ms cutoff).
+
+| Adapter | Prefill, 1,917 tokens (ms) | Prefill, 2,120 tokens (ms) | Decode change, 1,917 / 2,120 tokens |
+| --- | ---: | ---: | ---: |
+| trial-217, rank 50 | 604.19 → 557.02 (−7.80%) | 678.51 → 626.43 (−7.68%) | −0.05% / +0.08% |
+
+With trial-217 at scale 1, all six pairs returned the same greedy tokens and text, with different logprobs. See [quality](QUALITY.md#tiled-text-lora-prefill-december-12-2026).
+
+## Indexed text LoRA prefill (December 12, 2026)
+
+On gfx1151 in the balanced power profile, UD-Q4_K_XL release builds of the dense and indexed tile builds served the same two prompts as the dense tile above. Each leg started a fresh one-session server with 16,384 tokens of context and speculation off. After a stock warm-up, each request skipped the prompt cache and generated 32 greedy tokens with top-5 logprobs. The table gives mean times and mean paired changes for two pairs per adapter in opposite order. The 16 measured requests recorded at most 3.28 ms of desktop GPU time each.
+
+| Adapter at scale 1 | Prefill, 1,917 tokens (ms) | Prefill, 2,120 tokens (ms) | Decode change, 1,917 / 2,120 tokens |
+| --- | ---: | ---: | ---: |
+| Synthetic, rank 16 | 596.78 → 554.50 (−7.09%) | 668.24 → 616.09 (−7.80%) | +0.01% / +0.06% |
+| SC117 P3, rank 2 | 563.94 → 562.39 (−0.28%) | 634.39 → 636.72 (+0.37%) | −0.12% / +0.02% |
+
+SC117 P3 has 26 expert down stacks and 52 dense targets. All four adapted replies matched byte for byte in the choices field, including logprobs. Trial-217 has no routed stacks. The synthetic adapter targets only SC117's 26 expert stacks, with F16 factors and alpha 16. In file order, draw FP32 standard normals from NumPy `default_rng(64)`, scale A by `1/sqrt(512)` and B by `0.02/sqrt(16)`, then round to F16. All four synthetic pairs matched in greedy text and tokens and differed in logprobs. See [quality](QUALITY.md#indexed-text-lora-prefill-december-12-2026).
+
+At the 512 → 2,048 expert down projection (256 experts), `low_rank_bench --indexed` on those trees measured mean hot times in ms for 16,384 slots of 1.981 → 1.986 at rank 4, 2.352 → 2.031 at rank 5, 3.580 → 1.925 at rank 16 and 20.700 → 2.263 at rank 64. Two pairs in opposite order used random expert IDs, F16 factors, FP32 input and output and a padded slot map built before timing. The model uses F16 input and output.
+
+## Text LoRA above rank 64 (December 12, 2026)
+
+On gfx1151 in the balanced power profile, a UD-Q4_K_XL release build with the 512-rank cap and revised storage cutoff registered two adapters without applying them. Each of two legs started a fresh one-session server with 16,384 tokens of context and speculation off, and sent each prompt stock and with each adapter at scale 1, back to back. The second leg reversed the order. Requests skipped the prompt cache and generated 32 greedy tokens. The table gives the mean of the two legs and the mean paired change against stock. Each leg began with an eight-token stock warm-up. Across the 12 timed requests and two warm-ups, desktop GPU time peaked at 0 ms per request (20 ms cutoff).
+
+| Adapter | Prefill, 1,917 tokens (ms) | Prefill, 2,120 tokens (ms) | Decode, ms/token |
+| --- | ---: | ---: | ---: |
+| Stock | 518.6 | 582.1 | 17.49 / 17.92 |
+| OS-Software Uncensored Heretic, rank 200 at 40 dense sites | 540.2 (+4.2%) | 603.1 (+3.6%) | +0.73 / +0.88 |
+| OS-Software Heretic v2 Japanese fix, ranks 200–265, rank-2 routed down, `output.weight` removed | 560.1 (+8.0%) | 629.4 (+8.1%) | +0.80 / +0.97 |
+
+Both files are F32. Under the [factor storage rule](../../../cli.md#text-models), 386 values in 65 Heretic tensors and 484 values in 65 Japanese fix tensors round to zero. All 80 and 98 tensors respectively are stored as F16, using 69,632,000 and 117,596,160 bytes. All 40 and 35 dense pairs take the tile. The Japanese fix’s 14 routed pairs keep the original kernel at rank 2.
+
+## Attention and GDN input adapters (December 12, 2026)
+
+On gfx1151 with ROCm 10.1 and the balanced power profile, two fresh release servers per mode ran the same requests in opposite orders. Each had one session, context 16,384 and four adapters registered with `--lora-init-without-apply`. After a seven-token stock prompt and eight output tokens, requests used stock or a single adapter at scale 1. Raw completions used C++ source followed by a partial Python merge function, greedy sampling, top-5 logprobs and ignored EOS. Prompt lookup was off, with zero reused tokens and snapshot capture enabled.
+
+The three prompt-length columns give AR prefill time at the indicated prompt lengths, with 64, two and two generated tokens respectively. Decode uses the 512-token prompt and 64 generated tokens per leg. Times are means of the two legs. Changes in parentheses are paired against stock within each process, then averaged. Acceptance pools accepted and proposed tokens. The rank-1, 32 and 96 files are synthetic F16 pairs on every new input site with alpha equal to rank. Zero B forces the adapted routes at rank 1, so it includes the low-rank launches and eager decode. The two nonzero synthetic files and the stripped adapter can change the continuation and the acceptance rate.
+
+On Qwen4 the runs used built-in MTP and the gufo-org Q4_K_M DFlash2 drafter. The stripped file omits 80 shared-expert gate and up pairs from `Andrew-Cocchi/Elia-Qwen4-35B-A3B-GGUF`'s Decision LoRA. The remaining 140 pairs cover 60 inputs and 80 outputs. The 30 fused `attn_qkv_gate` pairs are rank 192 and the rest are rank 96. The synthetic rank-96 file uses rank 96 even for the fused pairs.
+
+### Qwen4 35B-A3B UD-Q4_K_XL
+
+| Adapter | 512 tokens (ms) | 2,048 tokens (ms) | 4,096 tokens (ms) | AR (ms/token) | MTP (ms/token) | MTP accepted | DFlash2 (ms/token) | DFlash2 accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 211.9 | 605.8 | 1175.4 | 17.28 | 9.77 | 82/96 (85.4%) | 6.97 | 100/104 (96.2%) |
+| Zero B, rank 1 | 222.4 (+4.9%) | 666.2 (+10.0%) | 1293.6 (+10.1%) | 17.92 (+0.64) | 9.97 (+0.20) | 82/96 (85.4%) | 7.10 (+0.14) | 100/102 (98.0%) |
+| Rank 32 | 217.9 (+2.8%) | 680.8 (+12.4%) | 1317.9 (+12.1%) | 18.06 (+0.78) | 10.29 (+0.52) | 80/98 (81.6%) | 6.92 (−0.05) | 102/104 (98.1%) |
+| Rank 96 | 221.0 (+4.3%) | 689.3 (+13.8%) | 1337.6 (+13.8%) | 18.40 (+1.12) | 10.71 (+0.94) | 78/94 (83.0%) | 6.98 (+0.02) | 104/114 (91.2%) |
+| Elia Decision stripped | 234.1 (+10.5%) | 727.2 (+20.1%) | 1419.5 (+20.8%) | 19.49 (+2.21) | 10.70 (+0.93) | 82/94 (87.2%) | 6.96 (−0.01) | 106/108 (98.1%) |
+
+### Qwen4 35B-A3B UD-Q8_K_XL
+
+| Adapter | 512 tokens (ms) | 2,048 tokens (ms) | 4,096 tokens (ms) | AR (ms/token) | MTP (ms/token) | MTP accepted | DFlash2 (ms/token) | DFlash2 accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 327.6 | 731.4 | 1380.8 | 25.79 | 14.41 | 80/94 (85.1%) | 9.16 | 102/104 (98.1%) |
+| Zero B, rank 1 | 427.8 (+30.6%) | 777.8 (+6.4%) | 1447.6 (+4.8%) | 26.07 (+0.28) | 14.54 (+0.13) | 80/94 (85.1%) | 9.36 (+0.20) | 102/104 (98.1%) |
+| Rank 32 | 422.3 (+28.9%) | 792.1 (+8.3%) | 1470.2 (+6.5%) | 26.22 (+0.43) | 14.90 (+0.50) | 80/102 (78.4%) | 9.36 (+0.20) | 102/102 (100.0%) |
+| Rank 96 | 427.9 (+30.6%) | 801.7 (+9.6%) | 1489.1 (+7.8%) | 26.53 (+0.74) | 14.92 (+0.52) | 80/96 (83.3%) | 9.24 (+0.08) | 104/106 (98.1%) |
+| Elia Decision stripped | 432.6 (+32.0%) | 840.9 (+15.0%) | 1575.5 (+14.1%) | 27.77 (+1.98) | 15.81 (+1.41) | 78/88 (88.6%) | 9.91 (+0.76) | 102/104 (98.1%) |
+
+On Q4, stripped Elia added 20.8% at 4,096 tokens and 2.21 ms/token in AR. DFlash2 accepted 106 of 108 proposals, with paired time changes of −0.05 and +0.03 ms/token. On Q8, the largest prefill cost was at 512 tokens, where zero B already added 30.6% and Elia added 32.0%. At 4,096 tokens these fell to 4.8% and 14.1%. Two legs on a single continuation give little information about acceptance on other prompts.
+
+On both bases stock and zero B returned byte-identical choices including top-5 logprobs at every length. At 512 tokens AR, MTP and DFlash2 also agreed byte for byte for each selection. On Q8 all three nonzero files changed the top-5 logprobs while preserving the greedy tokens on that prompt.
+
+## Shared-expert gate and up adapters (December 12, 2026)
+
+On gfx1151 with ROCm 10.1 and the balanced power profile, two fresh release servers per mode ran the same requests in opposite orders, with the AR prompt lengths reversed as well. Each had one session, context 16,384 and every file of the table registered with `--lora-init-without-apply`. After a seven-token stock prompt and eight output tokens, requests used stock or a single adapter at scale 1. Raw completions used C++ source followed by a partial Python merge function, greedy sampling, top-5 logprobs and ignored EOS. Prompt lookup was disabled with `cache_prompt: false` and snapshot capture stayed enabled; every response reported zero reused tokens.
+
+The three prompt-length columns give AR prefill time, with 64, two and two generated tokens respectively. Decode uses the 512-token prompt and 64 generated tokens per leg. Times are means of the two legs. Changes in parentheses are paired against stock within each process, then averaged. Acceptance pools accepted and proposed tokens over both legs. A stripped file is the original without its shared-expert gate and up pairs; its other tensors and alpha are byte-identical to the original. The stripped Elia file is the one measured for the [input sites](#attention-and-gdn-input-adapters-december-12-2026). The stripped AntiSlop file is new here. A layer with a gate or up update runs its shared projections, updates and SwiGLU separately in decode and verification. These figures are paired adapter costs on one prompt; they do not qualify stock speed or speculative acceptance for output-only adapters.
+
+The runs used built-in MTP and the gufo-org Q4_K_M DFlash2 drafter on UD-Q4_K_XL. `Andrew-Cocchi/Elia-Qwen4-35B-A3B-GGUF`'s Decision LoRA has 220 F16 pairs; the whole file adds 80 rank-96 shared gate and up pairs on all 40 layers to the 140 of the stripped one. `Sypher760/Qwen4-35B-A3B-AntiSlop-LoRA` (v2 file) has 84 rank-32 F32 pairs with alpha 64 on 28 layers; the stripped file keeps only its 28 shared down pairs.
+
+| Adapter | 512 tokens (ms) | 2,048 tokens (ms) | 4,096 tokens (ms) | AR (ms/token) | MTP (ms/token) | MTP accepted | DFlash2 (ms/token) | DFlash2 accepted |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stock | 208.5 | 588.1 | 1152.0 | 17.30 | 9.76 | 82/96 (85.4%) | 6.98 | 100/104 (96.2%) |
+| Elia Decision stripped | 230.6 (+10.6%) | 711.1 (+20.9%) | 1388.2 (+20.5%) | 19.39 (+2.09) | 10.69 (+0.93) | 82/94 (87.2%) | 6.95 (−0.04) | 106/108 (98.1%) |
+| Elia Decision whole | 231.8 (+11.2%) | 729.6 (+24.1%) | 1432.8 (+24.4%) | 20.25 (+2.95) | 10.92 (+1.16) | 82/92 (89.1%) | 7.15 (+0.16) | 106/108 (98.1%) |
+| AntiSlop stripped | 206.4 (−1.0%) | 590.6 (+0.4%) | 1158.8 (+0.6%) | 17.49 (+0.19) | 9.81 (+0.05) | 82/96 (85.4%) | 7.02 (+0.04) | 100/102 (98.0%) |
+| AntiSlop whole | 208.4 (−0.1%) | 598.3 (+1.7%) | 1180.9 (+2.5%) | 17.93 (+0.62) | 9.74 (−0.02) | 82/90 (91.1%) | 7.09 (+0.11) | 100/102 (98.0%) |
+
+Paired in each leg, whole minus stripped Elia was +3.3% and +3.1% of prefill at 4,096 tokens, +0.84 and +0.87 ms/token in AR, +0.23 in MTP in both legs and +0.23 and +0.17 in DFlash2. For AntiSlop it was +2.1% and +1.7%, +0.38 and +0.49, −0.10 and −0.03, and +0.05 and +0.09. Each selection returned the same choices, top-5 logprobs included, in both legs and all three modes. AntiSlop kept stock's greedy tokens on this prompt and changed the top-5 logprobs.

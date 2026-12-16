@@ -16,11 +16,13 @@
 
 #include "src/models/minimax_h3/prompt_encoder.hpp"
 #include "src/models/minimax_h3/prompt_encoder_ops.hip.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 #include "src/models/minimax_h3/tokenizer.hpp"
+#include "src/platform/crypto/sha256.hpp"
+#include "src/runtime/hip/arch.hpp"
 
 namespace {
 
+using gufo::crypto::Sha256FileHex;
 using gufo::minimax_h3::CancellationToken;
 using gufo::minimax_h3::EncodePromptLayer50;
 using gufo::minimax_h3::ModelInventory;
@@ -28,7 +30,6 @@ using gufo::minimax_h3::PromptEmbedding;
 using gufo::minimax_h3::PromptEncoderLiveRegisteredHostBytes;
 using gufo::minimax_h3::PromptEncoderOptions;
 using gufo::minimax_h3::PromptEncoderTelemetry;
-using gufo::minimax_h3::Sha256File;
 using gufo::minimax_h3::Tokenizer;
 namespace h3ops = gufo::minimax_h3::ops;
 
@@ -115,6 +116,9 @@ void CheckElementwiseKernels() {
     CHECK(d_left && d_right && d_output);
     CHECK(d_left.CopyFrom(left));
     CHECK(d_right.CopyFrom(right));
+    // CopyFrom uploads on the legacy NULL stream, which does not order
+    // with launches on this non-blocking stream; drain before launching.
+    CHECK(hipDeviceSynchronize() == hipSuccess);
     h3ops::LaunchAdd(d_left.get(), d_right.get(), d_output.get(), left.size(),
                      stream);
     CHECK(hipStreamSynchronize(stream) == hipSuccess);
@@ -133,6 +137,8 @@ void CheckElementwiseKernels() {
     DeviceArray<std::uint16_t> d_output(gate.size());
     CHECK(d_gate.CopyFrom(gate));
     CHECK(d_up.CopyFrom(up));
+    // Same ordering edge as the Add case above.
+    CHECK(hipDeviceSynchronize() == hipSuccess);
     h3ops::LaunchSwiGlu(d_gate.get(), d_up.get(), d_output.get(), gate.size(),
                         stream);
     CHECK(hipStreamSynchronize(stream) == hipSuccess);
@@ -265,8 +271,8 @@ bool CheckAnalytic() {
   hipDeviceProp_t properties{};
   if (hipGetDevice(&device) != hipSuccess ||
       hipGetDeviceProperties(&properties, device) != hipSuccess ||
-      !std::string_view(properties.gcnArchName).starts_with("gfx1151")) {
-    std::cout << "SKIP: gfx1151 is unavailable\n";
+      !gufo::hip::IsRdna35(properties.gcnArchName)) {
+    std::cout << "SKIP: RDNA 3.5 GPU is unavailable\n";
     return false;
   }
   CheckElementwiseKernels();
@@ -386,7 +392,7 @@ int CheckReal() {
     if (const char* expected_hash =
             std::getenv("GUFO_H3_PROMPT_GOLDEN_SHA256");
         expected_hash != nullptr && *expected_hash != '\0') {
-      CHECK(Sha256File(golden_path) == expected_hash);
+      CHECK(Sha256FileHex(golden_path) == expected_hash);
     }
     std::ifstream input(golden_path, std::ios::binary);
     std::vector<std::uint16_t> expected(output.values.size());

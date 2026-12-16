@@ -3,21 +3,16 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
+#include <gufo/ext/experimental/hip_utils.hpp>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
 
-#include "src/core/hip/hip_utils.hpp"
-#include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/families/qwen/hip_common/attention_policy.hpp"
+#include "src/families/qwen/kernels/ops.hpp"
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/hip/detail/decode_step.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/iu4_weights.hpp"
-#include "src/models/qwen/hip/kernels/verify_gemm_27b.hpp"
-#include "src/models/qwen/hip/ops.hpp"
-#include "src/models/qwen/hip/ops/iu4.hpp"
-#include "src/models/qwen/hip/ops/moe.hpp"
-#include "src/models/qwen/hip/ops/moe_vec.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -55,93 +50,12 @@ void LaunchProjection(const models::QwenTensorRef& weight, const float* input,
   }
 }
 
-// Rotated-int4 projections for the multi-row decode paths (GUFO_IU4_DECODE=1):
-// rows are rotated into fp32 by the producers and multiplied by the GEMV over
-// the prefill tile layout. Scratch is the prefill activation buffer, idle here.
-struct Iu4Ctx {
-  const Iu4Weights* w{nullptr};
-  float* x{nullptr};
-  void* x16{nullptr};
-  // The fp16 copy of x for the matrix-core GEMV is current.
-  mutable bool x16_ready{false};
-};
-
-constexpr std::size_t kIu4MaxRows = 64;
-constexpr std::size_t kIu4MaxK = 17408;
-
-Iu4Ctx MakeIu4CtxImpl(const QwenGpuModel& model,
-                      const core::ModelConfig& config,
-                      const QwenGpuArena& arena) {
-  Iu4Ctx ctx;
-  const Iu4Weights* weights = model.Iu4();
-  const char* v = std::getenv("GUFO_IU4_DECODE");
-  const bool dropped = model.ProjectionsDropped();
-  if (weights == nullptr || ((v == nullptr || v[0] != '1') && !dropped) ||
-      config.IsMoe() || config.num_layers != 64 ||
-      weights->layers() != config.num_layers || arena.d_scratch_bf16 == nullptr)
-    return ctx;
-  constexpr std::size_t x_bytes = kIu4MaxRows * kIu4MaxK * sizeof(float);
-  constexpr std::size_t x16_bytes = 16 * kIu4MaxK * sizeof(std::uint16_t);
-  if (arena.GetMaxBatch() * kIu4MaxK * 2 < x_bytes + x16_bytes)
-    return ctx;
-  ctx.w = weights;
-  ctx.x = static_cast<float*>(arena.d_scratch_bf16);
-  ctx.x16 = static_cast<std::uint8_t*>(arena.d_scratch_bf16) + x_bytes;
-  return ctx;
-}
-
-Iu4Ctx MakeIu4Ctx(const QwenGpuModel& model, const core::ModelConfig& config,
-                  const QwenGpuArena& arena) {
-  const Iu4Ctx ctx = MakeIu4CtxImpl(model, config, arena);
-  if (model.ProjectionsDropped() && ctx.w == nullptr)
-    throw std::runtime_error(
-        "the GGUF projections are not loaded and the int4 batched decode path "
-        "cannot run");
-  return ctx;
-}
-
-void Iu4PrepareX16(const Iu4Ctx& c, std::size_t rows, std::size_t k,
-                   hipStream_t stream) {
-  c.x16_ready = rows > 4 && rows <= 16;
-  if (c.x16_ready)
-    LaunchIu4PrepareX16(c.x, c.x16, rows, k, stream);
-}
-
-void Iu4Rotate(const Iu4Ctx& c, const float* in, const float* awq,
-               std::size_t k, bool remap, std::size_t rows,
-               hipStream_t stream) {
-  LaunchIu4Quantize(in, awq, c.w->signs(), remap, rows, rows, k, nullptr,
-                    nullptr, stream, c.x);
-  Iu4PrepareX16(c, rows, k, stream);
-}
-
-void Iu4Proj(const Iu4Ctx& c, const Iu4Projection& p, float* out,
-             std::size_t rows, hipStream_t stream) {
-  LaunchIu4Gemv(p.tiles, p.scales, c.x, out, false, p.padded_rows, p.rows,
-                p.cols, stream, rows, c.x16, c.x16_ready);
-}
-
-void Iu4Ffn(const Iu4Ctx& c, std::uint32_t layer,
-            const QwenGpuScratchView& scratch, std::size_t rows,
-            hipStream_t stream) {
-  const auto& gate = c.w->Find(layer, Iu4Role::kFfnGate);
-  const auto& down = c.w->Find(layer, Iu4Role::kFfnDown);
-  Iu4Rotate(c, scratch.decode.normed.data(), gate.awq, gate.cols, false, rows,
-            stream);
-  Iu4Proj(c, gate, scratch.ffn.gate.data(), rows, stream);
-  Iu4Proj(c, c.w->Find(layer, Iu4Role::kFfnUp), scratch.ffn.up.data(), rows,
-          stream);
-  LaunchIu4SwiGluQuantize(scratch.ffn.gate.data(), scratch.ffn.up.data(),
-                          nullptr, nullptr, 0, down.awq, c.w->signs(), rows,
-                          rows, down.cols, nullptr, nullptr, stream, c.x);
-  Iu4PrepareX16(c, rows, down.cols, stream);
-  Iu4Proj(c, down, scratch.ffn.out.data(), rows, stream);
-}
-
 void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                          const QwenGpuScratchView& scratch,
                          std::size_t batch_size, std::size_t intermediate_size,
-                         std::size_t hidden_size, hipStream_t stream) {
+                         std::size_t hidden_size, const DeviceLoraPlan* lora,
+                         std::uint32_t layer_index, hipStream_t stream) {
+  const bool adapted = lora && HasFfnInputs(*lora, layer_index);
   const auto& gate = layer.ffn_gate;
   const auto& up = layer.ffn_up;
   const bool packed_format = gate.type == core::GgmlType::kQ4_K ||
@@ -149,8 +63,8 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                              gate.type == core::GgmlType::kQ6_K ||
                              gate.type == core::GgmlType::kIQ4_XS ||
                              gate.type == core::GgmlType::kQ8_0;
-  if (batch_size >= 2 && intermediate_size == 17408 && hidden_size == 5120 &&
-      packed_format && gate.type == up.type &&
+  if (!adapted && batch_size >= 2 && intermediate_size == 17408 &&
+      hidden_size == 5120 && packed_format && gate.type == up.type &&
       gate.num_elements == intermediate_size * hidden_size &&
       up.num_elements == gate.num_elements) {
     const std::size_t matrix_bytes = gate.EncodedSizeBytes();
@@ -181,67 +95,14 @@ void LaunchFfnActivation(const models::QwenLayerWeights& layer,
                    batch_size, intermediate_size, hidden_size, stream);
   LaunchProjection(up, scratch.decode.normed.data(), scratch.ffn.up.data(),
                    batch_size, intermediate_size, hidden_size, stream);
+  if (adapted)
+    AddInputs(*lora, layer_index, scratch.decode.normed.data(), batch_size,
+              {{kLoraFfnGate, scratch.ffn.gate.data()},
+               {kLoraFfnUp, scratch.ffn.up.data()}},
+              stream);
   LaunchBatchedSwiGLUActivation(scratch.ffn.gate.data(), scratch.ffn.up.data(),
                                 scratch.ffn.activation.data(), nullptr,
                                 batch_size * intermediate_size, stream);
-}
-
-// qwen35moe feed-forward for `rows` independent token rows: batched router,
-// device top-k, the expert vector kernels in chunks of eight rows, the shared
-// expert through the exact shared projections, and one combine pass.
-void LaunchMoeFfnRows(const models::QwenLayerWeights& layer,
-                      const core::ModelConfig& config, QwenGpuArena& arena,
-                      const float* x, float* out, std::size_t rows) {
-  constexpr std::size_t kChunkRows = 8;
-  const auto& s = arena.moe;
-  const int experts = static_cast<int>(config.num_experts);
-  const int used = static_cast<int>(config.num_experts_used);
-  const int ff = static_cast<int>(config.expert_ff);
-  const int hidden = static_cast<int>(config.hidden_size);
-  const std::size_t shared_ff = config.shared_expert_ff;
-  hipStream_t stream = arena.stream;
-  // The same GEMV kernel as single-token decode, so a row routes exactly as it
-  // would alone.
-  for (std::size_t row = 0; row < rows; ++row) {
-    const float* row_x = x + (row * hidden);
-    LaunchMoeRouterLogits(layer.ffn_gate_inp.data, layer.ffn_gate_inp.type,
-                          layer.ffn_gate_inp_shexp.data,
-                          layer.ffn_gate_inp_shexp.type, row_x,
-                          s.router_logits + (row * experts),
-                          s.shared_logit + row, experts, hidden, stream);
-  }
-  LaunchMoeRouterTopK(s.router_logits, s.shared_logit, s.ids, s.weights,
-                      s.shared_weight, static_cast<std::uint32_t>(experts),
-                      static_cast<std::uint32_t>(used),
-                      static_cast<std::uint32_t>(rows), stream);
-  for (std::size_t first = 0; first < rows; first += kChunkRows) {
-    const int n = static_cast<int>(std::min(kChunkRows, rows - first));
-    const float* chunk_x = x + (first * hidden);
-    const std::int32_t* chunk_ids = s.ids + (first * used);
-    float* chunk_act = s.act + (first * used * ff);
-    if (qfn_mmq_moe_gated_vec(static_cast<int>(layer.ffn_gate_exps.type),
-                              layer.ffn_gate_exps.data, layer.ffn_up_exps.data,
-                              chunk_x, chunk_ids, chunk_act, ff, hidden, n,
-                              experts, used, stream) != 0 ||
-        qfn_mmq_moe_vec(static_cast<int>(layer.ffn_down_exps.type),
-                        layer.ffn_down_exps.data, chunk_act, chunk_ids,
-                        s.down_out + (first * used * hidden), hidden, ff,
-                        n * used, experts, 1, stream, nullptr, nullptr) != 0) {
-      throw std::runtime_error("qwen35moe expert projection failed");
-    }
-  }
-  LaunchProjection(layer.ffn_gate_shexp, x, s.shared_gate, rows, shared_ff,
-                   hidden, stream);
-  LaunchProjection(layer.ffn_up_shexp, x, s.shared_up, rows, shared_ff, hidden,
-                   stream);
-  LaunchBatchedSwiGLUActivation(s.shared_gate, s.shared_up, s.shared_act,
-                                nullptr, rows * shared_ff, stream);
-  LaunchProjection(layer.ffn_down_shexp, s.shared_act, s.shared_out, rows,
-                   hidden, shared_ff, stream);
-  LaunchMoeCombine(out, s.down_out, s.weights, s.shared_out, s.shared_weight,
-                   static_cast<std::uint32_t>(used),
-                   static_cast<std::uint32_t>(hidden),
-                   static_cast<std::uint32_t>(rows), stream);
 }
 
 struct SsmControls {
@@ -250,21 +111,18 @@ struct SsmControls {
   std::size_t row_stride;
 };
 
+// `lora` is the adapted plan, if any. An alpha or beta update keeps both
+// controls in their own contiguous rows.
 SsmControls LaunchSsmControls(
     const models::QwenLayerWeights& layer, const QwenGpuScratchView& scratch,
     std::size_t batch_size, std::size_t time_step_rank, std::size_t hidden_size,
-    hipStream_t stream, const Iu4Ctx& iu4 = {}, std::uint32_t layer_index = 0) {
-  if (iu4.w != nullptr) {
-    // The qkv projection already rotated this normalized input.
-    Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmA),
-            scratch.ssm.alpha.data(), batch_size, stream);
-    Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmB),
-            scratch.ssm.beta.data(), batch_size, stream);
-    return {scratch.ssm.alpha.data(), scratch.ssm.beta.data(), time_step_rank};
-  }
+    const DeviceLoraPlan* lora, std::uint32_t layer_index, hipStream_t stream) {
   const auto& alpha = layer.ssm_alpha;
   const auto& beta = layer.ssm_beta;
-  if (time_step_rank == 48 && hidden_size == 5120 &&
+  const bool packable =
+      !lora || (lora->sites[LoraSite(layer_index, kLoraSsmAlpha)].empty() &&
+                lora->sites[LoraSite(layer_index, kLoraSsmBeta)].empty());
+  if (packable && time_step_rank == 48 && hidden_size == 5120 &&
       alpha.type == core::GgmlType::kQ8_0 && beta.type == alpha.type &&
       alpha.num_elements == time_step_rank * hidden_size &&
       beta.num_elements == alpha.num_elements) {
@@ -295,6 +153,18 @@ SsmControls LaunchSsmControls(
 
 std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
     std::span<const QwenGpuBatchItem> items) {
+  if (!items.empty() && items.front().executor &&
+      items.front().executor->lora_) {
+    auto& owner = *items.front().executor;
+    DeviceLoraPlan::Submission submission{*owner.lora_, owner.arena_.stream};
+    return ForwardTokenBatchImpl<true>(items);
+  }
+  return ForwardTokenBatchImpl<false>(items);
+}
+
+template<bool Adapted>
+std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatchImpl(
+    std::span<const QwenGpuBatchItem> items) {
   for (const auto& item : items)
     if (item.executor)
       item.executor->CheckReset();
@@ -312,7 +182,15 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   const std::uint64_t shared_policy = coordinator->policy_.Fingerprint();
   for (std::size_t index = 0; index < items.size(); ++index) {
     QwenGpuExecutor* executor = items[index].executor;
-    if (executor == nullptr || executor->model_.get() != shared_model ||
+    if constexpr (Adapted) {
+      if (executor && !DeviceLoraPlan::Compatible(coordinator->lora_.get(),
+                                                  executor->lora_.get()))
+        throw std::invalid_argument(
+            "Qwen batch has incompatible LoRA selections");
+    }
+    if (executor == nullptr ||
+        (Adapted ? executor->model_.get() : executor->stock_batch_model_) !=
+            shared_model ||
         executor->policy_.Fingerprint() != shared_policy) {
       throw std::invalid_argument(
           "Qwen GPU decode batch sessions are not execution-compatible");
@@ -334,6 +212,14 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   }
 
   bool capture_replay = false;
+  for (const auto& item : items)
+    item.executor->arena_.EnsureKvRows(item.position + 1);
+  std::array<models::qwen::ContinuationWrite, kMaxDecodeBatch> writes;
+  for (std::size_t i = 0; i < items.size(); ++i)
+    if (auto* hooks = items[i].executor->continuation_hooks_)
+      hooks->BeforeWrite(items[i].position, items[i].position + 1);
+  for (std::size_t i = 0; i < items.size(); ++i)
+    writes[i].Arm(items[i].executor->continuation_hooks_);
   for (const auto& item : items) {
     auto& executor = *item.executor;
     if (executor.replaying_ssm_state_) {
@@ -355,7 +241,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   const auto& config = weights.config;
   auto& arena = coordinator->arena_;
   const auto scratch = arena.GetScratchView(batch_size);
-  const Iu4Ctx iu4 = MakeIu4Ctx(*coordinator->model_, config, arena);
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t intermediate_size = config.intermediate_size;
   const std::size_t vocab_size = config.vocab_size;
@@ -410,27 +295,22 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
                          hidden_size, 1e-6F, arena.stream);
 
     if (layer.is_full_attention) {
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.decode.normed.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kAttnQ).awq, hidden_size,
-                  false, batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnQ),
-                scratch.ssm.qkv.data(), batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnK),
-                scratch.attention.k.data(), batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnV),
-                scratch.attention.v.data(), batch_size, arena.stream);
-      } else {
-        LaunchProjection(layer.attn_q, scratch.decode.normed.data(),
-                         scratch.ssm.qkv.data(), batch_size, q_projection_size,
-                         hidden_size, arena.stream);
-        LaunchProjection(layer.attn_k, scratch.decode.normed.data(),
-                         scratch.attention.k.data(), batch_size, kv_size,
-                         hidden_size, arena.stream);
-        LaunchProjection(layer.attn_v, scratch.decode.normed.data(),
-                         scratch.attention.v.data(), batch_size, kv_size,
-                         hidden_size, arena.stream);
-      }
+      LaunchProjection(layer.attn_q, scratch.decode.normed.data(),
+                       scratch.ssm.qkv.data(), batch_size, q_projection_size,
+                       hidden_size, arena.stream);
+      LaunchProjection(layer.attn_k, scratch.decode.normed.data(),
+                       scratch.attention.k.data(), batch_size, kv_size,
+                       hidden_size, arena.stream);
+      LaunchProjection(layer.attn_v, scratch.decode.normed.data(),
+                       scratch.attention.v.data(), batch_size, kv_size,
+                       hidden_size, arena.stream);
+      if constexpr (Adapted)
+        AddInputs(*coordinator->lora_, layer_index,
+                  scratch.decode.normed.data(), batch_size,
+                  {{kLoraAttnQ, scratch.ssm.qkv.data()},
+                   {kLoraAttnK, scratch.attention.k.data()},
+                   {kLoraAttnV, scratch.attention.v.data()}},
+                  arena.stream);
       LaunchBatchedUnpackQG(scratch.ssm.qkv.data(), scratch.attention.q.data(),
                             scratch.ssm.gate.data(), batch_size,
                             config.num_attention_heads, config.head_dim,
@@ -482,37 +362,28 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
             config.head_dim, arena.stream,
             use_split_k ? arena.d_split_k_attention : nullptr);
       }
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.ssm.out.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kAttnO).awq, attention_size,
-                  false, batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnO),
-                scratch.attention.output.data(), batch_size, arena.stream);
-      } else {
-        LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
-                         scratch.attention.output.data(), batch_size,
-                         hidden_size, attention_size, arena.stream);
-      }
+      LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
+                       scratch.attention.output.data(), batch_size, hidden_size,
+                       attention_size, arena.stream);
     } else {
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.decode.normed.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kSsmQkv).awq, hidden_size,
-                  false, batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmQkv),
-                scratch.ssm.qkv.data(), batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmZ),
-                scratch.ssm.gate.data(), batch_size, arena.stream);
-      } else {
-        LaunchProjection(layer.attn_qkv, scratch.decode.normed.data(),
-                         scratch.ssm.qkv.data(), batch_size, ssm_qkv_size,
-                         hidden_size, arena.stream);
-        LaunchProjection(layer.attn_gate, scratch.decode.normed.data(),
-                         scratch.ssm.gate.data(), batch_size, ssm_inner_size,
-                         hidden_size, arena.stream);
-      }
-      const auto controls =
-          LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
-                            hidden_size, arena.stream, iu4, layer_index);
+      LaunchProjection(layer.attn_qkv, scratch.decode.normed.data(),
+                       scratch.ssm.qkv.data(), batch_size, ssm_qkv_size,
+                       hidden_size, arena.stream);
+      LaunchProjection(layer.attn_gate, scratch.decode.normed.data(),
+                       scratch.ssm.gate.data(), batch_size, ssm_inner_size,
+                       hidden_size, arena.stream);
+      const auto controls = LaunchSsmControls(
+          layer, scratch, batch_size, time_step_rank, hidden_size,
+          Adapted ? coordinator->lora_.get() : nullptr, layer_index,
+          arena.stream);
+      if constexpr (Adapted)
+        AddInputs(*coordinator->lora_, layer_index,
+                  scratch.decode.normed.data(), batch_size,
+                  {{kLoraSsmQkv, scratch.ssm.qkv.data()},
+                   {kLoraSsmGate, scratch.ssm.gate.data()},
+                   {kLoraSsmAlpha, scratch.ssm.alpha.data()},
+                   {kLoraSsmBeta, scratch.ssm.beta.data()}},
+                  arena.stream);
 
       LaunchSSMConvRecurrenceBatch(
           scratch.ssm.qkv.data(),
@@ -528,42 +399,50 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
           config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
           ssm_inner_size, arena.stream, arena.GetRecurrentStateStorage());
 
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.ssm.out.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kSsmOut).awq,
-                  ssm_inner_size, true, batch_size, arena.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmOut),
-                scratch.attention.output.data(), batch_size, arena.stream);
-      } else {
-        LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
-                         scratch.attention.output.data(), batch_size,
-                         hidden_size, ssm_inner_size, arena.stream);
-      }
+      LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
+                       scratch.attention.output.data(), batch_size, hidden_size,
+                       ssm_inner_size, arena.stream);
+    }
+    if constexpr (Adapted) {
+      coordinator->lora_->Add(LoraSite(layer_index, kLoraMixerOut),
+                              scratch.ssm.out.data(),
+                              scratch.attention.output.data(), batch_size,
+                              LowRankRegime::SmallRows, arena.stream);
     }
 
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.attention.output.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena.stream);
+    if (!SteerResidual(Adapted ? coordinator->lora_.get() : nullptr,
+                       LoraSite(layer_index, kLoraMixerOut),
+                       scratch.decode.hidden.data(),
+                       scratch.attention.output.data(), batch_size, hidden_size,
+                       arena.stream))
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena.stream);
     LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
                          static_cast<const float*>(layer.ffn_norm.data),
                          scratch.decode.normed.data(), nullptr, batch_size,
                          hidden_size, 1e-6F, arena.stream);
 
-    if (config.IsMoe()) {
-      LaunchMoeFfnRows(layer, config, arena, scratch.decode.normed.data(),
-                       scratch.ffn.out.data(), batch_size);
-    } else if (iu4.w != nullptr) {
-      Iu4Ffn(iu4, layer_index, scratch, batch_size, arena.stream);
-    } else {
-      LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
-                          hidden_size, arena.stream);
-      LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
-                       scratch.ffn.out.data(), batch_size, hidden_size,
-                       intermediate_size, arena.stream);
+    LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
+                        hidden_size,
+                        Adapted ? coordinator->lora_.get() : nullptr,
+                        layer_index, arena.stream);
+    LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                     scratch.ffn.out.data(), batch_size, hidden_size,
+                     intermediate_size, arena.stream);
+    if constexpr (Adapted) {
+      coordinator->lora_->Add(LoraSite(layer_index, kLoraFfnDown),
+                              scratch.ffn.activation.data(),
+                              scratch.ffn.out.data(), batch_size,
+                              LowRankRegime::SmallRows, arena.stream);
     }
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.ffn.out.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena.stream);
+    if (!SteerResidual(Adapted ? coordinator->lora_.get() : nullptr,
+                       LoraSite(layer_index, kLoraFfnDown),
+                       scratch.decode.hidden.data(), scratch.ffn.out.data(),
+                       batch_size, hidden_size, arena.stream))
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.ffn.out.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena.stream);
 
     for (std::size_t row = 0; row < batch_size; ++row) {
       auto& state_arena = items[row].executor->arena_;
@@ -583,19 +462,16 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
                        scratch.decode.normed.data(), nullptr, batch_size,
                        hidden_size, 1e-6F, arena.stream);
   coordinator->EnsureVerificationLogits(batch_size);
-  if (iu4.w != nullptr) {
-    Iu4Rotate(iu4, scratch.decode.normed.data(), nullptr, hidden_size, false,
-              batch_size, arena.stream);
-    Iu4Proj(iu4, iu4.w->LmHead(), coordinator->d_verification_logits_,
-            batch_size, arena.stream);
-  } else {
-    LaunchProjection(weights.output, scratch.decode.normed.data(),
-                     coordinator->d_verification_logits_, batch_size,
-                     vocab_size, hidden_size, arena.stream);
-  }
+  LaunchProjection(weights.output, scratch.decode.normed.data(),
+                   coordinator->d_verification_logits_, batch_size, vocab_size,
+                   hidden_size, arena.stream);
   LaunchBatchedGPUArgmax(coordinator->d_verification_logits_,
                          scratch.decode.prompt_tokens.data(), batch_size,
                          vocab_size, scratch.ffn.out, arena.stream);
+  if constexpr (Adapted)
+    coordinator->lora_->check_logits(coordinator->d_verification_logits_,
+                                     scratch.decode.prompt_tokens.data(),
+                                     batch_size, vocab_size, arena.stream);
 
   std::array<std::uint32_t, kMaxDecodeBatch> host_frontiers{};
   HIP_CHECK(hipMemcpyAsync(
@@ -616,8 +492,22 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::ForwardTokenBatch(
   }
   HIP_CHECK(hipStreamSynchronize(arena.stream));
 
-  for (std::size_t row = 0; row < batch_size; ++row)
-    (void)CheckedSampleToken(host_frontiers[row], vocab_size);
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if constexpr (Adapted) {
+      if (host_frontiers[i] == UINT32_MAX) {
+        ReportNonfiniteLora(items[i].failure);
+        continue;
+      }
+    }
+    (void)CheckedSampleToken(host_frontiers[i], vocab_size);
+  }
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if constexpr (Adapted) {
+      if (host_frontiers[i] == UINT32_MAX)
+        continue;
+    }
+    writes[i].Commit(items[i].position + 1, true);
+  }
   return {host_frontiers.begin(),
           host_frontiers.begin() + static_cast<std::ptrdiff_t>(batch_size)};
 }
@@ -640,6 +530,19 @@ QwenGpuExecutor::ForwardDecodeEquivalentVerificationChunk(
 
 std::vector<std::vector<tokenization::TokenId>>
 QwenGpuExecutor::ForwardVerificationBatch(
+    std::span<const QwenGpuVerificationItem> items) {
+  if (!items.empty() && items.front().executor &&
+      items.front().executor->lora_) {
+    auto& owner = *items.front().executor;
+    DeviceLoraPlan::Submission submission{*owner.lora_, owner.arena_.stream};
+    return ForwardVerificationBatchImpl<true>(items);
+  }
+  return ForwardVerificationBatchImpl<false>(items);
+}
+
+template<bool Adapted>
+std::vector<std::vector<tokenization::TokenId>>
+QwenGpuExecutor::ForwardVerificationBatchImpl(
     std::span<const QwenGpuVerificationItem> items) {
   for (const auto& item : items)
     if (item.executor)
@@ -665,7 +568,15 @@ QwenGpuExecutor::ForwardVerificationBatch(
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
     const auto* executor = item.executor;
-    if (executor == nullptr || executor->model_ != coordinator.model_ ||
+    if constexpr (Adapted) {
+      if (executor && !DeviceLoraPlan::Compatible(coordinator.lora_.get(),
+                                                  executor->lora_.get()))
+        throw std::invalid_argument(
+            "Qwen batch has incompatible LoRA selections");
+    }
+    if (executor == nullptr ||
+        (Adapted ? executor->model_.get() : executor->stock_batch_model_) !=
+            coordinator.model_.get() ||
         executor->policy_.Fingerprint() != policy ||
         executor->capture_prompt_hidden_ != capture_prompt_hidden_ ||
         !std::ranges::equal(executor->arena_.GetTargetLayerCapture(),
@@ -692,7 +603,18 @@ QwenGpuExecutor::ForwardVerificationBatch(
   // Rollback replays every committed row of a chain from the pinned state.
   for (const auto& item : items)
     if (item.executor->arena_.EnsureSsmReplayCapacity(item.tokens.size()))
-      item.executor->graph_executor_.Reset();
+      item.executor->ResetGraphs();
+  for (const auto& item : items)
+    item.executor->arena_.EnsureKvRows(
+        item.position + static_cast<std::uint32_t>(item.tokens.size()));
+  std::array<models::qwen::ContinuationWrite, kMaxDecodeBatch> writes;
+  for (std::size_t i = 0; i < items.size(); ++i)
+    if (auto* hooks = items[i].executor->continuation_hooks_)
+      hooks->BeforeWrite(items[i].position,
+                         items[i].position + static_cast<std::uint32_t>(
+                                                 items[i].tokens.size()));
+  for (std::size_t i = 0; i < items.size(); ++i)
+    writes[i].Arm(items[i].executor->continuation_hooks_);
   for (const auto& item : items) {
     auto& executor = *item.executor;
     if (&executor != &coordinator)
@@ -703,7 +625,6 @@ QwenGpuExecutor::ForwardVerificationBatch(
     executor.h_verification_logits_.clear();
   }
   const auto scratch = arena_.GetScratchView(batch_size);
-  const Iu4Ctx iu4 = MakeIu4Ctx(*coordinator.model_, config, arena_);
   const std::size_t hidden_size = config.hidden_size;
   const std::size_t intermediate_size = config.intermediate_size;
   const std::size_t vocab_size = config.vocab_size;
@@ -788,27 +709,22 @@ QwenGpuExecutor::ForwardVerificationBatch(
                          hidden_size, 1e-6F, arena_.stream);
 
     if (layer.is_full_attention) {
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.decode.normed.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kAttnQ).awq, hidden_size,
-                  false, batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnQ),
-                scratch.ssm.qkv.data(), batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnK),
-                scratch.attention.k.data(), batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnV),
-                scratch.attention.v.data(), batch_size, arena_.stream);
-      } else {
-        LaunchProjection(layer.attn_q, scratch.decode.normed.data(),
-                         scratch.ssm.qkv.data(), batch_size, q_projection_size,
-                         hidden_size, arena_.stream);
-        LaunchProjection(layer.attn_k, scratch.decode.normed.data(),
-                         scratch.attention.k.data(), batch_size, kv_size,
-                         hidden_size, arena_.stream);
-        LaunchProjection(layer.attn_v, scratch.decode.normed.data(),
-                         scratch.attention.v.data(), batch_size, kv_size,
-                         hidden_size, arena_.stream);
-      }
+      LaunchProjection(layer.attn_q, scratch.decode.normed.data(),
+                       scratch.ssm.qkv.data(), batch_size, q_projection_size,
+                       hidden_size, arena_.stream);
+      LaunchProjection(layer.attn_k, scratch.decode.normed.data(),
+                       scratch.attention.k.data(), batch_size, kv_size,
+                       hidden_size, arena_.stream);
+      LaunchProjection(layer.attn_v, scratch.decode.normed.data(),
+                       scratch.attention.v.data(), batch_size, kv_size,
+                       hidden_size, arena_.stream);
+      if constexpr (Adapted)
+        AddInputs(*coordinator.lora_, layer_index, scratch.decode.normed.data(),
+                  batch_size,
+                  {{kLoraAttnQ, scratch.ssm.qkv.data()},
+                   {kLoraAttnK, scratch.attention.k.data()},
+                   {kLoraAttnV, scratch.attention.v.data()}},
+                  arena_.stream);
       LaunchBatchedUnpackQG(scratch.ssm.qkv.data(), scratch.attention.q.data(),
                             scratch.ssm.gate.data(), batch_size,
                             config.num_attention_heads, config.head_dim,
@@ -885,40 +801,20 @@ QwenGpuExecutor::ForwardVerificationBatch(
                 reinterpret_cast<float*>(scratch.decode.weight_bf16.data()),
                 sequence_size * attention_scratch.size()};
           }
-          const bool sparse_attention =
-              state_arena.sparse_enabled &&
-              static_cast<std::size_t>(start_pos) + sequence_size >
-                  state_arena.sparse_config.min_context &&
-              LaunchQwenSparseWmmaAttention(
-                  (scratch.attention.q.data() + offset * attention_size),
-                  (scratch.ssm.gate.data() + offset * attention_size),
-                  state_arena.d_attention_kv_f16,
-                  OffsetIfPresent(static_cast<std::uint16_t*>(
-                                      state_arena.d_attention_kv_f16),
-                                  total_k),
-                  (scratch.ssm.out.data() + offset * attention_size),
-                  state_arena.d_sparse_pooled, state_arena.d_sparse_lists,
-                  &state_arena.sparse_pooled_end[attention_layer],
-                  attention_layer, start_pos, sequence_size,
-                  state_arena.GetMaxContext(), config.num_attention_heads,
-                  config.num_key_value_heads, config.head_dim,
-                  state_arena.sparse_config, arena_.stream,
-                  attention_scratch.data());
-          if (!sparse_attention)
-            LaunchCausalDecodeAttention(
-                (scratch.attention.q.data() + offset * attention_size),
-                (scratch.ssm.gate.data() + offset * attention_size),
-                state_arena.d_kv_cache,
-                OffsetIfPresent(state_arena.d_kv_cache, total_k),
-                state_arena.d_attention_kv_f16,
-                OffsetIfPresent(
-                    static_cast<std::uint16_t*>(state_arena.d_attention_kv_f16),
-                    total_k),
-                (scratch.ssm.out.data() + offset * attention_size),
-                attention_layer, start_pos, sequence_size,
-                state_arena.GetMaxContext(), config.num_attention_heads,
-                config.num_key_value_heads, config.head_dim, arena_.stream,
-                attention_scratch);
+          LaunchCausalDecodeAttention(
+              (scratch.attention.q.data() + offset * attention_size),
+              (scratch.ssm.gate.data() + offset * attention_size),
+              state_arena.d_kv_cache,
+              OffsetIfPresent(state_arena.d_kv_cache, total_k),
+              state_arena.d_attention_kv_f16,
+              OffsetIfPresent(
+                  static_cast<std::uint16_t*>(state_arena.d_attention_kv_f16),
+                  total_k),
+              (scratch.ssm.out.data() + offset * attention_size),
+              attention_layer, start_pos, sequence_size,
+              state_arena.GetMaxContext(), config.num_attention_heads,
+              config.num_key_value_heads, config.head_dim, arena_.stream,
+              attention_scratch);
         } else {
           for (std::size_t row = 0; row < sequence_size; ++row) {
             float* const query =
@@ -951,37 +847,28 @@ QwenGpuExecutor::ForwardVerificationBatch(
           }
         }
       }
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.ssm.out.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kAttnO).awq, attention_size,
-                  false, batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kAttnO),
-                scratch.attention.output.data(), batch_size, arena_.stream);
-      } else {
-        LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
-                         scratch.attention.output.data(), batch_size,
-                         hidden_size, attention_size, arena_.stream);
-      }
+      LaunchProjection(layer.attn_output, scratch.ssm.out.data(),
+                       scratch.attention.output.data(), batch_size, hidden_size,
+                       attention_size, arena_.stream);
     } else {
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.decode.normed.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kSsmQkv).awq, hidden_size,
-                  false, batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmQkv),
-                scratch.ssm.qkv.data(), batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmZ),
-                scratch.ssm.gate.data(), batch_size, arena_.stream);
-      } else {
-        LaunchProjection(layer.attn_qkv, scratch.decode.normed.data(),
-                         scratch.ssm.qkv.data(), batch_size, ssm_qkv_size,
-                         hidden_size, arena_.stream);
-        LaunchProjection(layer.attn_gate, scratch.decode.normed.data(),
-                         scratch.ssm.gate.data(), batch_size, ssm_inner_size,
-                         hidden_size, arena_.stream);
-      }
-      const auto controls =
-          LaunchSsmControls(layer, scratch, batch_size, time_step_rank,
-                            hidden_size, arena_.stream, iu4, layer_index);
+      LaunchProjection(layer.attn_qkv, scratch.decode.normed.data(),
+                       scratch.ssm.qkv.data(), batch_size, ssm_qkv_size,
+                       hidden_size, arena_.stream);
+      LaunchProjection(layer.attn_gate, scratch.decode.normed.data(),
+                       scratch.ssm.gate.data(), batch_size, ssm_inner_size,
+                       hidden_size, arena_.stream);
+      const auto controls = LaunchSsmControls(
+          layer, scratch, batch_size, time_step_rank, hidden_size,
+          Adapted ? coordinator.lora_.get() : nullptr, layer_index,
+          arena_.stream);
+      if constexpr (Adapted)
+        AddInputs(*coordinator.lora_, layer_index, scratch.decode.normed.data(),
+                  batch_size,
+                  {{kLoraSsmQkv, scratch.ssm.qkv.data()},
+                   {kLoraSsmGate, scratch.ssm.gate.data()},
+                   {kLoraSsmAlpha, scratch.ssm.alpha.data()},
+                   {kLoraSsmBeta, scratch.ssm.beta.data()}},
+                  arena_.stream);
       LaunchSSMConvRecurrenceBatch(
           scratch.ssm.qkv.data(),
           static_cast<const float*>(layer.ssm_conv1d.data),
@@ -996,42 +883,50 @@ QwenGpuExecutor::ForwardVerificationBatch(
           config.ssm_state_size, config.SsmValueSize(), controls.row_stride,
           ssm_inner_size, arena_.stream, arena_.GetRecurrentStateStorage());
 
-      if (iu4.w != nullptr) {
-        Iu4Rotate(iu4, scratch.ssm.out.data(),
-                  iu4.w->Find(layer_index, Iu4Role::kSsmOut).awq,
-                  ssm_inner_size, true, batch_size, arena_.stream);
-        Iu4Proj(iu4, iu4.w->Find(layer_index, Iu4Role::kSsmOut),
-                scratch.attention.output.data(), batch_size, arena_.stream);
-      } else {
-        LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
-                         scratch.attention.output.data(), batch_size,
-                         hidden_size, ssm_inner_size, arena_.stream);
-      }
+      LaunchProjection(layer.ssm_out, scratch.ssm.out.data(),
+                       scratch.attention.output.data(), batch_size, hidden_size,
+                       ssm_inner_size, arena_.stream);
+    }
+    if constexpr (Adapted) {
+      coordinator.lora_->Add(LoraSite(layer_index, kLoraMixerOut),
+                             scratch.ssm.out.data(),
+                             scratch.attention.output.data(), batch_size,
+                             LowRankRegime::SmallRows, arena_.stream);
     }
 
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.attention.output.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
+    if (!SteerResidual(Adapted ? coordinator.lora_.get() : nullptr,
+                       LoraSite(layer_index, kLoraMixerOut),
+                       scratch.decode.hidden.data(),
+                       scratch.attention.output.data(), batch_size, hidden_size,
+                       arena_.stream))
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.attention.output.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
     LaunchBatchedRMSNorm(scratch.decode.hidden.data(),
                          static_cast<const float*>(layer.ffn_norm.data),
                          scratch.decode.normed.data(), nullptr, batch_size,
                          hidden_size, 1e-6F, arena_.stream);
 
-    if (config.IsMoe()) {
-      LaunchMoeFfnRows(layer, config, arena_, scratch.decode.normed.data(),
-                       scratch.ffn.out.data(), batch_size);
-    } else if (iu4.w != nullptr) {
-      Iu4Ffn(iu4, layer_index, scratch, batch_size, arena_.stream);
-    } else {
-      LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
-                          hidden_size, arena_.stream);
-      LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
-                       scratch.ffn.out.data(), batch_size, hidden_size,
-                       intermediate_size, arena_.stream);
+    LaunchFfnActivation(layer, scratch, batch_size, intermediate_size,
+                        hidden_size,
+                        Adapted ? coordinator.lora_.get() : nullptr,
+                        layer_index, arena_.stream);
+    LaunchProjection(layer.ffn_down, scratch.ffn.activation.data(),
+                     scratch.ffn.out.data(), batch_size, hidden_size,
+                     intermediate_size, arena_.stream);
+    if constexpr (Adapted) {
+      coordinator.lora_->Add(LoraSite(layer_index, kLoraFfnDown),
+                             scratch.ffn.activation.data(),
+                             scratch.ffn.out.data(), batch_size,
+                             LowRankRegime::SmallRows, arena_.stream);
     }
-    LaunchBatchedResidualAdd(
-        scratch.decode.hidden.data(), scratch.ffn.out.data(),
-        scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
+    if (!SteerResidual(Adapted ? coordinator.lora_.get() : nullptr,
+                       LoraSite(layer_index, kLoraFfnDown),
+                       scratch.decode.hidden.data(), scratch.ffn.out.data(),
+                       batch_size, hidden_size, arena_.stream))
+      LaunchBatchedResidualAdd(
+          scratch.decode.hidden.data(), scratch.ffn.out.data(),
+          scratch.decode.hidden.data(), batch_size, hidden_size, arena_.stream);
     if (capture_prompt_hidden_) {
       if (const auto tap = arena_.GetTargetLayerCaptureIndex(layer_index);
           tap.has_value()) {
@@ -1082,18 +977,14 @@ QwenGpuExecutor::ForwardVerificationBatch(
                        static_cast<const float*>(weights_.output_norm.data),
                        scratch.decode.normed.data(), nullptr, batch_size,
                        hidden_size, 1e-6F, arena_.stream);
-  if (iu4.w != nullptr) {
-    Iu4Rotate(iu4, scratch.decode.normed.data(), nullptr, hidden_size, false,
-              batch_size, arena_.stream);
-    Iu4Proj(iu4, iu4.w->LmHead(), logits_buffer, batch_size, arena_.stream);
-  } else {
-    LaunchProjection(weights_.output, scratch.decode.normed.data(),
-                     logits_buffer, batch_size, vocab_size, hidden_size,
-                     arena_.stream);
-  }
+  LaunchProjection(weights_.output, scratch.decode.normed.data(), logits_buffer,
+                   batch_size, vocab_size, hidden_size, arena_.stream);
   auto* const d_out_tokens = scratch.decode.prompt_tokens.data();
   LaunchBatchedGPUArgmax(logits_buffer, d_out_tokens, batch_size, vocab_size,
                          scratch.ffn.out, arena_.stream);
+  if constexpr (Adapted)
+    coordinator.lora_->check_logits(logits_buffer, d_out_tokens, batch_size,
+                                    vocab_size, arena_.stream);
   std::array<tokenization::TokenId, kMaxRows> host_predictions{};
   HIP_CHECK(hipMemcpyAsync(host_predictions.data(), d_out_tokens,
                            batch_size * sizeof(tokenization::TokenId),
@@ -1116,15 +1007,31 @@ QwenGpuExecutor::ForwardVerificationBatch(
     }
   }
   HIP_CHECK(hipStreamSynchronize(arena_.stream));
-  for (std::size_t row = 0; row < batch_size; ++row)
-    (void)CheckedSampleToken(host_predictions[row], vocab_size);
   std::vector<std::vector<tokenization::TokenId>> predictions;
   predictions.reserve(items.size());
   for (std::size_t index = 0; index < items.size(); ++index) {
     const auto& item = items[index];
-    predictions.emplace_back(
-        host_predictions.begin() + offsets[index],
-        host_predictions.begin() + offsets[index] + item.tokens.size());
+    const auto rows =
+        std::span(host_predictions).subspan(offsets[index], item.tokens.size());
+    if constexpr (Adapted) {
+      if (std::ranges::find(rows, UINT32_MAX) != rows.end()) {
+        ReportNonfiniteLora(item.failure);
+        predictions.emplace_back();
+        continue;
+      }
+    }
+    for (const auto token : rows)
+      (void)CheckedSampleToken(token, vocab_size);
+    predictions.emplace_back(rows.begin(), rows.end());
+  }
+  for (std::size_t index = 0; index < items.size(); ++index) {
+    if constexpr (Adapted) {
+      if (predictions[index].empty())
+        continue;
+    }
+    const auto& item = items[index];
+    writes[index].Commit(
+        item.position + static_cast<std::uint32_t>(item.tokens.size()), false);
   }
   return predictions;
 }

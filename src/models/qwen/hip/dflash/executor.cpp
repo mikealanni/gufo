@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/experimental/hip_utils.hpp>
+#include <gufo/ext/experimental/snapshot_transfer.hpp>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -12,13 +14,12 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/hip/hip_utils.hpp"
-#include "src/core/hip/snapshot_transfer.hpp"
+#include "src/families/qwen/kernels/dflash_kernels.hpp"
+#include "src/families/qwen/kernels/ops.hpp"
+#include "src/families/qwen/kernels/verify_gemm_27b.hpp"
 #include "src/models/qwen/dflash_weights.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
-#include "src/models/qwen/hip/kernels/dflash_kernels.hpp"
 #include "src/models/qwen/hip/mtp/detail/allocation.hpp"
-#include "src/models/qwen/hip/ops.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -259,10 +260,7 @@ void QwenDFlashGpuExecutor::Allocate() {
   const std::size_t q_dim = cfg.AttentionSize();
   const std::size_t block_size = df_cfg.block_size;
   const std::size_t num_layers = df_cfg.num_layers;
-  const std::size_t enc_in_dim =
-      df_cfg.target_layer_ids.size() * (df_cfg.target_hidden_size != 0
-                                            ? df_cfg.target_hidden_size
-                                            : hidden_size);
+  const std::size_t enc_in_dim = df_cfg.target_layer_ids.size() * hidden_size;
   const std::size_t dynamic_size =
       2U * df_cfg.conv_kernel_size * (hidden_size / df_cfg.conv_group_size);
 
@@ -273,7 +271,8 @@ void QwenDFlashGpuExecutor::Allocate() {
   if (block_size > kDFlashMaxSharedBatch) {
     HIPBLAS_CHECK(hipblasCreate(&hipblas_handle_));
     HIPBLAS_CHECK(hipblasSetStream(hipblas_handle_, stream_));
-    hipblaslt_gemm_ = std::make_unique<HipblasLtGemm>();
+    hipblaslt_gemm_ = std::make_unique<HipblasLtGemm>(
+        HipblasLtGemmOptions{.instance = "dflash"});
   }
 
   // Attention only reads the sliding window. Preserve FP32 values and global
@@ -471,7 +470,10 @@ void QwenDFlashGpuExecutor::RunBlockGemm(const models::QwenTensorRef& weight,
     // whole block and needs no BF16 activation round trip. It also beat the
     // matrix-core W8A8 route once the shared kernel read activations as float4
     // (11.3 vs 12.2 ms per draft block), so there is one route here.
-    if (batch_size <= 16) {
+    if (batch_size <= kDFlashMaxSharedBatch) {
+      if (TryLaunchVerifyGemm27(weight.type, weight.data, input, output,
+                                batch_size, output_size, input_size, stream_))
+        return;
       LaunchBatchedQuantGEMMFp32(weight.type, weight.data, input, output,
                                  batch_size, output_size, input_size, stream_);
       return;
@@ -536,7 +538,9 @@ void QwenDFlashGpuExecutor::RunInjectGemm(const models::QwenTensorRef& weight,
       LaunchExactBf16GEMMFp32SmallBatch(weight.data, chunk_input, chunk_output,
                                         chunk, output_size, input_size,
                                         stream_);
-    } else {
+    } else if (!TryLaunchVerifyGemm27(weight.type, weight.data, chunk_input,
+                                      chunk_output, chunk, output_size,
+                                      input_size, stream_)) {
       LaunchBatchedQuantGEMMFp32(weight.type, weight.data, chunk_input,
                                  chunk_output, chunk, output_size, input_size,
                                  stream_);
@@ -655,8 +659,7 @@ QwenGpuMemoryUsage QwenDFlashGpuExecutor::EstimateMemoryUsage(
       config.intermediate_size,
       kernels::DFlashSelectorScratchElements(config.vocab_size));
   const std::size_t scratch_elements =
-      injection * draft.target_layer_ids.size() *
-          (draft.target_hidden_size != 0 ? draft.target_hidden_size : hidden) +
+      injection * draft.target_layer_ids.size() * hidden +
       shared * (2U * hidden + 2U * kv) +
       block * (3U * hidden + dynamic + 2U * config.AttentionSize() +
                2U * ffn_scratch_width + config.vocab_size +
@@ -731,6 +734,7 @@ std::unique_ptr<QwenDFlashGpuSnapshot> QwenDFlashGpuExecutor::SaveSnapshot()
 
 void QwenDFlashGpuExecutor::RestoreSnapshot(
     const QwenDFlashGpuSnapshot& snapshot) {
+  CheckContinuation();
   const std::size_t kv_width =
       static_cast<std::size_t>(model_->GetConfig().num_key_value_heads) *
       model_->GetConfig().head_dim;
@@ -772,6 +776,7 @@ void QwenDFlashGpuExecutor::RestoreSnapshot(
 
 void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
     std::span<const std::uint8_t> payload) {
+  CheckContinuation();
   if (payload.size() < kDFlashGpuPersistentHeaderBytes ||
       !std::equal(kDFlashGpuPersistentMagic.begin(),
                   kDFlashGpuPersistentMagic.end(), payload.begin()) ||
@@ -849,6 +854,13 @@ void QwenDFlashGpuExecutor::RestorePersistentSnapshot(
 }
 
 void QwenDFlashGpuExecutor::Reset() noexcept {
+  try {
+    CheckContinuation();
+  } catch (...) {
+    if (continuation_hooks_)
+      continuation_hooks_->WriteFailed();
+    return;
+  }
   // Attention only reads the valid prefix; new rows overwrite stale KV.
   injected_context_len_ = 0;
 }
@@ -856,6 +868,7 @@ void QwenDFlashGpuExecutor::Reset() noexcept {
 bool QwenDFlashGpuExecutor::InjectTargetContext(
     std::span<const float> target_features, std::uint32_t position,
     std::uint32_t num_tokens, const DFlashTrace& trace) {
+  CheckContinuation();
   const std::size_t width = GetTargetFeaturesSize();
   if (position != injected_context_len_ || position > max_context_ ||
       num_tokens > max_context_ - position ||
@@ -879,209 +892,6 @@ bool QwenDFlashGpuExecutor::InjectTargetContext(
     }
     offset += count;
   }
-  return true;
-}
-
-bool QwenDFlashGpuExecutor::InjectTargetContextDevice(
-    const float* target_features, std::uint32_t position,
-    std::uint32_t num_tokens, const DFlashTrace& trace) {
-  const std::size_t width = GetTargetFeaturesSize();
-  if (position + num_tokens <= injected_context_len_) {
-    return true;
-  }
-  if (target_features == nullptr || position < injected_context_len_ ||
-      position > max_context_ || num_tokens > max_context_ - position) {
-    if (std::getenv("LAGUNA_DFLASH_DEBUG") != nullptr) {
-      std::fprintf(stderr,
-                   "[LAGUNA_DFLASH_DEBUG] inject reject: tf=%p position=%u "
-                   "num_tokens=%u injected_context_len_=%u max_context_=%u\n",
-                   static_cast<const void*>(target_features), position,
-                   num_tokens, injected_context_len_, max_context_);
-    }
-    return false;
-  }
-  // The target may have advanced without a single-session capture (batched
-  // decode, restored frontier). Those rows cannot be filled; zero their slots
-  // so lookbacks inside the window read padding instead of stale KV.
-  if (position > injected_context_len_ &&
-      !ZeroTargetContextGap(position, num_tokens)) {
-    if (std::getenv("LAGUNA_DFLASH_DEBUG") != nullptr) {
-      std::fprintf(stderr,
-                   "[LAGUNA_DFLASH_DEBUG] ZeroTargetContextGap failed\n");
-    }
-    return false;
-  }
-  // Only the final attention window is read back, so rows before it may be
-  // skipped, leaving a gap between the recorded frontier and the first chunk.
-  const auto expired =
-      num_tokens > history_capacity_ ? num_tokens - history_capacity_ : 0U;
-  const auto first_chunk =
-      injection_capacity_ == 0
-          ? 0U
-          : (expired / injection_capacity_) * injection_capacity_;
-  for (std::uint32_t offset = first_chunk; offset < num_tokens;) {
-    const auto count = std::min(injection_capacity_, num_tokens - offset);
-    if (!InjectTargetContextDeviceChunk(
-            target_features + static_cast<std::size_t>(offset) * width,
-            position + offset, count, trace)) {
-      if (std::getenv("LAGUNA_DFLASH_DEBUG") != nullptr) {
-        std::fprintf(stderr,
-                     "[LAGUNA_DFLASH_DEBUG] InjectTargetContextDeviceChunk "
-                     "failed offset=%u count=%u\n",
-                     offset, count);
-      }
-      return false;
-    }
-    offset += count;
-  }
-  injected_context_len_ =
-      std::max(injected_context_len_, position + num_tokens);
-  return true;
-}
-
-bool QwenDFlashGpuExecutor::ZeroTargetContextGap(std::uint32_t position,
-                                                 std::uint32_t num_tokens) {
-  // Rows this chunk (and later decode rows) can still attend start at
-  // position + num_tokens - window; earlier gaps are never read.
-  const auto earliest = position + num_tokens >= history_capacity_
-                            ? position + num_tokens - history_capacity_
-                            : 0U;
-  const auto first = std::max(injected_context_len_, earliest);
-  if (first >= position || history_capacity_ == 0) {
-    return true;
-  }
-  const auto& cfg = model_->GetConfig();
-  const std::size_t kv_dim =
-      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-  const std::uint32_t count = position - first;
-  const std::uint32_t start = first % history_capacity_;
-  const std::uint32_t head = std::min(count, history_capacity_ - start);
-  const auto zero = [&](float* buffer, std::uint32_t slot,
-                        std::uint32_t slots) {
-    return hipMemsetAsync(
-               buffer + static_cast<std::size_t>(slot) * kv_dim, 0,
-               static_cast<std::size_t>(slots) * kv_dim * sizeof(float),
-               stream_) == hipSuccess;
-  };
-  for (std::size_t layer = 0; layer < d_injected_k_.size(); ++layer) {
-    if (!zero(d_injected_k_[layer], start, head) ||
-        !zero(d_injected_v_[layer], start, head)) {
-      return false;
-    }
-    if (count > head && (!zero(d_injected_k_[layer], 0, count - head) ||
-                         !zero(d_injected_v_[layer], 0, count - head))) {
-      return false;
-    }
-  }
-  return true;
-}
-
-bool QwenDFlashGpuExecutor::InjectTargetContextDeviceChunk(
-    const float* target_features, std::uint32_t position,
-    std::uint32_t num_tokens, const DFlashTrace& trace) {
-  const std::size_t enc_in_dim = GetTargetFeaturesSize();
-  if (target_features == nullptr || num_tokens > injection_capacity_ ||
-      position + num_tokens > max_context_) {
-    return false;
-  }
-  const auto cpy_err = hipMemcpyAsync(
-      d_target_features_, target_features,
-      static_cast<std::size_t>(num_tokens) * enc_in_dim * sizeof(float),
-      hipMemcpyDeviceToDevice, stream_);
-  if (cpy_err != hipSuccess) {
-    return false;
-  }
-  return InjectTargetContextRows(position, num_tokens, trace);
-}
-
-bool QwenDFlashGpuExecutor::InjectTargetContextRows(std::uint32_t position,
-                                                    std::uint32_t num_tokens,
-                                                    const DFlashTrace& trace) {
-  const auto& weights = model_->GetWeights();
-  const auto& cfg = model_->GetConfig();
-  const auto& df_cfg = model_->GetDFlashConfig();
-  const std::size_t hidden_size = cfg.hidden_size;
-  const std::size_t enc_in_dim = GetTargetFeaturesSize();
-  const std::size_t kv_dim =
-      static_cast<std::size_t>(cfg.num_key_value_heads) * cfg.head_dim;
-
-  // Per-tap pre-norm applied to each captured target hidden state before
-  // concatenation + fc_projection. d_aux_norm_ is a VRAM-staged copy of
-  // enc.aux_norm.weight - reading the GGUF-mmap'd host pointer directly
-  // from a GPU kernel faults, same root cause as attn_gate.weight (see
-  // Allocate() and laguna-port-state.md).
-  if (d_aux_norm_ != nullptr) {
-    kernels::LaunchDFlashTapRMSNorm(
-        d_target_features_, d_aux_norm_, d_target_features_, num_tokens,
-        static_cast<std::uint32_t>(df_cfg.target_layer_ids.size()),
-        static_cast<std::uint32_t>(hidden_size), 1e-6F, stream_);
-  }
-
-  // FC Projection & Norm
-  RunInjectGemm(weights.fc_projection, d_target_features_, d_fused_features_,
-                num_tokens, hidden_size, enc_in_dim);
-
-  LaunchBatchedRMSNorm(
-      d_fused_features_, static_cast<const float*>(weights.fc_norm.data),
-      d_block_normed_, nullptr, num_tokens, hidden_size, 1e-6F, stream_);
-  const auto prefix =
-      trace ? "context." + std::to_string(position) + "." : std::string{};
-  if (trace)
-    TraceTensor(trace, prefix + "normalized", d_block_normed_,
-                num_tokens * hidden_size, stream_);
-
-  // Project and store K / V for each draft layer
-  for (std::size_t i = 0; i < weights.layers.size(); ++i) {
-    const auto& layer = weights.layers[i].transformer;
-    if (layer.attn_k.data != nullptr && layer.attn_v.data != nullptr) {
-      RunInjectGemm(layer.attn_k, d_block_normed_, d_k_block_, num_tokens,
-                    kv_dim, hidden_size);
-      RunInjectGemm(layer.attn_v, d_block_normed_, d_v_block_, num_tokens,
-                    kv_dim, hidden_size);
-    }
-
-    if (layer.attn_k_norm.data != nullptr) {
-      NormalizeAndRotateQK(nullptr, d_k_block_, nullptr,
-                           static_cast<const float*>(layer.attn_k_norm.data),
-                           cfg, 0, num_tokens, position, stream_);
-    } else {
-      LaunchBatchedRoPE(nullptr, d_k_block_, num_tokens, 0,
-                        cfg.num_key_value_heads, cfg.head_dim, cfg.rotary_dim,
-                        position, cfg.rope_theta, stream_);
-    }
-
-    if (trace) {
-      const auto layer_prefix = prefix + std::to_string(i) + ".";
-      TraceTensor(trace, layer_prefix + "k", d_k_block_, num_tokens * kv_dim,
-                  stream_);
-      TraceTensor(trace, layer_prefix + "v", d_v_block_, num_tokens * kv_dim,
-                  stream_);
-    }
-
-    // Split a write that crosses the physical end of the ring.
-    for (std::uint32_t offset = 0; offset < num_tokens;) {
-      const auto slot = (position + offset) % history_capacity_;
-      const auto count =
-          std::min(num_tokens - offset, history_capacity_ - slot);
-      const std::size_t cache_bytes = count * kv_dim * sizeof(float);
-      HIP_CHECK(hipMemcpyAsync(d_injected_k_[i] + slot * kv_dim,
-                               d_k_block_ + offset * kv_dim, cache_bytes,
-                               hipMemcpyDeviceToDevice, stream_));
-      HIP_CHECK(hipMemcpyAsync(d_injected_v_[i] + slot * kv_dim,
-                               d_v_block_ + offset * kv_dim, cache_bytes,
-                               hipMemcpyDeviceToDevice, stream_));
-      offset += count;
-    }
-  }
-
-  injected_context_len_ =
-      std::max(injected_context_len_, position + num_tokens);
-  // No host-side sync needed here: injected_context_len_ is a plain host
-  // integer (nothing reads GPU data after this point), and every kernel
-  // this enqueued is on `stream_`, which the next call (ForwardBlock, same
-  // stream) will correctly wait behind via ordinary stream ordering - an
-  // explicit hipStreamSynchronize here only blocks the host thread with no
-  // correctness benefit, once per decode step.
   return true;
 }
 
@@ -1177,6 +987,53 @@ bool QwenDFlashGpuExecutor::InjectTargetContextChunk(
   return true;
 }
 
+kernels::DFlashSampling QwenDFlashGpuExecutor::PrepareDraftSampling(
+    const sampling::SamplerState* sampler, hipStream_t stream) {
+  kernels::DFlashSampling result;
+  if (sampler == nullptr)
+    return result;
+  const auto& config = sampler->config();
+  // The selector already restricts q to a small lattice. Filtering that
+  // lattice a second time lost useful coverage on short sampled completions.
+  result.repeat_penalty = config.repeat_penalty;
+  result.frequency_penalty = config.frequency_penalty;
+  result.presence_penalty = config.presence_penalty;
+  result.repeat_last_n =
+      std::min<std::size_t>(config.repeat_last_n, max_context_);
+  const auto penalties =
+      config.frequency_penalty != 0.0F || config.presence_penalty != 0.0F
+          ? sampler->penalties()
+          : std::span<const sampling::TokenPenalty>{};
+  const auto history = config.repeat_penalty != 1.0F
+                           ? sampler->history()
+                           : std::span<const tokenization::TokenId>{};
+  const auto bytes = penalties.size_bytes() + history.size_bytes();
+  const auto capacity = std::size_t{injection_capacity_} *
+                        GetTargetFeaturesSize() * sizeof(float);
+  // Context projection has finished; reuse its input scratch for this proposal.
+  // An unusually large policy can always retain the original valid q.
+  if (bytes > capacity)
+    return {};
+  if (!penalties.empty()) {
+    HIP_CHECK(hipMemcpyAsync(d_target_features_, penalties.data(),
+                             penalties.size_bytes(), hipMemcpyHostToDevice,
+                             stream));
+    result.penalties =
+        reinterpret_cast<const sampling::TokenPenalty*>(d_target_features_);
+    result.penalty_count = penalties.size();
+  }
+  if (!history.empty()) {
+    auto* destination = reinterpret_cast<std::byte*>(d_target_features_) +
+                        penalties.size_bytes();
+    HIP_CHECK(hipMemcpyAsync(destination, history.data(), history.size_bytes(),
+                             hipMemcpyHostToDevice, stream));
+    result.history =
+        reinterpret_cast<const tokenization::TokenId*>(destination);
+    result.history_count = history.size();
+  }
+  return result;
+}
+
 std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     tokenization::TokenId anchor_token, std::uint32_t current_pos,
     std::uint32_t draft_count, float temperature,
@@ -1184,6 +1041,7 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
     std::vector<tokenization::TokenId>* out_candidate_ids,
     std::vector<float>* out_candidate_probabilities, const DFlashTrace& trace,
     const sampling::SamplerState* sampler, bool draft_subset) {
+  CheckContinuation();
   const auto& weights = model_->GetWeights();
   const auto& cfg = model_->GetConfig();
   const auto& df_cfg = model_->GetDFlashConfig();
@@ -1295,8 +1153,8 @@ std::vector<tokenization::TokenId> QwenDFlashGpuExecutor::ForwardBlock(
         block_count, df_cfg.sliding_window,
         static_cast<std::uint32_t>(num_q_heads),
         static_cast<std::uint32_t>(num_kv_heads),
-        static_cast<std::uint32_t>(head_dim), scale, stream_, history_capacity_,
-        df_cfg.causal);
+        static_cast<std::uint32_t>(head_dim), scale, stream_,
+        history_capacity_);
     emit("attention", d_attn_out_, q_dim);
 
     RunBlockGemm(layer.attn_output, d_attn_out_, d_fused_features_, block_count,

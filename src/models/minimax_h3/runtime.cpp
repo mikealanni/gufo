@@ -1,22 +1,19 @@
 #include "src/models/minimax_h3/runtime.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <gufo/ext/safetensors.hpp>
+#include <gufo/ext/sha256.hpp>
 #include <limits>
 #include <map>
 #include <set>
+#include <span>
 #include <sstream>
 #include <utility>
 
 #include "src/models/minimax_h3/json.hpp"
-#include "src/models/minimax_h3/sha256.hpp"
 
 namespace gufo::minimax_h3 {
 
@@ -29,19 +26,12 @@ constexpr std::string_view kRevision =
 constexpr std::string_view kSourceManifestSha256 =
     "00a83367b87017f1f3d5547a963b20567a46d7aea44f0aac495c816147720d89";
 constexpr std::size_t kMaximumJsonBytes = 64U << 20U;
-constexpr std::uint64_t kMaximumHeaderBytes = 64U << 20U;
 constexpr std::size_t kDeviceAlignment = 256;
 
 void SetError(std::string* error, std::string message) {
   if (error != nullptr) {
     *error = std::move(message);
   }
-}
-
-std::string ErrnoMessage(std::string_view operation,
-                         const std::filesystem::path& path) {
-  return std::string(operation) + " " + path.string() + ": " +
-         std::strerror(errno);
 }
 
 const json::Value& RequireField(const json::Value& object,
@@ -65,14 +55,6 @@ std::filesystem::path SafeRelativePath(std::string_view value) {
     }
   }
   return path;
-}
-
-std::uint64_t CheckedMultiply(std::uint64_t left, std::uint64_t right,
-                              std::string_view description) {
-  if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left) {
-    throw json::Error(std::string(description) + " overflows uint64");
-  }
-  return left * right;
 }
 
 DType ParseDType(std::string_view value) {
@@ -108,30 +90,20 @@ Phase TensorPhase(std::string_view component, std::string_view name) {
   return Phase::kDitCore;
 }
 
-bool ReadExact(int descriptor, void* output, std::size_t bytes,
-               std::uint64_t offset) {
+bool ReadExact(platform::PlatformFile descriptor, void* output,
+               std::size_t bytes, std::uint64_t offset) {
   auto* destination = static_cast<std::byte*>(output);
   std::size_t completed = 0;
   while (completed < bytes) {
-    const ssize_t result =
-        pread(descriptor, destination + completed, bytes - completed,
-              static_cast<off_t>(offset + completed));
-    if (result <= 0) {
+    const std::size_t result =
+        platform::ReadFileAt(descriptor, destination + completed,
+                             bytes - completed, offset + completed);
+    if (result == 0) {
       return false;
     }
-    completed += static_cast<std::size_t>(result);
+    completed += result;
   }
   return true;
-}
-
-std::uint64_t DecodeLittleEndian64(const std::array<std::byte, 8>& bytes) {
-  std::uint64_t value = 0;
-  for (std::size_t index = 0; index < bytes.size(); ++index) {
-    value |=
-        static_cast<std::uint64_t>(std::to_integer<unsigned char>(bytes[index]))
-        << (index * 8U);
-  }
-  return value;
 }
 
 struct HeaderTensor {
@@ -149,77 +121,64 @@ struct ParsedHeader {
 
 ParsedHeader ParseSafetensorsHeader(const std::filesystem::path& path,
                                     InspectionTelemetry* telemetry) {
-  const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (descriptor < 0) {
-    throw json::Error(ErrnoMessage("cannot open", path));
+  std::string open_error;
+  const platform::PlatformFile descriptor =
+      platform::OpenReadFile(path, &open_error);
+  if (!platform::FileValid(descriptor)) {
+    throw json::Error(open_error.empty() ? "cannot open " + path.string()
+                                         : open_error);
   }
-  struct stat status{};
-  if (fstat(descriptor, &status) != 0 || status.st_size < 8) {
-    close(descriptor);
-    throw json::Error("invalid safetensors file " + path.string());
+  // Closes the file on every way out, exceptions included.
+  struct Closer {
+    platform::PlatformFile file;
+    ~Closer() { platform::CloseFile(file); }
+  } const closer{descriptor};
+  const auto file_size = platform::FileSizeBytes(descriptor);
+  if (!file_size.has_value()) {
+    throw json::Error("cannot stat " + path.string());
   }
-  std::array<std::byte, 8> encoded_length{};
-  if (!ReadExact(descriptor, encoded_length.data(), encoded_length.size(), 0)) {
-    close(descriptor);
+  // A file shorter than the length gives a shorter prefix, which the reader
+  // rejects.
+  std::array<std::byte, safetensors::kLengthBytes> encoded_length{};
+  const auto prefix =
+      std::span(encoded_length)
+          .first(static_cast<std::size_t>(
+              std::min<std::uint64_t>(*file_size, encoded_length.size())));
+  if (!ReadExact(descriptor, prefix.data(), prefix.size(), 0)) {
     throw json::Error("cannot read safetensors length " + path.string());
   }
-  const std::uint64_t header_bytes = DecodeLittleEndian64(encoded_length);
-  if (header_bytes == 0 || header_bytes > kMaximumHeaderBytes ||
-      header_bytes > static_cast<std::uint64_t>(status.st_size) - 8U) {
-    close(descriptor);
-    throw json::Error("invalid safetensors header length " + path.string());
+  std::uint64_t header_bytes = 0;
+  try {
+    header_bytes = safetensors::HeaderLength(prefix, *file_size);
+  } catch (const safetensors::Error& error) {
+    throw json::Error(path.string() + ": " + error.what());
   }
   std::string header(static_cast<std::size_t>(header_bytes), '\0');
   if (!ReadExact(descriptor, header.data(), header.size(), 8)) {
-    close(descriptor);
     throw json::Error("cannot read safetensors header " + path.string());
   }
-  close(descriptor);
   telemetry->safetensors_header_bytes_read += 8U + header_bytes;
 
-  const json::Value root = json::Parse(header);
-  const auto& object = root.AsObject();
-  ParsedHeader parsed;
-  parsed.payload_offset = 8U + header_bytes;
-  parsed.file_bytes = static_cast<std::uint64_t>(status.st_size);
-  std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
-  for (const auto& [name, value] : object) {
-    if (name == "__metadata__") {
-      continue;
-    }
-    const DType dtype = ParseDType(RequireField(value, "dtype").AsString());
-    std::vector<std::uint64_t> shape;
-    std::uint64_t elements = 1;
-    for (const auto& dimension : RequireField(value, "shape").AsArray()) {
-      const std::uint64_t parsed_dimension = dimension.AsUint64();
-      elements = CheckedMultiply(elements, parsed_dimension, "tensor elements");
-      shape.push_back(parsed_dimension);
-    }
-    const auto& offsets = RequireField(value, "data_offsets").AsArray();
-    if (offsets.size() != 2) {
-      throw json::Error("tensor " + name + " has invalid data_offsets");
-    }
-    const std::uint64_t begin = offsets[0].AsUint64();
-    const std::uint64_t end = offsets[1].AsUint64();
-    const std::uint64_t expected_bytes =
-        CheckedMultiply(elements, DTypeSize(dtype), "tensor bytes");
-    if (begin >= end || end - begin != expected_bytes ||
-        end > parsed.file_bytes - parsed.payload_offset) {
-      throw json::Error("tensor " + name + " has invalid payload bounds");
-    }
-    const auto [unused, inserted] = parsed.tensors.emplace(
-        name, HeaderTensor{dtype, std::move(shape), begin, end});
-    (void)unused;
-    if (!inserted) {
-      throw json::Error("duplicate tensor " + name);
-    }
-    intervals.emplace_back(begin, end);
+  safetensors::Header checked;
+  try {
+    checked =
+        safetensors::ParseHeader(std::as_bytes(std::span(header)), *file_size);
+  } catch (const safetensors::Error& error) {
+    throw json::Error(path.string() + ": " + error.what());
   }
-  std::sort(intervals.begin(), intervals.end());
-  for (std::size_t index = 1; index < intervals.size(); ++index) {
-    if (intervals[index].first < intervals[index - 1].second) {
-      throw json::Error("overlapping safetensors payloads in " + path.string());
+  ParsedHeader parsed;
+  parsed.payload_offset = checked.payload_offset;
+  parsed.file_bytes = *file_size;
+  for (auto& entry : checked.tensors) {
+    const DType dtype = ParseDType(safetensors::Name(entry.dtype));
+    if (entry.begin == entry.end) {
+      throw json::Error(path.string() + ": " + entry.name +
+                        ": tensor has no elements");
     }
+    // The reader rejects duplicate names, so every emplace inserts.
+    parsed.tensors.emplace(
+        std::move(entry.name),
+        HeaderTensor{dtype, std::move(entry.shape), entry.begin, entry.end});
   }
   return parsed;
 }
@@ -281,11 +240,8 @@ struct FileInterval {
 
 std::vector<FileInterval> BuildIntervals(
     std::span<const TensorDescriptor* const> tensors) {
-  const long page_size_long = sysconf(_SC_PAGESIZE);
-  if (page_size_long <= 0) {
-    throw std::runtime_error("cannot determine host page size");
-  }
-  const std::uint64_t page_size = static_cast<std::uint64_t>(page_size_long);
+  const std::uint64_t page_size =
+      static_cast<std::uint64_t>(platform::SystemPageSize());
   std::vector<FileInterval> intervals;
   intervals.reserve(tensors.size());
   for (const TensorDescriptor* tensor : tensors) {
@@ -398,7 +354,7 @@ std::optional<ModelInventory> ModelInventory::Inspect(
     }
     inventory.telemetry_.json_bytes_read += manifest_size;
     if (options.require_pinned_manifest &&
-        Sha256File(source_manifest) != kSourceManifestSha256) {
+        crypto::Sha256FileHex(source_manifest) != kSourceManifestSha256) {
       throw json::Error(
           "source manifest SHA-256 does not match the compiled contract");
     }
@@ -570,18 +526,6 @@ std::vector<const TensorDescriptor*> ModelInventory::TensorsForPhase(
   return result;
 }
 
-std::uint64_t ModelInventory::TensorBytesForPhase(Phase phase) const noexcept {
-  std::uint64_t result = 0;
-  for (const auto& tensor : tensors_) {
-    if (tensor.phase == phase &&
-        tensor.payload_bytes <=
-            std::numeric_limits<std::uint64_t>::max() - result) {
-      result += tensor.payload_bytes;
-    }
-  }
-  return result;
-}
-
 bool FailureInjector::ShouldFail(std::string_view operation) {
   last_operation_ = operation;
   const bool result = fail_after_.has_value() && operations_ == *fail_after_;
@@ -655,9 +599,8 @@ void PhaseSession::Release() noexcept {
     if (iterator->registered) {
       backend_->Unregister(iterator->host);
     }
-    if (iterator->host != nullptr && iterator->bytes != 0) {
-      munmap(iterator->host, iterator->bytes);
-    }
+    iterator->mapping_file.Close();
+    iterator->host = nullptr;
   }
   mappings_.clear();
   if (stream_ != nullptr) {
@@ -721,37 +664,34 @@ std::optional<PhaseSession> PhaseSession::Load(
         return std::nullopt;
       }
       const auto path = inventory.model_root() / interval.shard;
-      const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-      if (descriptor < 0) {
-        SetError(error, ErrnoMessage("cannot open", path));
-        return std::nullopt;
-      }
       const std::uint64_t length64 = interval.end - interval.begin;
       if (length64 > std::numeric_limits<std::size_t>::max()) {
-        close(descriptor);
         SetError(error, "MiniMax H3 mapping is too large");
         return std::nullopt;
       }
       const std::size_t length = static_cast<std::size_t>(length64);
-      void* mapping = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, descriptor,
-                           static_cast<off_t>(interval.begin));
-      close(descriptor);
-      if (mapping == MAP_FAILED) {
-        SetError(error, ErrnoMessage("cannot mmap", path));
+      Mapping mapping;
+      mapping.shard = interval.shard;
+      std::string map_error;
+      if (!mapping.mapping_file.OpenRange(path, interval.begin, length,
+                                          platform::MapHint::kSequential,
+                                          &map_error)) {
+        SetError(error, "cannot map " + path.string() + ": " + map_error);
         return std::nullopt;
       }
-      (void)madvise(mapping, length, MADV_SEQUENTIAL);
-      session.mappings_.push_back(
-          {interval.shard, mapping, nullptr, length, interval.begin, false});
+      mapping.host = mapping.mapping_file.data;
+      mapping.bytes = length;
+      mapping.file_offset = interval.begin;
+      session.mappings_.push_back(std::move(mapping));
       session.telemetry_.file_backed_bytes += length;
       if (options.prefault) {
         if (InjectFailure(failures, "prefault", error)) {
           return std::nullopt;
         }
-        const long page_size_long = sysconf(_SC_PAGESIZE);
-        const std::size_t page_size = static_cast<std::size_t>(page_size_long);
+        const std::size_t page_size = platform::SystemPageSize();
         volatile std::uint8_t accumulator = 0;
-        const auto* bytes = static_cast<const std::uint8_t*>(mapping);
+        const auto* bytes =
+            static_cast<const std::uint8_t*>(session.mappings_.back().host);
         for (std::size_t offset = 0; offset < length; offset += page_size) {
           accumulator = static_cast<std::uint8_t>(accumulator ^ bytes[offset]);
         }
@@ -865,7 +805,7 @@ std::optional<PhaseSession> PhaseSession::Load(
         return std::nullopt;
       }
       for (auto& mapping : session.mappings_) {
-        munmap(mapping.host, mapping.bytes);
+        mapping.mapping_file.Close();
         mapping.host = nullptr;
       }
       session.mappings_.clear();

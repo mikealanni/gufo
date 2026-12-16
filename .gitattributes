@@ -1,0 +1,24 @@
+# Reference templates and test fixtures are byte-compared; never let autocrlf
+# re-mangle them.
+*.jinja text eol=lf
+tests/fixtures/** text eol=lf
+tests/models/*/fixtures/continuation_identity/** text eol=lf
+# Compressed fixtures are binary (zip CRLF bytes must survive).
+*.npz binary
+*.mp4 binary
+*.webm binary
+# Audio fixtures are decoded byte for byte.
+*.m4a binary
+*.aac binary
+*.ogg binary
+*.wav binary
+# Captured multipart requests keep their CRLF bytes.
+tests/fixtures/multipart/*.form binary
+# cmd.exe parses batch files reliably only with CRLF line endings.
+*.cmd text eol=crlf
+# Numeric and image model fixtures are binary payloads.
+*.f32 binary
+*.png binary
+*.jpg binary
+# Model source manifests are hashed against a compiled SHA-256 at runtime.
+*.source-manifest.json text eol=lf

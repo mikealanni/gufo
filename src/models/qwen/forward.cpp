@@ -7,12 +7,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <gufo/ext/experimental/ggml_dequant.hpp>
+#include <gufo/ext/experimental/ggml_gemm.hpp>
 #include <span>
 #include <vector>
 
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/core/quant/ggml_gemm.hpp"
-#include "src/models/qwen/gemm_route.hpp"
+#include "src/families/qwen/hip_common/gemm_route.hpp"
 #include "src/models/qwen/modules/attention.hpp"
 #include "src/models/qwen/modules/embed.hpp"
 #include "src/models/qwen/modules/ffn.hpp"
@@ -27,7 +27,7 @@ namespace {
 
 const void* QuantizedRow(const QwenTensorRef& tensor, std::size_t row,
                          std::size_t columns) noexcept {
-  const std::size_t row_bytes = quant::QuantizedRowBytes(tensor.type, columns);
+  const std::size_t row_bytes = core::QuantizedRowBytes(tensor.type, columns);
   if (row_bytes == 0) {
     return nullptr;
   }
@@ -126,7 +126,7 @@ void ForwardEmbedding(std::uint32_t token_id, const QwenTensorRef& token_embd,
         std::memcpy(&f, &u32, sizeof(float));
         hidden_out[i] = f;
       }
-    } else if (quant::QuantizedRowBytes(token_embd.type, hidden_size) != 0) {
+    } else if (core::QuantizedRowBytes(token_embd.type, hidden_size) != 0) {
       const void* row = QuantizedRow(token_embd, token_id, hidden_size);
       quant::Dequantize(token_embd.type, row, hidden_out.data(), hidden_size);
     }

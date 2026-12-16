@@ -1,0 +1,50 @@
+{
+  "profiles": {
+    "flash-next-q4/off": {
+      "model": "flash-next-q4",
+      "mode": "off",
+      "vision": true
+    },
+    "flash-next-q4/dflash2": {
+      "model": "flash-next-q4",
+      "mode": "dflash2",
+      "vision": true
+    }
+  },
+  "rules": [
+    {
+      "id": "flash-next-runtime",
+      "paths": [
+        "src/models/qwen38_flash_next/**",
+        "src/families/qwen/qwen4exp_*/**"
+      ],
+      "priority": 10,
+      "profiles": [
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "affects": [
+        "*"
+      ],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "flash-next-continuation",
+      "paths": [
+        "src/models/qwen38_flash_next/continuation_*",
+        "src/families/qwen/qwen4exp_engine/continuation_*"
+      ],
+      "priority": 20,
+      "profiles": [
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "affects": [
+        "continuation"
+      ],
+      "obligations": [],
+      "ignored": false
+    }
+  ]
+}

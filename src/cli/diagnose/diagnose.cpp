@@ -1,9 +1,10 @@
 #include "src/cli/diagnose/diagnose.h"
 
-#include <chrono>
+#include <algorithm>
+#include <cstdio>
 #include <cstdlib>
-#include <cstring>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <span>
 #include <sstream>
@@ -11,59 +12,25 @@
 #include <string_view>
 #include <vector>
 
-#include "src/cli/arg_parser.hpp"
-#include "src/core/diagnostics/allocation_benchmark.h"
-#include "src/core/diagnostics/artifact_validator.h"
-#include "src/core/diagnostics/bandwidth.h"
-#include "src/core/diagnostics/compatibility.h"
-#include "src/core/diagnostics/fingerprint.h"
-#include "src/core/diagnostics/linux_sysfs.h"
-#include "src/core/diagnostics/system_inventory.h"
+#include "src/cli/extension_diagnostics.hpp"
+#include "src/platform/npu/npu.hpp"
+#include "src/platform/os/rdma.hpp"
+#include "src/runtime/diagnostics/allocation_benchmark.hpp"
+#include "src/runtime/diagnostics/artifact_validator.hpp"
+#include "src/runtime/diagnostics/bandwidth.hpp"
+#include "src/runtime/diagnostics/compatibility.hpp"
+#include "src/runtime/diagnostics/fingerprint.hpp"
+#include "src/runtime/diagnostics/linux_sysfs.hpp"
+#include "src/runtime/diagnostics/system_inventory.hpp"
+#include "src/runtime/hip/arch.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_runtime.h>
-#endif
-#if defined(GUFO_NPU)
-#include "src/models/qwen38_flash_next/kernels/rocm/npu_gemm.hpp"
 #endif
 
 namespace gufo::cli {
 
 namespace {
-
-void PrintDiagnoseHelp(std::string_view program_name) {
-  std::cout
-      << "Usage: " << program_name << " diagnose [OPTIONS]\n\n"
-      << "Run non-interactive system, hardware, and benchmark diagnostics for "
-         "Strix Halo.\n\n"
-      << "Options:\n"
-      << "  --json                       Emit structured JSON output "
-         "conforming "
-         "to diagnostics schema v1.0.0\n"
-      << "  --fingerprint                Generate canonical machine "
-         "fingerprint "
-         "and SHA-256 ID\n"
-      << "  --validate-artifact <path>   Validate a diagnostic/benchmark "
-         "artifact against schema & fingerprint\n"
-      << "  --benchmark <name>           Run benchmark suite: bandwidth, "
-         "allocation\n"
-      << "  --backends <csv>             Backends to benchmark (default: "
-         "cpu,hip)\n"
-      << "  --warmup <n>                 Number of warmup iterations (default: "
-         "3)\n"
-      << "  --repetitions <n>            Minimum benchmark repetitions "
-         "(default: 10)\n"
-      << "  --duration-ms <ms>           Minimum duration per bandwidth path "
-         "in ms "
-         "(default: 2000)\n"
-      << "  --working-set-mib <csv>      Allocation diagnostic sizes in MiB "
-         "(default: 64)\n"
-      << "  --output <path>              Write command output to specified "
-         "file\n"
-      << "  --section <name>             Diagnostic section to run: all, "
-         "inventory, platform, gpu\n"
-      << "  -h, --help                   Print help information\n";
-}
 
 void OutputContent(std::string_view content, std::string_view output_file) {
   std::cout << content;
@@ -93,6 +60,86 @@ std::vector<std::string> SplitCommaSeparated(std::string_view csv) {
   return result;
 }
 
+std::string FormatGib(std::uint64_t bytes) {
+  std::ostringstream out;
+  out << std::fixed << std::setprecision(1)
+      << static_cast<double>(bytes) / static_cast<double>(1ull << 30);
+  return out.str();
+}
+
+std::string_view LinkLayerName(platform::rdma::LinkLayer layer) {
+  switch (layer) {
+    case platform::rdma::LinkLayer::kInfiniBand:
+      return "infiniband";
+    case platform::rdma::LinkLayer::kEthernet:
+      return "ethernet";
+    default:
+      return "unspecified";
+  }
+}
+
+/// One line per port: state, MTU, link layer and GIDs by type.
+std::string DescribePort(const platform::rdma::PortInfo& port) {
+  int roce_v2 = 0;
+  for (const auto& gid : port.gids) {
+    roce_v2 += gid.type == platform::rdma::GidType::kRoceV2 ? 1 : 0;
+  }
+  std::string text =
+      std::string(port.active ? "active" : "down") + ", mtu " +
+      (port.mtu >= 1 && port.mtu <= 5 ? std::to_string(128U << port.mtu)
+                                      : std::string("unknown")) +
+      ", " + std::string(LinkLayerName(port.link_layer)) + ", " +
+      std::to_string(port.gids.size()) + " GIDs";
+  if (roce_v2 != 0) {
+    text += " (" + std::to_string(roce_v2) + " RoCE v2)";
+  }
+  return text;
+}
+
+void AddRdmaCheck(diagnostics::DiagnosticReport& report) {
+  diagnostics::DiagnosticCheck check;
+  check.name = "rdma";
+  std::string error;
+  std::vector<platform::rdma::DeviceInfo> devices;
+  if (!platform::rdma::Available(&error)) {
+    check.status = diagnostics::DiagnosticStatus::kWarn;
+    // The leaf's reason names what is missing (rdma-core on Linux).
+    check.message = "TP=2 cannot use RDMA: " + error;
+  } else if (!platform::rdma::ListDevices(&devices, &error)) {
+    check.status = diagnostics::DiagnosticStatus::kWarn;
+    check.message =
+        "libibverbs loads, but the RDMA device list cannot be read: " + error;
+  } else {
+    check.status = diagnostics::DiagnosticStatus::kPass;
+    check.details["devices"] = std::to_string(devices.size());
+    std::size_t active = 0;
+    std::size_t failed = 0;
+    for (const auto& device : devices) {
+      if (!device.error.empty()) {
+        ++failed;
+        check.details[device.name] = device.error;
+      }
+      for (const auto& port : device.ports) {
+        active += port.active ? 1 : 0;
+        check.details[device.name + ":" + std::to_string(port.number)] =
+            DescribePort(port);
+      }
+    }
+    check.message =
+        devices.empty()
+            ? "libibverbs loads; no RDMA device (only TP=2 over RDMA needs one)"
+            : "libibverbs loads; " + std::to_string(devices.size()) +
+                  " RDMA device(s), " + std::to_string(active) +
+                  " active port(s)";
+    if (failed != 0) {
+      check.status = diagnostics::DiagnosticStatus::kWarn;
+      check.message += "; " + std::to_string(failed) +
+                       " cannot be opened (check /dev/infiniband permissions)";
+    }
+  }
+  report.AddCheck(std::move(check));
+}
+
 }  // namespace
 
 diagnostics::DiagnosticReport CollectDiagnostics(
@@ -112,14 +159,16 @@ diagnostics::DiagnosticReport CollectDiagnostics(
   if (section == "all" || section == "platform" || section == "inventory") {
     diagnostics::DiagnosticCheck check;
     check.name = "platform";
-    if (inventory.cpu.architecture == "x86_64") {
+    const std::string& target = inventory.toolchain.target_platform;
+    check.details["targetArchitecture"] = target;
+    if (target == "x86_64-linux" || target == "x86_64-windows") {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Supported architecture: Linux x86-64";
-      check.details["targetArchitecture"] = "x86_64-linux";
+      check.message =
+          "Supported architecture: " + inventory.toolchain.os_name + " x86-64";
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
-      check.message =
-          "Unsupported target platform: only Linux x86-64 is supported";
+      check.message = "Unsupported target platform " + target +
+                      ": only Linux and Windows x86-64 are supported";
       report.AddError("Unsupported platform architecture detected");
     }
     report.AddCheck(std::move(check));
@@ -131,6 +180,7 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     sys_check.name = "system";
     sys_check.status = diagnostics::DiagnosticStatus::kPass;
     sys_check.message = "Host operating system and kernel identified";
+    sys_check.details["osName"] = inventory.toolchain.os_name;
     sys_check.details["kernelRelease"] = inventory.toolchain.kernel_release;
     report.AddCheck(std::move(sys_check));
 
@@ -154,6 +204,12 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     mem_check.details["availableBytes"] =
         std::to_string(inventory.memory.available_bytes);
     mem_check.details["memoryType"] = inventory.memory.memory_type;
+    // Under a container limit the host's RAM and the limit differ; both
+    // matter: the GTT limit is the host's, the RAM cache's room the limit's.
+    if (inventory.memory.cgroup_limit_bytes != 0) {
+      mem_check.details["cgroupLimitBytes"] =
+          std::to_string(inventory.memory.cgroup_limit_bytes);
+    }
     report.AddCheck(std::move(mem_check));
   }
 
@@ -167,22 +223,115 @@ diagnostics::DiagnosticReport CollectDiagnostics(
     check.details["driverName"] = inventory.gpu.driver_name;
     check.details["pciId"] = inventory.gpu.pci_id;
     check.details["powerMode"] = inventory.gpu.power_mode;
+    if (inventory.gpu.hip_device_index >= 0) {
+      check.details["hipDeviceIndex"] =
+          std::to_string(inventory.gpu.hip_device_index);
+    }
 
-    if (inventory.gpu.architecture == "gfx1151") {
+    if (gufo::hip::IsRdna35(inventory.gpu.architecture)) {
       check.status = diagnostics::DiagnosticStatus::kPass;
-      check.message = "Detected AMD Strix Halo GPU (gfx1151)";
+      check.message = std::string(
+          gufo::hip::Rdna35MarketingName(inventory.gpu.architecture));
+      // Inference opens HIP device 0. When the RDNA 3.5 part is enumerable but
+      // sits at another index — a discrete AMD GPU in the same machine is
+      // first in ROCr order — the run would land on the wrong device.
+      if (inventory.gpu.availability.starts_with("available (no HIP device")) {
+        // HIP enumerates devices but none is this card, so inference would
+        // run on another GPU.
+        check.status = diagnostics::DiagnosticStatus::kWarn;
+        check.message = std::string(gufo::hip::Rdna35MarketingName(
+                            inventory.gpu.architecture)) +
+                        " is " + inventory.gpu.availability;
+      } else if (inventory.gpu.hip_device_index > 0) {
+        check.status = diagnostics::DiagnosticStatus::kWarn;
+        check.message =
+            std::string(
+                gufo::hip::Rdna35MarketingName(inventory.gpu.architecture)) +
+            " is HIP device " + std::to_string(inventory.gpu.hip_device_index) +
+            "; inference uses device 0, run with ROCR_VISIBLE_DEVICES=" +
+            std::to_string(inventory.gpu.hip_device_index);
+      }
     } else {
       check.status = diagnostics::DiagnosticStatus::kFail;
       check.message =
-          "Unsupported GPU architecture: expected gfx1151, detected " +
+          "Unsupported GPU architecture: expected gfx1151 (Strix Halo) or "
+          "gfx1150 (Strix Point), detected " +
           inventory.gpu.architecture;
       report.AddError("Unsupported GPU architecture: " +
                       inventory.gpu.architecture);
     }
     report.AddCheck(std::move(check));
+
+    // The GTT pool caps how much system memory the GPU can map. The amdgpu
+    // default is half of RAM; docs/install.md recommends RAM less 4 GiB.
+    if (inventory.gpu.gtt && inventory.memory.total_bytes != 0) {
+      diagnostics::DiagnosticCheck gtt_check;
+      gtt_check.name = "gtt";
+      const auto& gtt = *inventory.gpu.gtt;
+      const auto recommended =
+          diagnostics::RecommendedGttBytes(inventory.memory.total_bytes);
+      gtt_check.details["totalBytes"] = std::to_string(gtt.total_bytes);
+      gtt_check.details["usedBytes"] = std::to_string(gtt.used_bytes);
+      gtt_check.details["recommendedBytes"] = std::to_string(recommended);
+      if (diagnostics::GttBelowRecommended(gtt.total_bytes,
+                                           inventory.memory.total_bytes)) {
+        const auto recommended_mib = recommended >> 20;
+        gtt_check.status = diagnostics::DiagnosticStatus::kWarn;
+        gtt_check.message =
+            "GTT limit " + FormatGib(gtt.total_bytes) +
+            " GiB is well below RAM less 4 GiB (" + FormatGib(recommended) +
+            " GiB); boot with amdgpu.gttsize=" +
+            std::to_string(recommended_mib) +
+            " ttm.pages_limit=" + std::to_string(recommended_mib * 256) +
+            " (see docs/install.md)";
+      } else {
+        gtt_check.status = diagnostics::DiagnosticStatus::kPass;
+        gtt_check.message = "GTT limit " + FormatGib(gtt.total_bytes) +
+                            " GiB reaches RAM less 4 GiB (" +
+                            FormatGib(recommended) + " GiB)";
+      }
+      report.AddCheck(std::move(gtt_check));
+    }
   }
 
-  // 4. Toolchain Check
+  // 4. NPU Check: XDNA accel nodes (sysfs) and whether XRT opens the device.
+  // An absent NPU is a warning: GPU paths do not need it.
+  if (section == "all" || section == "npu" || section == "inventory") {
+    diagnostics::DiagnosticCheck check;
+    check.name = "npu";
+    const auto devices = npu::ProbeDevices();
+    check.details["devices"] = std::to_string(devices.size());
+    if (devices.empty()) {
+      check.status = diagnostics::DiagnosticStatus::kWarn;
+      check.message = "No XDNA NPU found (no amdxdna accel node)";
+    } else {
+      const auto& d = devices.front();
+      check.details["node"] = d.node;
+      check.details["driver"] = d.driver;
+      check.details["pciId"] = d.pci_id;
+      check.details["firmware"] = d.firmware;
+      try {
+        auto device = npu::Device::Open();
+        check.details["xrtDevice"] = device.name();
+        check.status = diagnostics::DiagnosticStatus::kPass;
+        check.message = "XDNA NPU " + d.node + " opens through XRT";
+      } catch (const std::exception& e) {
+        check.status = diagnostics::DiagnosticStatus::kWarn;
+        check.message = "XDNA NPU " + d.node +
+                        " found, but XRT cannot open it: " + e.what();
+      }
+    }
+    report.AddCheck(std::move(check));
+  }
+
+  // 5. RDMA Check: libibverbs and the verbs devices a TP=2 link over RDMA
+  // uses. Only that link needs them; a library that cannot load is a
+  // warning, so a TP=2 user learns why before the pair fails to connect.
+  if (section == "all" || section == "rdma" || section == "inventory") {
+    AddRdmaCheck(report);
+  }
+
+  // 6. Toolchain Check
   if (section == "all" || section == "inventory") {
     diagnostics::DiagnosticCheck check;
     check.name = "toolchain";
@@ -197,136 +346,22 @@ diagnostics::DiagnosticReport CollectDiagnostics(
   return report;
 }
 
-int RunDiagnose(std::span<const char* const> args) {
-  bool json_mode = false;
-  bool fingerprint_mode = false;
-  std::string validate_artifact_path;
-  std::string benchmark_name;
-  std::string backends_csv = "cpu,hip";
-  std::uint32_t warmup = 3;
-  std::uint32_t repetitions = 10;
-  std::uint32_t duration_ms = 2000;
-  std::string working_set_mib = "64";
-  std::string output_file;
-  std::string section = "all";
-  std::size_t start_idx = 0;
-
-  if (!args.empty()) {
-    const std::string_view first = args[0];
-    if (first == "gufo" || first.ends_with("/gufo")) {
-      start_idx = 1;
-    }
-  }
-  if (start_idx < args.size()) {
-    const std::string_view cmd = args[start_idx];
-    if (cmd == "diagnose" || cmd == "probe") {
-      start_idx++;
-    }
-  }
-
-  for (std::size_t i = start_idx; i < args.size(); ++i) {
-    const std::string_view arg = args[i];
-    if (arg == "--json") {
-      json_mode = true;
-    } else if (arg == "--fingerprint") {
-      fingerprint_mode = true;
-    } else if (arg == "--validate-artifact") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --validate-artifact requires a path argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      validate_artifact_path = args[++i];
-    } else if (arg.starts_with("--validate-artifact=")) {
-      validate_artifact_path = std::string(arg.substr(20));
-    } else if (arg == "--benchmark") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --benchmark requires an argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      benchmark_name = args[++i];
-    } else if (arg.starts_with("--benchmark=")) {
-      benchmark_name = std::string(arg.substr(12));
-    } else if (arg == "--backends") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --backends requires an argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      backends_csv = args[++i];
-    } else if (arg.starts_with("--backends=")) {
-      backends_csv = std::string(arg.substr(11));
-    } else if (arg == "--warmup") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --warmup requires an integer argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      warmup = static_cast<std::uint32_t>(std::stoul(args[++i]));
-    } else if (arg.starts_with("--warmup=")) {
-      warmup =
-          static_cast<std::uint32_t>(std::stoul(std::string(arg.substr(9))));
-    } else if (arg == "--repetitions") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --repetitions requires an integer argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      repetitions = static_cast<std::uint32_t>(std::stoul(args[++i]));
-    } else if (arg.starts_with("--repetitions=")) {
-      repetitions =
-          static_cast<std::uint32_t>(std::stoul(std::string(arg.substr(14))));
-    } else if (arg == "--duration-ms") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --duration-ms requires an integer argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      duration_ms = static_cast<std::uint32_t>(std::stoul(args[++i]));
-    } else if (arg.starts_with("--duration-ms=")) {
-      duration_ms =
-          static_cast<std::uint32_t>(std::stoul(std::string(arg.substr(14))));
-    } else if (arg == "--working-set-mib") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --working-set-mib requires a comma-separated "
-                     "size list\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      working_set_mib = args[++i];
-    } else if (arg.starts_with("--working-set-mib=")) {
-      working_set_mib = std::string(arg.substr(18));
-    } else if (arg == "--output") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --output requires a file path argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      output_file = args[++i];
-    } else if (arg.starts_with("--output=")) {
-      output_file = std::string(arg.substr(9));
-    } else if (arg == "--help" || arg == "-h") {
-      PrintDiagnoseHelp("gufo");
-      return 0;
-    } else if (arg == "--section") {
-      if (i + 1 >= args.size()) {
-        std::cerr << "Error: --section requires an argument\n";
-        PrintDiagnoseHelp("gufo");
-        return 2;
-      }
-      section = args[++i];
-    } else if (arg.starts_with("--section=")) {
-      section = std::string(arg.substr(10));
-    } else {
-      std::cerr << "Error: unknown diagnose option '" << arg << "'\n";
-      PrintDiagnoseHelp("gufo");
-      return 2;
-    }
-  }
+int RunDiagnose(const DiagnoseOptions& options) {
+  const bool json_mode = options.json;
+  const bool fingerprint_mode = options.fingerprint;
+  const std::string& validate_artifact_path = options.validate_artifact;
+  const std::string& benchmark_name = options.benchmark;
+  const std::string& backends_csv = options.backends;
+  const std::uint32_t warmup = options.warmup;
+  const std::uint32_t repetitions = options.repetitions;
+  const std::uint32_t duration_ms = options.duration_ms;
+  const std::string& working_set_mib = options.working_set_mib;
+  const std::string& output_file = options.output;
+  const std::string& section = options.section;
 
   if (section != "all" && section != "inventory" && section != "platform" &&
-      section != "gpu") {
+      section != "gpu" && section != "npu" && section != "rdma" &&
+      section != "extensions") {
     std::cerr << "Error: unknown diagnostic section '" << section << "'\n";
     return 2;
   }
@@ -410,9 +445,17 @@ int RunDiagnose(std::span<const char* const> args) {
     return 0;
   }
 
+  if (section == "extensions") {
+    OutputContent(ExtensionDiagnostics(json_mode), output_file);
+    return 0;
+  }
+
   // Handle default diagnostics report
   const auto report = CollectDiagnostics(diagnostics::LinuxSysfs(), section);
-  const std::string content = json_mode ? report.ToJson() : report.ToHuman();
+  const std::string content =
+      json_mode ? report.ToJson()
+                : report.ToHuman() +
+                      (section == "all" ? ExtensionDiagnostics(false) : "");
   OutputContent(content, output_file);
 
   if (report.Status() == diagnostics::DiagnosticStatus::kFail) {
@@ -475,17 +518,7 @@ static void CheckGpu() {
 }
 #endif
 
-int RunProbe(std::span<const char* const> args) {
-  ArgParser parser("gufo probe", "Probe GPU availability.");
-  std::string error;
-  if (!parser.Parse(args, &error)) {
-    std::cerr << "Error: " << error << '\n';
-    return 2;
-  }
-  if (parser.IsHelpRequested()) {
-    parser.PrintHelp();
-    return 0;
-  }
+int RunProbe() {
   std::printf("Hello, Strix Halo!\n");
 
 #if defined(ENGINE_ENABLE_HIP)
@@ -496,130 +529,6 @@ int RunProbe(std::span<const char* const> args) {
 #endif
 
   std::printf("OK\n");
-
-#if defined(GUFO_NPU)
-  // Resident-NPU floor for the jev judge (Qwen3-0.6B decode). Measured facts
-  // this probe encodes:
-  //  - Submit/Wait only enqueue host callbacks, so every timed sequence ends
-  //    in hipDeviceSynchronize(); without it the probe times two no-ops.
-  //  - A kernel's cost is its launch, not its bytes: N=1024 and N=2048 cost
-  //    the same ~90-125 us, and M=512 and M=1024 cost the same too. So the
-  //    token time is launches/token x per-launch, and the lever is fusing
-  //    GEMMs that share one activation into one wide-N kernel.
-  //  - The XCLBIN is width-agnostic (every N build differs in 80 metadata
-  //    bytes), so one resident context serves every program below.
-  // Shape budget per layer: q+k+v read attn_norm (K=1024) -> one N=4096
-  // kernel; gate+up read ffn_norm (K=1024) -> one N=6144 kernel; o_proj is
-  // K=2048 and down_proj K=3072, one each. 4 launches/layer, 28 layers, plus
-  // one lm_head kernel = 113 launches/token.
-  {
-    namespace npu_rocm = gufo::models::qwen38_flash_next::rocm;
-    const std::string dir = std::getenv("GUFO_NPU_DIR") != nullptr
-                                ? std::getenv("GUFO_NPU_DIR")
-                                : "tools/npu";
-    const std::string mk = dir + "/runtime_mk/";
-    std::string err;
-    npu_rocm::NpuGemm::Config cfg;
-    cfg.xclbin = mk + "final_4096xKx1024_128x64x128.xclbin";
-    cfg.insts = mk + "insts_512x1024x1024_128x64x128.txt";
-    cfg.tokens = 512;
-    cfg.k = 1024;
-    cfg.n = 1024;
-    auto npu = npu_rocm::NpuGemm::Create(cfg, &err);
-    if (npu == nullptr) {
-      std::printf("NPU probe: Create failed: %s\n", err.c_str());
-    } else {
-      struct Prog {
-        const char* insts;
-        std::uint32_t k;
-        std::uint32_t n;
-        int id;
-      };
-      Prog progs[5] = {
-          {"insts_512x1024x1024_128x64x128.txt", 1024, 1024, 0},
-          {"insts_512x1024x4096_128x64x128.txt", 1024, 4096, -1},
-          {"insts_512x1024x6144_128x64x128.txt", 1024, 6144, -1},
-          {"insts_512x2048x1024_128x64x128.txt", 2048, 1024, -1},
-          {"insts_512x3072x1024_128x64x128.txt", 3072, 1024, -1},
-      };
-      constexpr std::uint32_t kTokens = 512;
-      const auto bytes = [](std::uint32_t alen, std::uint32_t blen) {
-        return static_cast<std::size_t>(alen) * blen / 8 * 9;
-      };
-      bool ok = true;
-      for (int i = 1; i < 5 && ok; ++i) {
-        progs[i].id = npu->AddProgram(mk + progs[i].insts, &err);
-        ok = progs[i].id >= 0;
-      }
-      if (!ok) {
-        std::printf("NPU probe: AddProgram failed: %s\n", err.c_str());
-      } else {
-        int a[3] = {-1, -1, -1};  // K = 1024, 2048, 3072
-        int b[5];
-        int c[5];
-        for (int i = 0; i < 3 && ok; ++i) {
-          const std::uint32_t k = 1024U << i;
-          a[i] = npu->NewBuffer(bytes(kTokens, k), &err);
-          ok = a[i] >= 0;
-          std::memset(npu->Host(a[i]), 0x3c, bytes(kTokens, k));
-        }
-        for (int i = 0; i < 5 && ok; ++i) {
-          b[i] = npu->NewBuffer(bytes(progs[i].k, progs[i].n), &err);
-          c[i] = npu->NewBuffer(bytes(kTokens, progs[i].n), &err);
-          ok = b[i] >= 0 && c[i] >= 0;
-          if (ok) {
-            std::memset(npu->Host(b[i]), 0x3c, bytes(progs[i].k, progs[i].n));
-            npu->FinalizeWeights(b[i]);
-          }
-        }
-        if (!ok) {
-          std::printf("NPU probe: buffers failed: %s\n", err.c_str());
-        } else {
-          // The per-kernel cost is NPU-side (the probe stats show ~8 us of
-          // host launch against ~250 us of NPU wait), so what matters is how
-          // many runs the driver holds in flight: one Submit of 48 kernels,
-          // with GUFO_NPU_INFLIGHT setting the queue depth. Depth 0 = no cap.
-          constexpr std::uint32_t kMacsM = 512;
-          constexpr int kSlices = 48;
-          int bs[kSlices];
-          int cs[kSlices];
-          const int k = 1024;
-          const int n = 1024;
-          const std::size_t nb = bytes(k, n);
-          const std::size_t nc = bytes(kTokens, n);
-          bool ok2 = true;
-          for (int i = 0; i < kSlices && ok2; ++i) {
-            bs[i] = npu->NewBuffer(nb, &err);
-            cs[i] = npu->NewBuffer(nc, &err);
-            ok2 = bs[i] >= 0 && cs[i] >= 0;
-            if (ok2) {
-              std::memset(npu->Host(bs[i]), 0x3c, nb);
-              npu->FinalizeWeights(bs[i]);
-            }
-          }
-          double best = 1e9;
-          for (int round = 0; round < 3 && ok2; ++round) {
-            const auto t0 = std::chrono::high_resolution_clock::now();
-            npu->Submit(nullptr, a[0], bs, cs, kSlices, 0);
-            npu->Wait(nullptr);
-            (void)hipDeviceSynchronize();
-            const auto t1 = std::chrono::high_resolution_clock::now();
-            best = std::min(
-                best,
-                std::chrono::duration<double, std::micro>(t1 - t0).count() /
-                    kSlices);
-          }
-          std::printf("NPU probe: 48 kernels K=1024 N=1024 -> %.1f us/kernel\n",
-                      best);
-          std::fflush(stdout);
-          std::fflush(stdout);
-        }
-      }
-      std::fflush(stdout);
-    }
-  }
-#endif
-
   return 0;
 }
 

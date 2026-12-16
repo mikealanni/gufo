@@ -17,23 +17,23 @@
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 
-#include "src/core/hip/detail/hip_graph_decode_executor.hpp"
-#include "src/core/hip/hip_utils.hpp"
-#include "src/core/quant/ggml_dequant.hpp"
-#include "src/models/qwen/hip/detail/attention_policy.hpp"
+#include "src/families/qwen/hip_common/attention_policy.hpp"
+#include "src/families/qwen/kernels/ops.hpp"
+#include "src/families/qwen/kernels/ops/prefill_fp16.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/ops.hpp"
-#include "src/models/qwen/hip/ops/prefill_fp16.hpp"
 #include "src/models/qwen/modules/ffn.hpp"
 #include "src/models/qwen/modules/layer_view.hpp"
 #include "src/models/qwen/modules/module_ctx.hpp"
 #include "src/models/qwen/modules/norm.hpp"
 #include "src/models/qwen/modules/quant_gemm.hpp"
 #include "src/models/qwen/modules/residual.hpp"
+#include "src/runtime/hip/detail/hip_graph_decode_executor.hpp"
+#include "src/runtime/hip/hip_utils.hpp"
+#include "src/runtime/quant/ggml_dequant.hpp"
 #include "tests/models/qwen/hip/support/bfloat16.hpp"
 #include "tests/models/qwen/hip/support/device.hpp"
-#include "tests/models/qwen/hip/support/device_buffer.hpp"
 #include "tests/models/qwen/support/synthetic_weights.hpp"
+#include "tests/support/hip_device_buffer.hpp"
 
 void TestConcurrentSsmRecurrence() {
   using gufo::test::DeviceBuffer;
@@ -180,6 +180,22 @@ void TestRecurrentRollbackRows(bool large_state) {
       auto policy = gufo::hip::QwenExecutionPolicy::Production();
       policy.recurrent_state_storage = storage;
       gufo::hip::QwenGpuArena arena(config, 16, policy);
+      if (config.FullAttentionLayerCount() == 0) {
+        const auto state =
+            gufo::hip::QwenGpuArena::DeclareState(config, 16, policy);
+        if (state.has_context() || arena.d_attention_kv_f16 ||
+            arena.d_kv_cache ||
+            state.Bytes(gufo::mem::StateBytes::kSize) !=
+                gufo::hip::kLoraScratchBytes)
+          throw std::runtime_error(
+              "recurrent-only arena needs just fixed scratch");
+        const auto usage =
+            gufo::hip::QwenGpuArena::EstimateMemoryUsage(config, 16, policy);
+        if (usage.request_state_bytes !=
+            gufo::hip::QwenGpuArena::RecurrentStateBytes(config, policy))
+          throw std::runtime_error("recurrent-only arena was charged for K/V");
+        arena.EnsureKvRows(7);
+      }
       const std::size_t conv_row =
           config.SsmQkvSize() * config.ssm_conv_kernel * sizeof(float);
       const std::size_t delta_row =
@@ -588,6 +604,19 @@ void TestBf16RecurrentMemoryAndSnapshot() {
   constexpr std::uint32_t small_context = 32;
   gufo::hip::QwenGpuArena fp32_arena(small, small_context, fp32_policy);
   gufo::hip::QwenGpuArena bf16_arena(small, small_context, bf16_policy);
+  // The synthetic snapshot bypasses the prompt writer. Back and initialize
+  // the K/V pages before marking the first seven positions as valid.
+  for (auto* arena : {&fp32_arena, &bf16_arena}) {
+    arena->EnsureKvRows(small_context);
+    const auto elements = 2 * arena->GetAttentionKvPlaneElements();
+    if (arena->d_attention_kv_f16)
+      HIP_CHECK(hipMemsetAsync(arena->d_attention_kv_f16, 0,
+                               elements * sizeof(std::uint16_t),
+                               arena->stream));
+    else
+      HIP_CHECK(hipMemsetAsync(arena->d_kv_cache, 0, elements * sizeof(float),
+                               arena->stream));
+  }
   auto fp32_snapshot = fp32_arena.SaveSnapshot(7);
   auto bf16_snapshot = bf16_arena.SaveSnapshot(7);
   if (bf16_snapshot->RecurrentStateStorage() !=
@@ -1158,7 +1187,66 @@ void TestBatchedSSMRowSplitRecurrenceEquivalence(std::size_t batch) {
         conv_output, d_alpha, d_beta, d_ssm_a, d_ssm_dt, d_ssm_norm, d_gate,
         output, nullptr, d_kq, d_ab, 0, batch, qkv_dim, num_key_heads,
         num_heads, key_dim, val_dim, nullptr, storage, actual.data());
-    if (actual.CopyToHost() != expected.CopyToHost()) {
+    const auto actual_bits = actual.CopyToHost();
+    const auto expected_bits = expected.CopyToHost();
+    {
+      // This route leaves the pre-normalization recurrence output in scratch.
+      // Evaluate the formula independently to distinguish an inaccurate
+      // fusion from harmless differences in the separate FP32 calculation.
+      std::vector<float> raw(batch * inner_size);
+      download(raw, output);
+      double fused_squared_error = 0, separate_squared_error = 0;
+      double fused_max_error = 0, separate_max_error = 0;
+      std::size_t mismatches = 0, fused_closer = 0, separate_closer = 0;
+      for (std::size_t head = 0; head < batch * num_heads; ++head) {
+        double sum = 0;
+        for (std::size_t column = 0; column < val_dim; ++column) {
+          const double value = raw[head * val_dim + column];
+          sum += value * value;
+        }
+        const double inv = 1 / std::sqrt(sum / val_dim + double(1e-6F));
+        for (std::size_t column = 0; column < val_dim; ++column) {
+          const auto i = head * val_dim + column;
+          const double g = h_gate[i];
+          const double reference = double(raw[i]) * inv *
+                                   double(h_ssm_norm[column]) * g /
+                                   (1 + std::exp(-g));
+          const double fused = gufo::quant::Fp16ToFloat(actual_bits[i]);
+          const double separate = gufo::quant::Fp16ToFloat(expected_bits[i]);
+          const double fused_error = std::abs(fused - reference);
+          const double separate_error = std::abs(separate - reference);
+          // FP16 half-ULP rounding plus the existing 1e-5 FP32 envelope.
+          // Include half a subnormal step for outputs close to zero.
+          const double bound =
+              std::abs(reference) * (1.0 / 2048 + 1e-5) + std::ldexp(1.0, -25);
+          if (!std::isfinite(fused) || !std::isfinite(separate) ||
+              fused_error > bound || separate_error > bound) {
+            throw std::runtime_error("SSM FP16 epilogue exceeded FP64 bound");
+          }
+          fused_squared_error += fused_error * fused_error;
+          separate_squared_error += separate_error * separate_error;
+          fused_max_error = std::max(fused_max_error, fused_error);
+          separate_max_error = std::max(separate_max_error, separate_error);
+          if (actual_bits[i] != expected_bits[i]) {
+            if (mismatches++ < 4)
+              std::cout << "  FP16 difference " << i << ": fused=" << fused
+                        << " separate=" << separate << " FP64=" << reference
+                        << "\n";
+            fused_closer += fused_error < separate_error;
+            separate_closer += separate_error < fused_error;
+          }
+        }
+      }
+      std::cout << "  FP16 oracle: mismatches=" << mismatches
+                << " fused_closer=" << fused_closer
+                << " separate_closer=" << separate_closer
+                << " fused_rmse=" << std::sqrt(fused_squared_error / raw.size())
+                << " separate_rmse="
+                << std::sqrt(separate_squared_error / raw.size())
+                << " fused_max=" << fused_max_error
+                << " separate_max=" << separate_max_error << "\n";
+    }
+    if (actual_bits != expected_bits) {
       throw std::runtime_error("fused SSM FP16 epilogue changed output bits");
     }
     std::vector<std::uint8_t> state_bits(
@@ -1382,6 +1470,7 @@ void TestBatchedRecurrenceDivergingState(std::size_t batch) {
 #endif  // defined(ENGINE_ENABLE_HIP)
 
 int main() {
+  std::cout << std::unitbuf;
 #if defined(ENGINE_ENABLE_HIP)
   const int device_status = gufo::test::GateHipDevice(
       gufo::test::HipDeviceRequirement::kOptional, "Qwen SSM ops test");

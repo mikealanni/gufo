@@ -6,40 +6,43 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <future>
+#include <gufo/ext/families/qwen/text/tokenizer.hpp>
+#include <gufo/ext/model_config.hpp>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
 
-#include "src/core/model_config.hpp"
+#include "src/families/qwen/hip_common/continuation_hooks.hpp"
 #include "src/models/qwen/forward.hpp"
 #include "src/models/qwen/generator.hpp"
 #include "src/models/qwen/state.hpp"
-#include "src/models/qwen/tokenizer.hpp"
 
 #if defined(ENGINE_ENABLE_HIP)
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_runtime.h>
 #include <hipblas/hipblas.h>
 
-#include "src/core/hip/detail/hip_graph_decode_executor.hpp"
-#include "src/models/qwen/hip/detail/prefill_task.hpp"
-#include "src/models/qwen/hip/execution_policy.hpp"
-#include "src/models/qwen/hip/iu4_weights.hpp"
-#include "src/models/qwen/hip/moe_prefill.hpp"
-#include "src/models/qwen/hip/npu_ffn.hpp"
-#include "src/models/qwen/hip/ops/attention.hpp"
-#include "src/models/qwen/hip/ops/gemm.hpp"
-#include "src/models/qwen/hip/ops/ssm.hpp"
-#include "src/models/qwen/hip/ops/token.hpp"
+#include <gufo/ext/experimental/hip_graph_decode_executor.hpp>
+#include <gufo/ext/experimental/state_memory.hpp>
+#include <gufo/ext/families/qwen/kernels/ops/token.hpp>
+#include <gufo/ext/families/qwen/vision/device_input.hpp>
+
+#include "src/families/qwen/hip_common/execution_policy.hpp"
+#include "src/families/qwen/kernels/ops/gemm.hpp"
+#include "src/families/qwen/kernels/ops/ssm.hpp"
+#include "src/models/qwen/hip/lora.hpp"
 #include "src/models/qwen/hip/prompt_hidden_buffer.hpp"
-#include "src/models/qwen/vision/device_input.hpp"
 
 namespace gufo::hip {
+
+class QwenPrefillCancelled final : public std::runtime_error {
+public:
+  QwenPrefillCancelled() : std::runtime_error("Qwen prefill cancelled") {}
+};
 
 class HipblasLtGemm;
 class QwenGpuExecutor;
@@ -48,6 +51,7 @@ struct QwenGpuBatchItem {
   QwenGpuExecutor* executor{nullptr};
   tokenization::TokenId token_id{0};
   std::uint32_t position{0};
+  std::exception_ptr* failure{};
 };
 
 struct QwenGpuVerificationItem {
@@ -55,6 +59,7 @@ struct QwenGpuVerificationItem {
   std::span<const tokenization::TokenId> tokens;
   std::uint32_t position{0};
   bool capture_logits{false};
+  std::exception_ptr* failure{};
 };
 
 struct QwenSampledVerificationResult {
@@ -65,13 +70,13 @@ struct QwenSampledVerificationResult {
 struct QwenGpuWeightRegion {
   // Original reader address for tensor offsets; host_copy owns GPU-visible
   // immutable bytes, backed by transparent huge pages when available.
-  // Device placement, used whenever the heap has room: device_data is a
-  // hipMalloc allocation uploaded from the shard, and host_copy stays null.
-  // Mapped registration is the fallback when the heap is too small.
   const void* host_data{nullptr};
   void* device_data{nullptr};
   void* host_copy{nullptr};
   std::size_t size{0};
+  // Device placement, used whenever the heap has room: device_data is a
+  // hipMalloc allocation uploaded from the shard, and host_copy stays null.
+  // Mapped registration is the fallback when the heap is too small.
   bool owns_device_allocation{false};
 };
 
@@ -91,8 +96,7 @@ public:
                models::QwenModelWeights weights,
                std::shared_ptr<const tokenization::QwenTokenizer> tokenizer,
                std::vector<QwenGpuWeightRegion> weight_regions,
-               std::shared_ptr<models::qwen::vision::Encoder> vision = {},
-               std::unique_ptr<Iu4Weights> iu4 = nullptr);
+               std::shared_ptr<models::qwen::vision::Encoder> vision = {});
   ~QwenGpuModel();
 
   QwenGpuModel(const QwenGpuModel&) = delete;
@@ -119,27 +123,14 @@ public:
   [[nodiscard]] const core::ModelConfig& GetConfig() const noexcept {
     return weights_.config;
   }
+  [[nodiscard]] const core::GgufReader& Reader() const { return *reader_; }
   [[nodiscard]] std::size_t GetWeightRegionCount() const noexcept {
     return weight_regions_.size();
   }
   [[nodiscard]] std::size_t GetResidentBytes() const noexcept;
-  /// NPU offload of the FFN gate/up projections, or null when it is off.
-  [[nodiscard]] QwenNpuFfn* NpuFfn() const;
-  /// Rotated 4-bit projections for the int4 prefill path, loaded on first use
-  /// from the artifact named by GUFO_IU4_ARTIFACT; null when unset or invalid.
-  [[nodiscard]] Iu4Weights* Iu4() const;
-  /// True when the dense projections of the GGUF were not loaded: the int4
-  /// artifact is then the only copy and every path must read it.
-  [[nodiscard]] bool ProjectionsDropped() const noexcept {
-    return projections_dropped_;
+  [[nodiscard]] const DeviceLoraModel& LoraModel() const noexcept {
+    return lora_model_;
   }
-  /// Grouped-expert prefill for qwen35moe, or null when unavailable.
-  [[nodiscard]] QwenMoePrefill* MoePrefill(std::uint32_t max_tokens) const;
-  /// bf16 [hi, hi, lo] weights of the router and shared-expert gate rows of
-  /// `layer` (kRouterSplitRows rows of 3 * hidden), built on first use; null
-  /// when the layer's gate tensors are not F32 or BF16.
-  [[nodiscard]] const std::uint16_t* RouterSplitWeights(
-      std::uint32_t layer) const;
 
 private:
   // Keep the mapped GGUF storage alive until every registered region is
@@ -149,15 +140,7 @@ private:
   std::shared_ptr<const tokenization::QwenTokenizer> tokenizer_;
   std::vector<QwenGpuWeightRegion> weight_regions_;
   std::shared_ptr<models::qwen::vision::Encoder> vision_;
-  mutable std::once_flag npu_once_;
-  mutable std::unique_ptr<QwenNpuFfn> npu_ffn_;
-  mutable std::once_flag iu4_once_;
-  mutable std::unique_ptr<Iu4Weights> iu4_;
-  bool projections_dropped_{false};
-  mutable std::once_flag moe_prefill_once_;
-  mutable std::unique_ptr<QwenMoePrefill> moe_prefill_;
-  mutable std::vector<std::uint16_t*> router_split_;
-  mutable std::mutex router_split_mutex_;
+  DeviceLoraModel lora_model_;
 };
 
 class QwenGpuSnapshot final {
@@ -279,65 +262,22 @@ template<typename T>
   return pointer == nullptr ? nullptr : pointer + offset;
 }
 
-/// The per-chunk prefill scratch of an arena. A second set lets two chunks
-/// advance layer by layer in one stream; persistent KV and recurrent state are
-/// shared and never part of a bank.
-struct QwenPrefillBank {
-  float* hidden{nullptr};
-  float* normed{nullptr};
-  float* q{nullptr};
-  float* k{nullptr};
-  float* v{nullptr};
-  float* attn_out{nullptr};
-  float* ffn_gate{nullptr};
-  float* ffn_up{nullptr};
-  float* ffn_act{nullptr};
-  float* ffn_out{nullptr};
-  float* ssm_qkv{nullptr};
-  float* conv_out{nullptr};
-  float* ssm_gate{nullptr};
-  float* ssm_out{nullptr};
-  float* alpha_buf{nullptr};
-  float* beta_buf{nullptr};
-  float* ssm_kq_scales{nullptr};
-  float* ssm_alpha_beta{nullptr};
-  std::uint32_t* prompt_tokens{nullptr};
-  void* scratch_bf16{nullptr};
-  void* scratch_q8_act{nullptr};
-};
-
-/// Device scratch of the single-token MoE feed-forward (qwen35moe decode).
-struct QwenMoeScratch {
-  float* router_logits{nullptr};
-  float* shared_logit{nullptr};
-  std::int32_t* ids{nullptr};
-  float* weights{nullptr};
-  float* shared_weight{nullptr};
-  float* act{nullptr};
-  float* down_out{nullptr};
-  float* shared_gate{nullptr};
-  float* shared_up{nullptr};
-  float* shared_act{nullptr};
-  float* shared_out{nullptr};
-};
-
-/// Device scratch of the batched qwen35moe prefill feed-forward.
-struct QwenMoePrefillScratch {
-  __half* x_half{nullptr};
-  float* router_logits{nullptr};
-  float* shared_logit{nullptr};
-  float* shared_gate{nullptr};
-  float* shared_up{nullptr};
-  float* shared_act{nullptr};
-  float* shared_out{nullptr};
-  std::uint16_t* router_x{nullptr};
-  float* router_y{nullptr};
-};
+/// Queue a pitched Qwen KV transfer within each operand's backing pages.
+void CopyKvRows(void* destination, std::size_t dst_pitch, const void* source,
+                std::size_t src_pitch, std::size_t width, std::size_t rows,
+                hipMemcpyKind kind, hipStream_t stream);
 
 /// Preallocated, zero-allocation GPU execution arena on gfx1151.
 class QwenGpuArena {
 public:
-  friend class QwenGpuExecutor;
+  /// Rows of one prompt pass, or the context when it is shorter.
+  static constexpr std::uint32_t kMaxPromptBatch = 4096;
+  /// Most layers `SetTargetLayerCapture` taps in one pass.
+  static constexpr std::size_t kMaxTargetLayerTaps = 5;
+  /// K/V rows backed past the frontier: tile-rounded attention reads and
+  /// the next steps' writes.
+  static constexpr std::size_t kKvTileRows = 2048;
+
   explicit QwenGpuArena(
       const core::ModelConfig& config, std::uint32_t max_context = 4096,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
@@ -354,11 +294,6 @@ public:
   /// pass after either call reads the pinned buffer and writes the other one.
   void SaveState(std::uint32_t valid_context);
   void RestoreState();
-  /// The scratch currently installed in the d_* members, and a way to install
-  /// another. The second bank is allocated on first use; null on failure.
-  [[nodiscard]] QwenPrefillBank CurrentBank() const noexcept;
-  void UseBank(const QwenPrefillBank& bank) noexcept;
-  [[nodiscard]] const QwenPrefillBank* SecondBank();
   /// Names the buffers one recurrent-state pass reads and writes. Call exactly
   /// once per forward, replay or prefill pass, before its first launch; every
   /// launch of the pass then writes `*_out`, so the pinned buffer survives
@@ -409,18 +344,10 @@ public:
   float* d_ssm_kq_scales{nullptr};
   float* d_ssm_alpha_beta{nullptr};
   float* d_logits{nullptr};
+  // K and V planes of [layer][position][width], one of the two per policy.
+  // Both point into kv_region_, backed as positions are written.
   void* d_attention_kv_f16{nullptr};
   float* d_kv_cache{nullptr};
-  /// Opt-in block-sparse attention (GUFO_QWEN_SPARSE_ATTN): per-layer key
-  /// bounds, per-tile block lists and how many keys each layer's bounds cover.
-  void* d_sparse_pooled{nullptr};
-  std::int32_t* d_sparse_lists{nullptr};
-  std::vector<std::uint32_t> sparse_pooled_end;
-  SparseAttentionConfig sparse_config{};
-  bool sparse_enabled{false};
-  void InvalidateSparseAttention() noexcept {
-    std::fill(sparse_pooled_end.begin(), sparse_pooled_end.end(), 0u);
-  }
   // Mirrors of the live recurrent buffers (see BeginRecurrentWrite); reassigned
   // whenever the live buffer changes, so snapshots and resets read and write
   // the current state without knowing about the rollback pair.
@@ -428,8 +355,6 @@ public:
   void* d_ssm_deltanet_state{nullptr};
   std::uint32_t* d_prompt_tokens{nullptr};
   float* d_target_layer_features{nullptr};
-  QwenMoeScratch moe;
-  QwenMoePrefillScratch moe_prefill;
 
   hipStream_t stream{nullptr};
   hipblasHandle_t hipblas_handle{nullptr};
@@ -445,6 +370,11 @@ public:
   [[nodiscard]] std::uint32_t GetMaxContext() const noexcept {
     return max_context_;
   }
+  /// Backs the K/V rows of positions below `end`, plus a tile of rows past
+  /// it, before they are written or read; maps further ahead on the page
+  /// pool's thread. Every writer calls it first, cache restores included.
+  /// Throws std::bad_alloc when no memory is left.
+  void EnsureKvRows(std::uint32_t end);
   [[nodiscard]] std::size_t GetAttentionKvPlaneElements() const noexcept {
     // Qwen27B reaches 2^32 elements per plane at context 262144.
     return static_cast<std::size_t>(config_.FullAttentionLayerCount()) *
@@ -457,6 +387,26 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+  [[nodiscard]] static std::size_t RecurrentStateBytes(
+      const core::ModelConfig& config, QwenExecutionPolicy policy);
+  /// The state of one arena the core allocates (mem::SessionState): the
+  /// attention K/V, one region whose segments are FP16 planes
+  /// [layer][position][width] or FP32 planes [layer][head][position][dim],
+  /// followed by the slot's fixed LoRA scratch. Recurrent-only stacks
+  /// omit the K/V region. The arena owns the recurrent replay buffers.
+  [[nodiscard]] static gufo::mem::StateDeclaration DeclareState(
+      const core::ModelConfig& config, std::uint32_t max_context,
+      QwenExecutionPolicy policy);
+  /// Attention K/V bytes at `max_context` (DeclareState): the demand-mapped
+  /// part of EstimateMemoryUsage().
+  [[nodiscard]] static std::size_t KvBytes(const core::ModelConfig& config,
+                                           std::uint32_t max_context,
+                                           QwenExecutionPolicy policy);
+  /// The account of this arena's K/V region (shared session state, #715).
+  [[nodiscard]] const std::shared_ptr<gufo::mem::StateAccount>& state_account()
+      const noexcept {
+    return account_;
+  }
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
@@ -478,11 +428,21 @@ public:
 
 private:
   void FreeAll() noexcept;
+  friend class models::qwen::ContinuationAdapter;
+  friend class QwenGpuExecutor;
   void AllocateRecurrentSnapshot();
   void SyncLivePointers() noexcept;
   [[nodiscard]] bool AllocateSsmReplayLog();
 
   core::ModelConfig config_;
+  static constexpr gufo::mem::StateBufferId LoraScratchId(
+      const core::ModelConfig& config) noexcept {
+    return config.FullAttentionLayerCount() == 0 ? 0 : 1;
+  }
+  /// The declared state (DeclareState); account_ and kv_region_ are its.
+  std::unique_ptr<gufo::mem::SessionState> state_;
+  std::shared_ptr<gufo::mem::StateAccount> account_;
+  std::shared_ptr<gufo::mem::Region> kv_region_;
   std::uint32_t max_context_;
   std::uint32_t max_batch_;
   QwenExecutionPolicy policy_;
@@ -506,9 +466,6 @@ private:
   std::size_t replay_captured_positions_{0};
   bool has_saved_state_{false};
   bool replay_capture_active_{false};
-  std::unique_ptr<QwenPrefillBank> second_bank_;
-  float* d_moe_buf_{nullptr};
-  void* d_moe_prefill_buf_{nullptr};
 };
 
 /// End-to-end GPU model executor running directly on the gfx1151 RDNA 3.5 CUs.
@@ -575,6 +532,11 @@ public:
       tokenization::TokenId token_id, std::uint32_t pos,
       bool compute_logits = true);
 
+  [[nodiscard]] bool SameSelection(const QwenGpuExecutor& peer) const {
+    return DeviceLoraPlan::Compatible(lora_.get(), peer.lora_.get());
+  }
+  [[nodiscard]] bool adapted() const { return lora_ != nullptr; }
+  bool InstallLora(std::shared_ptr<const ext::TextLoraSelection> selection);
   /// Advances two to eight independent retained sessions in one
   /// layer-synchronous decode step. Stateless projections share weight reads;
   /// every row still addresses its own KV cache and recurrent state.
@@ -587,6 +549,14 @@ public:
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos = 0, bool compute_logits = true);
 
+  /// Rows one session may verify in a single pass. A chain longer than eight
+  /// rows (a prompt-lookup copy) shares every projection across its rows and
+  /// runs attention in eight-row segments, so each row has the arithmetic of
+  /// consecutive ordinary verifications; the replay ring grows to hold it.
+  static constexpr std::size_t kMaxWideVerificationRows = 64;
+  static_assert(kMaxWideVerificationRows <=
+                kLoraScratchFloats / kLowRankMaxRank);
+
   /// Verifies a chunk of speculative draft candidate tokens in a single
   /// parallel prefill forward pass on the GPU.
   [[nodiscard]] std::vector<tokenization::TokenId> ForwardVerificationChunk(
@@ -596,11 +566,6 @@ public:
   /// sequence retains its own causal attention, recurrence and replay state.
   [[nodiscard]] static std::vector<std::vector<tokenization::TokenId>>
   ForwardVerificationBatch(std::span<const QwenGpuVerificationItem> items);
-  /// Rows one session may verify in a single pass. A chain longer than eight
-  /// rows (a prompt-lookup copy) shares every projection across its rows and
-  /// runs attention in eight-row segments, so each row has the arithmetic of
-  /// consecutive ordinary verifications; the replay ring grows to hold it.
-  static constexpr std::size_t kMaxWideVerificationRows = 64;
   void CommitVerificationChunk(
       std::span<const tokenization::TokenId> committed_tokens,
       std::uint32_t start_pos);
@@ -652,14 +617,6 @@ public:
   void SetPromptHiddenCapture(
       bool enabled, std::span<const std::uint32_t> target_layer_ids = {});
 
-  /// With a sink, prefill captures one chunk at a time and hands it over
-  /// instead of keeping the whole prompt; null restores the full capture.
-  void SetPromptHiddenSink(
-      std::function<void(std::span<const float>, std::size_t, std::size_t)>
-          sink) {
-    prompt_hidden_sink_ = std::move(sink);
-  }
-
   /// Returns the flattened [prompt_tokens, hidden_size] capture from the most
   /// recent ForwardPromptBatch call.
   [[nodiscard]] std::span<const float> GetPromptHiddenStates() const noexcept {
@@ -669,9 +626,6 @@ public:
   /// Copies the final-layer hidden state from the most recent forward pass.
   [[nodiscard]] std::span<const float> CopyLastHidden();
 
-  /// Tokens one prompt call may carry: two chunks when the NPU lockstep pair
-  /// can overlap them, else one.
-  [[nodiscard]] std::size_t GetMaxPromptCall();
   [[nodiscard]] std::uint32_t GetMaxPromptBatch() const noexcept {
     return arena_.GetMaxBatch();
   }
@@ -681,11 +635,27 @@ public:
   [[nodiscard]] static QwenGpuMemoryUsage EstimateMemoryUsage(
       const core::ModelConfig& config, std::uint32_t max_context,
       QwenExecutionPolicy policy = QwenExecutionPolicy::Production());
+  [[nodiscard]] const std::shared_ptr<gufo::mem::StateAccount>& state_account()
+      const noexcept {
+    return arena_.state_account();
+  }
   [[nodiscard]] QwenGpuMemoryUsage GetMemoryUsage() const;
   void SetCancellationCheck(std::function<bool()> check) {
     cancellation_check_ = std::move(check);
     vision_input_.SetCancellationCheck(cancellation_check_);
   }
+  /// Splits the following prompt passes into at most `groups` layer groups
+  /// of about equal depth and calls `yield` between them, once the queued
+  /// layers have finished; other sessions may decode there on their own
+  /// executors. One group, or an empty `yield`, restores unsplit passes.
+  void SetPrefillYield(std::size_t groups, std::function<void()> yield);
+  /// Yields before the given ascending `layers` of each following prompt
+  /// pass instead; layer zero yields before the pass's first layer.
+  void SetPrefillYieldLayers(std::vector<std::uint32_t> layers,
+                             std::function<void()> yield);
+  /// Estimated milliseconds of one prompt pass of `rows` rows on gfx1151, for
+  /// spreading layer groups over passes of different widths.
+  [[nodiscard]] double PrefillPassCost(std::size_t rows) const;
   [[nodiscard]] std::size_t SnapshotPayloadBytes(
       std::uint32_t valid_context) const;
   void ConfigureVision(
@@ -713,14 +683,35 @@ public:
   void FinishVerification();
 
 private:
+  friend class QwenGpuExecutorTestAccess;
+  friend class models::qwen::ContinuationAdapter;
+  models::qwen::ContinuationHooks* continuation_hooks_{nullptr};
   void CheckPrefillCancellation() const;
   void PrefillLayerCheckpoint(std::uint32_t layer);
   std::function<bool()> cancellation_check_;
   std::array<hipEvent_t, 2> prefill_events_{};
+  std::vector<std::uint32_t> yield_layers_;  ///< yield before these, ascending
+  std::function<void()> yield_;
   void CheckReset() const {
     if (reset_failure_)
       std::rethrow_exception(reset_failure_);
+    if (continuation_hooks_)
+      continuation_hooks_->BeforeExecution();
   }
+  template<bool Adapted>
+  static tokenization::TokenId ForwardTokenImpl(QwenGpuExecutor&,
+                                                tokenization::TokenId,
+                                                std::uint32_t, bool);
+  decltype(&ForwardTokenImpl<false>) forward_token_ = &ForwardTokenImpl<false>;
+  template<bool Adapted>
+  tokenization::TokenId ForwardPromptChunkImpl(
+      std::span<const tokenization::TokenId>, std::uint32_t, bool);
+  template<bool Adapted>
+  static std::vector<tokenization::TokenId> ForwardTokenBatchImpl(
+      std::span<const QwenGpuBatchItem>);
+  template<bool Adapted>
+  static std::vector<std::vector<tokenization::TokenId>>
+      ForwardVerificationBatchImpl(std::span<const QwenGpuVerificationItem>);
   std::exception_ptr reset_failure_;
   void ReplaySsmState(std::uint32_t position, std::uint32_t count = 1);
   void EnsureVerificationLogits(std::size_t batch_size);
@@ -730,46 +721,30 @@ private:
   [[nodiscard]] tokenization::TokenId ForwardPromptChunk(
       std::span<const tokenization::TokenId> prompt_tokens,
       std::uint32_t start_pos, bool compute_logits);
-  /// Two consecutive full chunks advanced layer by layer in one stream, the
-  /// first on the spare scratch bank, so NPU stages overlap the other chunk's
-  /// GPU work. Returns the second chunk's token when it computes logits.
-  [[nodiscard]] tokenization::TokenId ForwardPromptChunkPair(
-      std::span<const tokenization::TokenId> first_tokens,
-      std::span<const tokenization::TokenId> second_tokens,
-      std::uint32_t start_pos, bool compute_logits);
-  /// Batched routed-expert feed-forward of a qwen35moe layer; false leaves the
-  /// per-token path to run.
-  [[nodiscard]] bool MoePrefillFfn(const models::QwenLayerWeights& layer,
-                                   std::uint32_t layer_index,
-                                   std::size_t batch_size);
-  [[nodiscard]] detail::PrefillTask PrefillChunkTask(
-      std::span<const tokenization::TokenId> prompt_tokens,
-      std::uint32_t start_pos, bool compute_logits, int bank);
   [[nodiscard]] std::vector<tokenization::TokenId>
   ForwardDecodeEquivalentVerificationChunk(
       std::span<const tokenization::TokenId> candidate_tokens,
       std::uint32_t start_pos, bool capture_logits);
 
   std::shared_ptr<const QwenGpuModel> model_;
+  const QwenGpuModel* stock_batch_model_{model_.get()};
   const models::QwenModelWeights& weights_;
   const tokenization::QwenTokenizer* tokenizer_;
   const QwenExecutionPolicy policy_;
   QwenGpuArena arena_;
-  // Activation tiles and scales of the int4 prefill path, sized on demand. The
-  // two chunks of a lockstep pair interleave mid-layer, so each bank keeps its
-  // own.
-  std::uint8_t* iu4_tiles_[2]{nullptr, nullptr};
-  float* iu4_scales_[2]{nullptr, nullptr};
-  std::size_t iu4_tile_bytes_[2]{0, 0};
-  std::size_t iu4_scale_bytes_[2]{0, 0};
-  void* iu4_npu_half_[2]{nullptr, nullptr};
-  std::size_t iu4_npu_half_bytes_[2]{0, 0};
+  std::unique_ptr<DeviceLoraPlan> lora_, retired_lora_;
   const detail::HipGraphCaptureKey graph_key_;
   detail::HipGraphDecodeExecutor graph_executor_;
+  // The decode step of a steering-only plan, keyed by the plan's steering
+  // identity, so toggling between stock and steered requests keeps both.
+  detail::HipGraphDecodeExecutor steered_graph_executor_;
+  void ResetGraphs() noexcept {
+    graph_executor_.Reset();
+    steered_graph_executor_.Reset();
+  }
   models::qwen::vision::DeviceInput vision_input_;
   std::vector<float> h_logits_;
   PromptHiddenBuffer h_prompt_hidden_;
-  PromptHiddenBuffer h_prompt_hidden_spare_;
   std::vector<float> h_verification_hidden_;
   std::vector<float> h_verification_logits_;
   std::vector<float> h_last_hidden_;
@@ -781,17 +756,7 @@ private:
   GpuSamplingWorkspace sampling_workspace_;
   std::optional<tokenization::TokenId> next_token_;
   bool capture_prompt_hidden_{false};
-  std::function<void(std::span<const float>, std::size_t, std::size_t)>
-      prompt_hidden_sink_;
-  std::size_t prompt_sink_row_{0};
-  // The draft is primed on a worker thread so the next chunk's GPU work keeps
-  // flowing; jobs run in chunk order and a bank's buffer is reused only after
-  // its job has finished.
-  std::shared_future<void> prompt_sink_chain_;
-  std::array<std::shared_future<void>, 2> prompt_sink_bank_;
-  void FinishPromptSinks();
   bool replaying_ssm_state_{false};
-  bool moe_warmed_{false};
 };
 
 }  // namespace gufo::hip

@@ -1,16 +1,16 @@
 ---
 name: benchmark-model
-description: Measure every retained number in a Gufo model's BENCHMARKS.md on Strix Halo gfx1151 over HTTP, run the same workload against the reference project's OpenAI-compatible server (llama.cpp, audio.cpp, ...), and report the gain per cell.
+description: Measure every retained number in a Gufo model's BENCHMARKS.md on RDNA 3.5 hardware (gfx1151 Strix Halo, gfx1150 Strix Point) over HTTP, run the same workload against the reference project's OpenAI-compatible server (llama.cpp, audio.cpp, ...), and report the gain per cell.
 metadata:
   origin: gufo
 ---
 
 # Benchmark a model
 
-Fill or refresh `docs/models/<model>/BENCHMARKS.md` for one model. Which
+Fill or refresh `docs/internal/models/<model>/BENCHMARKS.md` for one model. Which
 tables exist and which external project is the comparison baseline depend on
 the model category below. Read the model's `README.md`, `BENCHMARKS.md` and
-`QUALITY.md` first, then [docs/BENCHMARKS.md](../../../docs/BENCHMARKS.md)
+`QUALITY.md` first, then [docs/internal/benchmarks.md](../../../docs/internal/benchmarks.md)
 for methodology. Follow the user's machine, time and Git instructions.
 
 ## Start
@@ -41,17 +41,16 @@ Use **HTTP on both sides** by default so the prompt, timed scope
 and transport are identical: Gufo through `gufo serve`, the reference through
 its own OpenAI-compatible server. `gufo bench` and the standalone CLIs are
 kernel-iteration tools unless the user authorizes a native reference benchmark.
-For DeepSeek, the user permits `ds4-bench` single-session AR/DSpark comparisons.
-Match prompt tokens, prefill interval, decode accounting and cache frontier first;
-label the native timing scope. Never silently compare it with whole-request HTTP
-wall time. `ds4-bench` does not implement C>1.
+For an authorized native comparison, match prompt tokens, prefill interval,
+decode accounting and cache frontier first; label the native timing scope.
+Never silently compare it with whole-request HTTP wall time.
 
-The driver is `tools/bench/model-bench.py`. `docs/models/<model>/artifacts/bench.json`
+The driver is `tools/bench/model-bench.py`. `docs/internal/models/<model>/artifacts/bench.json`
 declares the category, variant ids, sweep grid, workloads and reference server
 flags; model file paths are passed on the command line. The driver launches
 the right server itself on a private port, runs one target at a time, writes
 one JSON per table (and per mode for concurrency tables) into
-`docs/models/<model>/artifacts/`, and renders the Markdown tables between
+`docs/internal/models/<model>/artifacts/`, and renders the Markdown tables between
 `<!-- bench:<table> -->` markers in `BENCHMARKS.md`:
 
 ```sh
@@ -91,14 +90,16 @@ in a refresh, blank those cells to `TODO` by hand rather than leave an old
 number next to a fresh reference. Reference cells always come from
 artifacts. It draws one SVG chart per
 table with data into
-`docs/models/<model>/artifacts/charts/` (matplotlib, deterministic output),
+`docs/internal/models/<model>/artifacts/charts/` (matplotlib, deterministic output),
 placed as an image line right after the table. Tables stay the source of
 truth for agents; charts are an addition for readers. `--no-charts` skips them.
 
 Starting a new model: copy `assets/llm-bench-template.json` to
-`docs/models/<model>/artifacts/bench.json` and
+`docs/internal/models/<model>/artifacts/bench.json` and
 `assets/llm-benchmarks-template.md` to the card, replace the placeholders,
-delete the tables the model does not have, and render. The template mirrors
+delete the tables the model does not have (and the `speculative` block for a
+model without a speculative mode; its loading table then loads AR), and render.
+The template mirrors
 the Qwen3.8-Flash-Next card, including which prose belongs next to each
 table.
 
@@ -112,15 +113,12 @@ against); `tables` keyed by table id with that table's workload, and
 `GET /ready` on Gufo and `GET /health` on llama-server.
 
 Select reference runtimes explicitly: `nix shell .#llama-cpp-reference` for
-Qwen AR/DFlash2, `.#llama-cpp-mtp-reference` for Flash-Next MTP, or
-`.#ds4-reference` for DeepSeek AR/DSpark. Combine the two llama packages when
-refreshing both modes. None is part of Gufo, the default dev shell or hosted
-checks. Preserve the pinned recipes under `.devops/nix`; do not use ad-hoc builds.
-Antirez readiness is `/v1/models`. Its HTTP payload lacks stage timings;
-`tools/ds4/server_metrics.py` reads the pinned server's existing prompt-done
-and final-decode timers, verifies token counts and retains the per-request
-cohort durations. Do not substitute client wall time or infer client IDs from
-interleaved log lines. Qualify prepared-prefix reuse before publishing C>1.
+Qwen AR/DFlash2, or `.#llama-cpp-mtp-reference` for Flash-Next MTP. Combine
+the two packages when refreshing both modes. Neither is part of Gufo, the
+default dev shell or hosted checks. Preserve the pinned recipes under
+`.devops/nix`; do not use ad-hoc builds. A reference whose HTTP payload lacks
+stage timings sets `stage_timings: false` and fails before loading; do not
+substitute client wall time. Qualify prepared-prefix reuse before publishing C>1.
 
 Request-level timing comes from the response, not the client clock, whenever
 the server provides it: Gufo and llama-server both return llama.cpp-compatible
@@ -157,8 +155,7 @@ and the table says so.
    `context` to raise. Run model jobs sequentially; nothing else on the GPU.
 4. Before publishing a speed refresh of unchanged code, run the model's fast
    correctness suite when it has one (Qwen3.8 27B: `nix develop -c python3
-   tools/qwen27b/check.py fast`; DeepSeek: `nix develop -c tools/ds4/check.py fast`;
-   Flash-Next has no dedicated fast model suite). Contract tests and concurrency
+   tools/qwen27b/check.py fast`; Flash-Next has no dedicated fast model suite). Contract tests and concurrency
    hashes do not replace independent model qualification; the full
    `QUALITY.md` suites are for changed kernels or models. Greedy speculative output must match AR token
    IDs in the model checks. HTTP runs retain completion hashes: concurrency
@@ -171,7 +168,7 @@ and the table says so.
 5. A supported cell without a current qualified measurement is `TODO`, never a
    stale number; an unsupported comparison is `N/A`. Keep measurement dates;
    do not sum stage medians into a headline.
-6. Retained JSON goes to `docs/models/<model>/artifacts/`; raw samples,
+6. Retained JSON goes to `docs/internal/models/<model>/artifacts/`; raw samples,
    traces, audio, images and videos stay in the ignored top-level `artifacts/`.
 
 ## Results-card format
@@ -221,7 +218,7 @@ Every headline table carries the reference project next to Gufo:
 - A reference cell the host cannot produce for hardware reasons — the
   reference is OOM-killed at the required context, the model does not fit —
   is `N/A`. Missing reference features that prevent a close comparison are also
-  `N/A`, with a concise reason. `TODO` means a supported measurement is pending. Declare `N/A` cells in `docs/models/<model>/artifacts/unavailable.json`
+  `N/A`, with a concise reason. `TODO` means a supported measurement is pending. Declare `N/A` cells in `docs/internal/models/<model>/artifacts/unavailable.json`
   (`{"<table id>": {"<row label>" | "*": "<reason>"}}`; the suffix
   `-speculative` on a concurrency table id targets only its speculative
   reference column) and state the reason under the table. `render` prints
@@ -242,7 +239,11 @@ around them (dates, acceptance notes, caveats) is hand-maintained.
 
 ## LLM (GGUF text and vision models)
 
-Models: `deepseek-v4-flash`, `qwen3.8-27b`, `qwen3.8-flash-next`.
+Models: `deepseek-v4.1-flash`, `inkling-2-mini`, `qwen3.8-27b`, `qwen3.8-flash-next`.
+Inkling reference: llama.cpp `4c92c5bfb` (the pinned b11069 predates the
+model), passed with `--reference-binary`; it cannot load the DFlash2 drafter,
+so its DFlash2 and loading cells are N/A. Inkling thinks even with thinking off;
+completion hashes include the streamed reasoning.
 Qwen reference: **llama.cpp** `llama-server`, same GGUF, ROCm build,
 `-ngl 999 -fa on --cache-reuse 0 --cache-ram 0 --jinja --reasoning off`,
 `-np C` and total `-c` covering every session's context. `--cache-ram 0`
@@ -257,17 +258,6 @@ Gufo: `gufo serve llm --think off --max-pending-per-client 8`, greedy, seed
 (llama.cpp `-np C -c 4096·C`) for concurrency tables, and attaches `--mmproj`
 only for the image-encoder table. The sweep parameters are identical across
 the three models so the documents stay comparable.
-
-DeepSeek reference: **antirez/ds4**, pinned by `.#ds4-reference`, same target
-and DSpark GGUF. The server uses `--rocm --ctx <per-session-capacity>`;
-AR C>1 adds `--batched-session C`. At pin `0aaea5a2`, any `--batched-session`
-value disables DSpark on ROCm, including 1. Omit it for C1 DSpark; keep C>1
-DSpark reference cells N/A until a build supports them. DSpark adds
-`--dspark --mtp-model <support>`. Disable
-thinking in each HTTP request. Native `ds4-bench` supports the sidecar but
-uses one session; its `ctx_tokens` is the post-prefill frontier, not cached
-depth, and `prefill_tokens` is the increment from the preceding frontier.
-Reject short/EOS-truncated rows and retain full `gen_tps`, not steady-only rates.
 
 Tables (append `-<quant>` for several quantizations, e.g. `single-ar-q4`);
 place loading immediately before memory in the rendered card:
@@ -297,6 +287,11 @@ place loading immediately before memory in the rendered card:
    output: the mixed workload asks for a detailed summary
    and a story (generic prose, `workload: prose`); the repetitive workload
    asks the model to copy the passage word for word (`workload: repetition`).
+   Chat models may reason before copying (Inkling 2 Mini spends 256 tokens
+   on it even with thinking off); `workload: raw-copy` sends the prefix and
+   passage as one text completion (`/v1/completions`) ending in a copy cue,
+   so the copy starts at the first generated token. Gufo's text completions
+   carry no `gufo` usage block; their prefill follows from the token counts.
    The AR depth table uses the prose task; keep one AR workload for each
    fixed depth and batch configuration instead of repeating it by text category.
    The table's `workloads` map retains `single-<spec>` and
@@ -342,10 +337,6 @@ place loading immediately before memory in the rendered card:
    distinct `id_slot` values in both phases. Validate that each measured
    request reuses the entire prompt (at most four final tokens may be reevaluated)
    and generates all 128 tokens. Retain preparation evidence separately.
-   Antirez DS4 uses a zero-output preparation request because generating a
-   token advances its live cache past the prompt. Gufo DS4 first builds a C1
-   prompt checkpoint, then prepares the concurrent sessions from it to keep
-   prefill arithmetic consistent. Record both choices in the artifacts.
    llama.cpp's recurrent checkpoint is four tokens before the prompt frontier;
    other models may only need the final token for logits. This avoids mixing
    Gufo's active decode clock with llama.cpp's elapsed

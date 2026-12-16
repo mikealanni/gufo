@@ -3,11 +3,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <gufo/ext/experimental/dispatch_telemetry.hpp>
+#include <gufo/ext/experimental/hip_utils.hpp>
 #include <stdexcept>
 #include <utility>
-
-#include "src/core/hip/detail/dispatch_telemetry.hpp"
-#include "src/core/hip/hip_utils.hpp"
 
 namespace gufo::hip {
 namespace {
@@ -71,14 +70,8 @@ QwenGpuExecutor::QwenGpuExecutor(std::shared_ptr<const QwenGpuModel> model,
 }
 
 QwenGpuExecutor::~QwenGpuExecutor() {
-  for (int b = 0; b < 2; ++b) {
-    if (iu4_tiles_[b] != nullptr)
-      (void)hipFree(iu4_tiles_[b]);
-    if (iu4_scales_[b] != nullptr)
-      (void)hipFree(iu4_scales_[b]);
-    if (iu4_npu_half_[b] != nullptr)
-      (void)hipFree(iu4_npu_half_[b]);
-  }
+  if (continuation_hooks_)
+    continuation_hooks_->BeforeRelease();
   (void)hipStreamSynchronize(arena_.stream);
   for (const auto event : prefill_events_) {
     if (event)
@@ -136,6 +129,13 @@ QwenGpuMemoryUsage QwenGpuExecutor::GetMemoryUsage() const {
 }
 
 void QwenGpuExecutor::Reset() noexcept {
+  try {
+    if (continuation_hooks_)
+      continuation_hooks_->BeforeReset();
+  } catch (...) {
+    reset_failure_ = std::current_exception();
+    return;
+  }
   replaying_ssm_state_ = false;
   next_token_.reset();
   h_prompt_hidden_.Clear();
@@ -146,11 +146,13 @@ void QwenGpuExecutor::Reset() noexcept {
   last_hidden_offset_ = 0;
   try {
     arena_.Reset();
+    if (continuation_hooks_)
+      continuation_hooks_->AfterReset();
     reset_failure_ = nullptr;
   } catch (...) {
     reset_failure_ = std::current_exception();
   }
-  graph_executor_.Reset();
+  ResetGraphs();
 }
 
 std::unique_ptr<QwenGpuSnapshot> QwenGpuExecutor::SaveSnapshot(
@@ -170,11 +172,12 @@ void QwenGpuExecutor::ConfigureVision(
     prompt->rope.Validate(arena_.GetMaxContext());
   vision_input_.Configure(std::move(prompt), std::move(encoder), arena_.stream);
   if (previous != vision_input_.rope())
-    graph_executor_.Reset();
+    ResetGraphs();
 }
 
 void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   CheckReset();
+  models::qwen::ContinuationRestore restore(continuation_hooks_);
   replaying_ssm_state_ = false;
   next_token_.reset();
   h_prompt_hidden_.Clear();
@@ -185,13 +188,15 @@ void QwenGpuExecutor::RestoreSnapshot(const QwenGpuSnapshot& snapshot) {
   last_hidden_offset_ = 0;
   arena_.RestoreSnapshot(snapshot);
   vision_input_.RestoreLayout(snapshot.vision_layout_, arena_.stream);
-  graph_executor_.Reset();
+  ResetGraphs();
+  restore.Commit(snapshot.ValidContext());
 }
 
 void QwenGpuExecutor::RestoreCompactSnapshot(
     std::span<const std::uint8_t> payload,
     std::uint32_t expected_valid_context) {
   CheckReset();
+  models::qwen::ContinuationRestore restore(continuation_hooks_);
   replaying_ssm_state_ = false;
   next_token_.reset();
   h_prompt_hidden_.Clear();
@@ -203,7 +208,8 @@ void QwenGpuExecutor::RestoreCompactSnapshot(
   arena_.RestoreCompactSnapshot(payload, expected_valid_context);
   vision_input_.RestoreLayout(QwenGpuSnapshot::ReadRopeLayout(payload),
                               arena_.stream);
-  graph_executor_.Reset();
+  ResetGraphs();
+  restore.Commit(expected_valid_context);
 }
 
 void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
@@ -211,21 +217,29 @@ void QwenGpuExecutor::SaveState(std::uint32_t valid_context) {
   replaying_ssm_state_ = false;
   arena_.SaveState(valid_context);
   if (arena_.BeginSsmReplayCapture()) {
-    graph_executor_.Reset();
+    ResetGraphs();
   }
+  if (continuation_hooks_)
+    continuation_hooks_->AfterSaveState();
 }
 
 void QwenGpuExecutor::RestoreState() {
   CheckReset();
+  models::qwen::ContinuationRestore restore(continuation_hooks_, true);
   if (arena_.IsSsmReplayCaptureActive())
     arena_.DisableSsmReplayCapture();
   arena_.RestoreState();
   replaying_ssm_state_ = true;
+  restore.Commit(arena_.saved_context_);
+  if (continuation_hooks_)
+    continuation_hooks_->AfterSaveState();
 }
 
 void QwenGpuExecutor::FinishVerification() {
   CheckReset();
   arena_.DisableSsmReplayCapture();
+  if (continuation_hooks_)
+    continuation_hooks_->AfterFinishVerification();
 }
 
 void QwenGpuExecutor::ReplaySsmState(std::uint32_t position,
@@ -316,6 +330,8 @@ tokenization::TokenId QwenGpuExecutor::SampleCachedLogits(
   HIP_CHECK(hipMemcpyAsync(scratch.decode.logits.data(), logits.data(),
                            logits.size_bytes(), hipMemcpyHostToDevice,
                            arena_.stream));
+  if (continuation_hooks_)
+    continuation_hooks_->AfterLogits();
   return SampleLastLogits(sampler);
 }
 
@@ -487,7 +503,6 @@ std::vector<tokenization::TokenId> QwenGpuExecutor::Generate(
     const models::GenerationOptions& options,
     const std::function<bool(tokenization::TokenId, std::string_view)>&
         on_token) {
-  next_token_.reset();
   Reset();
   return GenerateFromPrefix(prompt_tokens, 0, options, on_token);
 }

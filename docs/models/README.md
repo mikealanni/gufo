@@ -1,40 +1,31 @@
 # Models
 
-Linux x86-64 / AMD Strix Halo gfx1151 is the production target. Build with
-`nix build`; Python/reference toolchains are development-only. Model weights
-are downloaded separately and are not part of the runtime package.
+These are the official models: the ones Gufo releases build in and the
+maintainers test on AMD Strix Halo. Each page lists the files to download, how
+to run the model and what speed to expect.
 
+<!-- BEGIN GENERATED MODEL TABLE -->
 | Model | Weights / supported inputs | Guide |
 | --- | --- | --- |
-| DeepSeek V4 Flash | Flash 0731 mixed IQ2/Q2/Q8 GGUF; text | [Usage and modes](deepseek-v4-flash/README.md) |
-| Qwen3.8 27B | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b/README.md) |
-| Qwen3.6 35B-A3B | UD-Q4_K_XL GGUF; text | [Usage and modes](qwen3.6-35b-a3b/README.md) |
-| Qwen4 35B-A3B | UD-Q4_K_XL GGUF + Q8_0 MTP sidecar; text | [Usage and modes](qwen4-35b-a3b/README.md) |
-| Inkling 2 Mini | UD-Q4_K_XL GGUF + optional DSpark drafter; text | [Usage and modes](inkling/README.md) |
-| Qwen3.8 Flash-Next | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next/README.md) |
-| GLM-5.3 Flash | AJ-IQ2_XXS / RCO-152E Q3_K_M sharded GGUF; text | [Usage and modes](glm53-flash/README.md) |
-| Qwen3-ASR 1.7B | BF16 safetensors; audio to text | [Usage](qwen3-asr/README.md) |
-| Qwen3-TTS 12Hz 1.7B | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts/README.md) |
-| Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1/README.md) |
-| MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3/README.md) |
+| DeepSeek V4.1 Flash | Flash 1214 UD-IQ2_XXS or UD-Q2_K_XL GGUF, streamed experts; text and images | [Usage](deepseek-v4.1-flash.md) |
+| EmbeddingGemma 2 | BF16 safetensors; text/image to embeddings | [Usage](embeddinggemma-2.md) |
+| Inkling 2 Mini | Unsloth UD-Q4_K_XL GGUF; text/images | [Usage](inkling-2-mini.md) |
+| Loom packages | loom-fun packages: GGUF models on AMD Loom kernels | [Usage](loom.md) |
+| MiniMax H3 FL2VA | Pinned safetensors; text to audiovisual output | [Presets and usage](minimax-h3.md) |
+| Qwen-Image-2.1 | BF16 safetensors; generation and image editing | [Usage](qwen-image-2.1.md) |
+| Qwen3-ASR 1.7B | BF16 safetensors; audio to text | [Usage](qwen3-asr.md) |
+| Qwen3-Reranker 0.6B | BF16 safetensors; query and text documents to relevance scores | [Usage](qwen3-reranker-0.6b.md) |
+| Qwen3-TTS 12Hz 1.7B | BF16 safetensors; text/reference audio to speech | [Voice modes](qwen3-tts.md) |
+| Qwen3.8 27B | Q4/Q8 GGUF; text/images | [Usage and modes](qwen3.8-27b.md) |
+| Qwen3.8 Flash-Next | Sharded Q4 GGUF; text/images | [Usage and modes](qwen3.8-flash-next.md) |
+| Qwen4 35B-A3B | Sharded Q4/Q8 GGUF; text/images | [Usage](qwen4-35b-a3b.md) |
+| YuE2 3B | BF16 safetensors and an FP32 Oobleck decoder; style and lyrics to a 48 kHz stereo song with an ABC score | [Usage](yue2.md) |
+<!-- END GENERATED MODEL TABLE -->
 
-Each model folder contains:
+Install a model's weights with `gufo model install <id>`, as each page shows;
+see [model files](../install.md#model-files).
+Every speed on these pages was measured on Strix Halo with 128 GB of memory,
+on the date given next to it.
 
-- `README.md`: model card, acquisition, usage and modes.
-- `BENCHMARKS.md`: current retained measurements, scope/date and TODO cells.
-- `QUALITY.md`: measured quality, reference/scope, replay guarantees and unresolved gaps.
-- `EXPERIMENTS.md`: short retained/rejected decisions.
-- `artifacts/`: only useful machine-readable results/calibration, when present.
-
-Keep executable fixtures with their tests. New logit/trace dumps and local
-profiles belong in ignored top-level `artifacts/`; commit only independent
-reference evidence needed by a maintained check. Old experiment records remain
-in Git history. See [benchmark methodology](../BENCHMARKS.md).
-
-Quality reports distinguish agreement with an independent model implementation
-from consistency between Gufo execution modes. Greedy speculative decoding
-should reproduce AR; sampled speculation can use different random draws.
-Seeded replay is checked within the same execution configuration.
-For numerical comparisons, lower KL divergence, total variation, relative L2
-and word-error rate are better; higher cosine similarity and image PSNR are
-better. These bounded checks are not broad capability or perceptual scores.
+Community extensions add other models and variants; see
+[extensions](../extensions.md).

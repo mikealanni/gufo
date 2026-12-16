@@ -2,12 +2,12 @@
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <gufo/ext/experimental/hip_utils.hpp>
 #include <limits>
 #include <stdexcept>
 
-#include "src/core/hip/hip_utils.hpp"
+#include "src/families/qwen/kernels/ops/ssm.hpp"
 #include "src/models/qwen/hip/executor.hpp"
-#include "src/models/qwen/hip/ops/ssm.hpp"
 
 namespace gufo::hip {
 
@@ -101,35 +101,8 @@ std::uint64_t QwenGpuArena::RecurrentIoIdentity() const noexcept {
 std::size_t QwenGpuArena::SsmReplayLogBytes(const core::ModelConfig& config,
                                             std::size_t capacity) {
   return static_cast<std::size_t>(config.SsmLayerCount()) * capacity *
-         (config.SsmQkvSize() + 2 * config.ssm_time_step_rank) * sizeof(float);
-}
-
-bool QwenGpuArena::EnsureSsmReplayCapacity(std::size_t rows) {
-  // One pass always fits its rows in a power-of-two ring with the capture's
-  // initial capacity as the floor.
-  std::size_t capacity = kSsmReplayCapacity;
-  while (capacity < rows) {
-    capacity *= 2;
-  }
-  if (capacity <= replay_capacity_) {
-    return false;
-  }
-  // The captures of an old ring are unreadable; every caller starts a new
-  // pass afterwards, and the next one re-allocates at the new capacity.
-  if (d_ssm_replay_qkv_ != nullptr) {
-    HIP_CHECK(hipFree(d_ssm_replay_qkv_));
-    HIP_CHECK(hipFree(d_ssm_replay_alpha_));
-    HIP_CHECK(hipFree(d_ssm_replay_beta_));
-    HIP_CHECK(hipFree(d_ssm_replay_enabled_));
-    d_ssm_replay_qkv_ = nullptr;
-    d_ssm_replay_alpha_ = nullptr;
-    d_ssm_replay_beta_ = nullptr;
-    d_ssm_replay_enabled_ = nullptr;
-  }
-  replay_capacity_ = capacity;
-  replay_captured_positions_ = 0;
-  replay_capture_active_ = false;
-  return true;
+         (config.SsmQkvSize() + 2 * std::size_t{config.ssm_time_step_rank}) *
+         sizeof(float);
 }
 
 bool QwenGpuArena::AllocateSsmReplayLog() {
@@ -147,7 +120,35 @@ bool QwenGpuArena::AllocateSsmReplayLog() {
   HIP_CHECK(
       hipMalloc(&d_ssm_replay_beta_,
                 layer_slots * config_.ssm_time_step_rank * sizeof(float)));
-  HIP_CHECK(hipMalloc(&d_ssm_replay_enabled_, sizeof(std::uint32_t)));
+  if (d_ssm_replay_enabled_ == nullptr)
+    HIP_CHECK(hipMalloc(&d_ssm_replay_enabled_, sizeof(std::uint32_t)));
+  return true;
+}
+
+bool QwenGpuArena::EnsureSsmReplayCapacity(std::size_t rows) {
+  if (rows <= replay_capacity_)
+    return false;
+  // Positions captured so far belong to a ring of the old size. A pass grows
+  // the ring only before it captures anything.
+  if (replay_capture_active_ && replay_captured_positions_ != 0)
+    throw std::logic_error("SSM replay ring grows while rows are captured");
+  replay_captured_positions_ = 0;
+  std::size_t capacity = replay_capacity_;
+  while (capacity < rows)
+    capacity *= 2;
+  if (d_ssm_replay_qkv_ == nullptr) {
+    replay_capacity_ = capacity;
+    return false;
+  }
+  HIP_CHECK(hipStreamSynchronize(stream));
+  HIP_CHECK(hipFree(d_ssm_replay_qkv_));
+  HIP_CHECK(hipFree(d_ssm_replay_alpha_));
+  HIP_CHECK(hipFree(d_ssm_replay_beta_));
+  d_ssm_replay_qkv_ = nullptr;
+  d_ssm_replay_alpha_ = nullptr;
+  d_ssm_replay_beta_ = nullptr;
+  replay_capacity_ = capacity;
+  (void)AllocateSsmReplayLog();
   return true;
 }
 
@@ -194,6 +195,7 @@ SsmReplayCapture QwenGpuArena::GetSsmReplayCapture() const noexcept {
       .beta = d_ssm_replay_beta_,
       .position = d_prompt_tokens + 1,
       .enabled = d_ssm_replay_enabled_,
+      .capacity = static_cast<std::uint32_t>(replay_capacity_),
   };
 }
 

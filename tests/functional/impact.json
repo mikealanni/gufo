@@ -18,68 +18,1297 @@
     "tokenization"
   ],
   "profiles": {
-    "qwen27-q4/off": {"model": "qwen27-q4", "mode": "off", "vision": true},
-    "qwen27-q4/dflash2": {"model": "qwen27-q4", "mode": "dflash2", "vision": true},
-    "qwen27-q8/off": {"model": "qwen27-q8", "mode": "off", "vision": true},
-    "qwen27-q8/dflash2": {"model": "qwen27-q8", "mode": "dflash2", "vision": true},
-    "flash-next-q4/off": {"model": "flash-next-q4", "mode": "off", "vision": true},
-    "flash-next-q4/mtp": {"model": "flash-next-q4", "mode": "mtp", "vision": true},
-    "deepseek4/off": {"model": "deepseek4", "mode": "off", "vision": false},
-    "deepseek4/dspark": {"model": "deepseek4", "mode": "dspark", "vision": false}
+    "qwen27-q4/off": {
+      "model": "qwen27-q4",
+      "mode": "off",
+      "vision": true
+    },
+    "qwen27-q4/dflash2": {
+      "model": "qwen27-q4",
+      "mode": "dflash2",
+      "vision": true
+    },
+    "qwen27-q8/off": {
+      "model": "qwen27-q8",
+      "mode": "off",
+      "vision": true
+    },
+    "qwen27-q8/dflash2": {
+      "model": "qwen27-q8",
+      "mode": "dflash2",
+      "vision": true
+    },
+    "flash-next-q4/off": {
+      "model": "flash-next-q4",
+      "mode": "off",
+      "vision": true
+    },
+    "flash-next-q4/dflash2": {
+      "model": "flash-next-q4",
+      "mode": "dflash2",
+      "vision": true
+    },
+    "deepseek41/dspark": {
+      "model": "deepseek41",
+      "mode": "dspark",
+      "vision": true
+    },
+    "deepseek41/off": {
+      "model": "deepseek41",
+      "mode": "off",
+      "vision": true
+    },
+    "inkling-2-mini/dflash2": {
+      "model": "inkling-2-mini",
+      "mode": "dflash2",
+      "vision": true
+    },
+    "inkling-2-mini/off": {
+      "model": "inkling-2-mini",
+      "mode": "off",
+      "vision": true
+    },
+    "qwen4-35b-a3b-q4/dflash2": {
+      "model": "qwen4-35b-a3b-q4",
+      "mode": "dflash2",
+      "vision": true
+    },
+    "qwen4-35b-a3b-q4/off": {
+      "model": "qwen4-35b-a3b-q4",
+      "mode": "off",
+      "vision": true
+    },
+    "qwen4-35b-a3b-q8/dflash2": {
+      "model": "qwen4-35b-a3b-q8",
+      "mode": "dflash2",
+      "vision": true
+    },
+    "qwen4-35b-a3b-q8/off": {
+      "model": "qwen4-35b-a3b-q8",
+      "mode": "off",
+      "vision": true
+    }
   },
   "suites": {
-    "discovery": {"covers": ["discovery"], "uses": [], "status": "active", "configuration": "standard", "vision_required": false},
-    "messages-count-tokens": {"covers": ["accounting", "tool-schemas"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "messages-image-counts": {"covers": ["accounting", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "responses": {"covers": ["framing", "streaming"], "uses": ["tokenization", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "stops": {"covers": ["framing", "limits"], "uses": ["tokenization", "sampling", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "conversation": {"covers": ["continuation", "framing", "vision"], "uses": ["tokenization", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "image-inputs": {"covers": ["vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
-    "image-count": {"covers": ["accounting", "limits", "structured", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
-    "tool-images": {"covers": ["continuation", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "profiles": ["qwen27-q4/off", "qwen27-q4/dflash2", "qwen27-q8/off", "qwen27-q8/dflash2", "flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "standard", "vision_required": true},
-    "structured": {"covers": ["structured"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "structured-limits": {"covers": ["limits", "structured"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-reasoning": {"covers": ["continuation", "framing", "tools"], "uses": ["tokenization", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-streaming": {"covers": ["limits", "streaming", "tools"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "reasoning-separator": {"covers": ["continuation", "framing", "structured"], "uses": ["tokenization", "sampling", "limits", "scheduling", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "reasoning-budget": {"covers": ["framing", "sampling", "streaming"], "uses": ["tokenization", "limits", "scheduling", "continuation", "generation"], "status": "active", "configuration": "standard", "vision_required": false, "tier": "release", "escalate": ["src/core/sampling.*", "src/core/speculative/**", "src/cli/serve/sampling_request.hpp", "tests/functional/reasoning_budget.py"]},
-    "tools": {"covers": ["tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "auto-tools": {"covers": ["tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-edges": {"covers": ["tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-agent": {"covers": ["limits", "tool-schemas", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-agent-loop": {"covers": ["continuation", "tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-history": {"covers": ["limits", "tool-schemas", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "messages-tools": {"covers": ["continuation", "streaming", "tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-untyped": {"covers": ["limits", "tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-mixed": {"covers": ["limits", "structured", "tool-schemas", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-native-schemas": {"covers": ["tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-choice-cache": {"covers": ["continuation", "tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-parameter-order": {"covers": ["tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-native-types": {"covers": ["tool-schemas", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "tool-schema-edges": {"covers": ["limits", "tool-schemas", "tools"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "sampling-defaults": {"covers": ["sampling"], "uses": ["tokenization", "framing", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "sampling-ranges": {"covers": ["sampling"], "uses": ["tokenization", "framing", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "batch": {"covers": ["scheduling", "streaming"], "uses": ["tokenization", "framing", "sampling", "limits", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "long-context": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "single-session", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "src/models/qwen38_flash_next/**"]},
-    "state-edges": {"covers": ["limits", "tool-schemas", "tools", "vision"], "uses": ["tokenization", "framing", "sampling", "scheduling", "continuation", "structured", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "progress": {"covers": ["limits", "scheduling", "streaming", "vision"], "uses": ["tokenization", "framing", "sampling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "stream-start": {"covers": ["scheduling", "streaming"], "uses": ["tokenization", "framing", "sampling", "limits", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "prefill-scheduling": {"covers": ["scheduling"], "uses": ["tokenization", "framing", "sampling", "limits", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "metrics": {"covers": ["accounting", "streaming"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "continuation", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "cache-edits": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "cache-growth": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "tests/functional/cache_growth.py"]},
-    "cache-depth": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "single-session", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "src/models/qwen38_flash_next/**", "tests/functional/cache_depth.py"]},
-    "cache-stalls": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "scheduling", "generation"], "status": "active", "profiles": ["flash-next-q4/off", "flash-next-q4/mtp"], "configuration": "cache-stalls", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "tests/functional/cache_stalls.py"]},
-    "cache-rotation": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "single-session", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "tests/functional/cache_rotation.py"]},
-    "cache-concurrency": {"covers": ["continuation", "scheduling"], "uses": ["tokenization", "framing", "sampling", "limits", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "tests/functional/cache_concurrency.py"]},
-    "cache-shared-prefix": {"covers": ["continuation", "scheduling"], "uses": ["tokenization", "framing", "sampling", "limits", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "tests/functional/cache_shared_prefix.py"]},
-    "cache-bridge": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "cache-pressure", "vision_required": false, "tier": "release", "escalate": ["src/cache/**", "src/cli/serve/continuation_*", "src/cli/serve/component_text_cache.*", "src/cli/serve/component_cache_metrics.hpp", "src/cli/serve/text_generation_scheduler.*", "src/cli/serve/text_model_runner.*", "src/models/qwen38_flash_next/continuation_*", "tests/functional/cache_bridge.py"]},
-    "cache-compaction": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "deferred", "configuration": "single-session", "vision_required": false},
-    "cache-transforms": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "deferred", "configuration": "standard", "vision_required": false},
-    "cache-pressure": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "deferred", "configuration": "cache-pressure", "vision_required": false},
-    "cache-messages-loop": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "deferred", "configuration": "standard", "vision_required": false},
-    "system-injection": {"covers": ["continuation", "framing"], "uses": ["tokenization", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false},
-    "cache": {"covers": ["continuation"], "uses": ["tokenization", "framing", "sampling", "limits", "scheduling", "structured", "tool-schemas", "generation"], "status": "active", "configuration": "standard", "vision_required": false}
+    "logprobs": {
+      "covers": [
+        "sampling",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "responses-logprobs": {
+      "covers": [
+        "sampling",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "discovery": {
+      "covers": [
+        "discovery"
+      ],
+      "uses": [],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "openai-count-tokens": {
+      "covers": [
+        "accounting",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "messages-count-tokens": {
+      "covers": [
+        "accounting",
+        "tool-schemas"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "messages-image-counts": {
+      "covers": [
+        "accounting",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "responses": {
+      "covers": [
+        "framing",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "stops": {
+      "covers": [
+        "framing",
+        "limits"
+      ],
+      "uses": [
+        "tokenization",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "conversation": {
+      "covers": [
+        "continuation",
+        "framing",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "image-inputs": {
+      "covers": [
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "profiles": [
+        "qwen27-q4/off",
+        "qwen27-q4/dflash2",
+        "qwen27-q8/off",
+        "qwen27-q8/dflash2",
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "configuration": "standard",
+      "vision_required": true
+    },
+    "image-count": {
+      "covers": [
+        "accounting",
+        "limits",
+        "structured",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "profiles": [
+        "qwen27-q4/off",
+        "qwen27-q4/dflash2",
+        "qwen27-q8/off",
+        "qwen27-q8/dflash2",
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "configuration": "standard",
+      "isolation": "server",
+      "vision_required": true,
+      "tier": "release"
+    },
+    "tool-images": {
+      "covers": [
+        "continuation",
+        "tools",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "profiles": [
+        "qwen27-q4/off",
+        "qwen27-q4/dflash2",
+        "qwen27-q8/off",
+        "qwen27-q8/dflash2",
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "configuration": "standard",
+      "isolation": "server",
+      "vision_required": true,
+      "tier": "release"
+    },
+    "image-detail": {
+      "covers": [
+        "continuation",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "generation"
+      ],
+      "status": "active",
+      "profiles": [
+        "qwen27-q4/off",
+        "qwen27-q4/dflash2",
+        "qwen27-q8/off",
+        "qwen27-q8/dflash2",
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "configuration": "standard",
+      "vision_required": true,
+      "tier": "release"
+    },
+    "structured": {
+      "covers": [
+        "structured"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "structured-limits": {
+      "covers": [
+        "limits",
+        "structured"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-reasoning": {
+      "covers": [
+        "continuation",
+        "framing",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-streaming": {
+      "covers": [
+        "limits",
+        "streaming",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "reasoning-separator": {
+      "covers": [
+        "continuation",
+        "framing",
+        "structured"
+      ],
+      "uses": [
+        "tokenization",
+        "sampling",
+        "limits",
+        "scheduling",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "reasoning-budget": {
+      "covers": [
+        "framing",
+        "sampling",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "limits",
+        "scheduling",
+        "continuation",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/sampling/sampling.*",
+        "src/runtime/speculative/**",
+        "src/serving/text/sampling_request.hpp",
+        "tests/functional/reasoning_budget.py"
+      ]
+    },
+    "tools": {
+      "covers": [
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "auto-tools": {
+      "covers": [
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-edges": {
+      "covers": [
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-agent": {
+      "covers": [
+        "limits",
+        "tool-schemas",
+        "tools",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-agent-loop": {
+      "covers": [
+        "continuation",
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-history": {
+      "covers": [
+        "limits",
+        "tool-schemas",
+        "tools",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "messages-tools": {
+      "covers": [
+        "continuation",
+        "streaming",
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-untyped": {
+      "covers": [
+        "limits",
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-mixed": {
+      "covers": [
+        "limits",
+        "structured",
+        "tool-schemas",
+        "tools",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-native-schemas": {
+      "covers": [
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-choice-cache": {
+      "covers": [
+        "continuation",
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-parameter-order": {
+      "covers": [
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-native-types": {
+      "covers": [
+        "tool-schemas",
+        "tools",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "tool-type-unions": {
+      "covers": [
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "tool-schema-edges": {
+      "covers": [
+        "limits",
+        "tool-schemas",
+        "tools"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "sampling-defaults": {
+      "covers": [
+        "sampling"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "sampling-ranges": {
+      "covers": [
+        "sampling"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "batch": {
+      "covers": [
+        "scheduling",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "server",
+      "vision_required": false
+    },
+    "long-context": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "single-session",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "src/models/qwen38_flash_next/**"
+      ]
+    },
+    "state-edges": {
+      "covers": [
+        "limits",
+        "tool-schemas",
+        "tools",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "continuation",
+        "structured",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "progress": {
+      "covers": [
+        "limits",
+        "scheduling",
+        "streaming",
+        "vision"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "stream-start": {
+      "covers": [
+        "scheduling",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "prefill-scheduling": {
+      "covers": [
+        "scheduling"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "server",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "metrics": {
+      "covers": [
+        "accounting",
+        "streaming"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "continuation",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "cache-edits": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "cache-fill",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "cache-growth": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "cache-fill",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "tests/functional/cache_growth.py"
+      ]
+    },
+    "cache-depth": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "single-session",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "src/models/qwen38_flash_next/**",
+        "tests/functional/cache_depth.py"
+      ]
+    },
+    "cache-stalls": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "scheduling",
+        "generation"
+      ],
+      "status": "active",
+      "profiles": [
+        "flash-next-q4/off",
+        "flash-next-q4/dflash2"
+      ],
+      "configuration": "cache-stalls",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "tests/functional/cache_stalls.py"
+      ]
+    },
+    "cache-rotation": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "single-session",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "tests/functional/cache_rotation.py"
+      ]
+    },
+    "cache-concurrency": {
+      "covers": [
+        "continuation",
+        "scheduling"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "cache-fill",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "tests/functional/cache_concurrency.py"
+      ]
+    },
+    "cache-shared-prefix": {
+      "covers": [
+        "continuation",
+        "scheduling"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "cache-fill",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "tests/functional/cache_shared_prefix.py"
+      ]
+    },
+    "cache-bridge": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "cache-pressure",
+      "vision_required": false,
+      "tier": "release",
+      "escalate": [
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/*/component_text_cache.*",
+        "src/serving/text/component_cache_metrics.hpp",
+        "src/serving/*/text_generation_scheduler.*",
+        "src/serving/*/text_model_runner.*",
+        "src/models/qwen38_flash_next/continuation_*",
+        "tests/functional/cache_bridge.py"
+      ]
+    },
+    "cache-compaction": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "deferred",
+      "configuration": "single-session",
+      "vision_required": false
+    },
+    "cache-transforms": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "deferred",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "cache-pressure": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "deferred",
+      "configuration": "cache-pressure",
+      "vision_required": false
+    },
+    "cache-messages-loop": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "deferred",
+      "configuration": "standard",
+      "vision_required": false
+    },
+    "system-injection": {
+      "covers": [
+        "continuation",
+        "framing"
+      ],
+      "uses": [
+        "tokenization",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "vision_required": false,
+      "tier": "release"
+    },
+    "cache": {
+      "covers": [
+        "continuation"
+      ],
+      "uses": [
+        "tokenization",
+        "framing",
+        "sampling",
+        "limits",
+        "scheduling",
+        "structured",
+        "tool-schemas",
+        "generation"
+      ],
+      "status": "active",
+      "configuration": "standard",
+      "isolation": "server",
+      "vision_required": false
+    }
   },
   "rules": [
     {
@@ -115,9 +1344,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "*"
@@ -128,10 +1361,11 @@
     {
       "id": "shared-runtime",
       "paths": [
-        "src/core/**",
-        "src/cli/**",
-        "src/cache/**",
-        "src/runtime/**"
+        "src/protocol/**",
+        "src/formats/**",
+        "src/runtime/**",
+        "src/platform/**",
+        "src/cli/**"
       ],
       "priority": 10,
       "profiles": [
@@ -140,9 +1374,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "*"
@@ -169,9 +1407,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "*"
@@ -184,7 +1426,8 @@
     {
       "id": "qwen27-runtime",
       "paths": [
-        "src/models/qwen/**"
+        "src/models/qwen/**",
+        "src/families/qwen/**"
       ],
       "priority": 10,
       "profiles": [
@@ -202,28 +1445,13 @@
     {
       "id": "flash-next-runtime",
       "paths": [
-        "src/models/qwen38_flash_next/**"
+        "src/models/qwen38_flash_next/**",
+        "src/families/qwen/qwen4exp_*/**"
       ],
       "priority": 10,
       "profiles": [
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
-      ],
-      "affects": [
-        "*"
-      ],
-      "obligations": [],
-      "ignored": false
-    },
-    {
-      "id": "deepseek-runtime",
-      "paths": [
-        "src/models/deepseek_v4_flash/**"
-      ],
-      "priority": 10,
-      "profiles": [
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -234,9 +1462,9 @@
     {
       "id": "shared-qwen-framing",
       "paths": [
-        "src/models/qwen/chat_template.*",
-        "src/models/qwen/tokenizer.*",
-        "src/models/qwen/control_tokens.hpp"
+        "src/families/qwen/text/chat_template.*",
+        "src/families/qwen/text/tokenizer.*",
+        "src/families/qwen/control_tokens/control_tokens.hpp"
       ],
       "priority": 20,
       "profiles": [
@@ -245,7 +1473,9 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "*"
@@ -258,7 +1488,7 @@
     {
       "id": "shared-qwen-vision",
       "paths": [
-        "src/models/qwen/vision/**"
+        "src/families/qwen/vision/**"
       ],
       "priority": 20,
       "profiles": [
@@ -267,7 +1497,9 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2"
       ],
       "affects": [
         "vision"
@@ -281,7 +1513,7 @@
         "src/models/qwen/hip/dflash/**",
         "src/models/qwen/hip/dflash.hpp",
         "src/models/qwen/dflash_*",
-        "src/models/qwen/hip/kernels/dflash_kernels.*"
+        "src/families/qwen/kernels/dflash_kernels.*"
       ],
       "priority": 20,
       "profiles": [
@@ -301,12 +1533,13 @@
     {
       "id": "flash-next-continuation",
       "paths": [
-        "src/models/qwen38_flash_next/continuation_*"
+        "src/models/qwen38_flash_next/continuation_*",
+        "src/families/qwen/qwen4exp_engine/continuation_*"
       ],
       "priority": 20,
       "profiles": [
         "flash-next-q4/off",
-        "flash-next-q4/mtp"
+        "flash-next-q4/dflash2"
       ],
       "affects": [
         "continuation"
@@ -317,10 +1550,10 @@
     {
       "id": "text-continuation",
       "paths": [
-        "src/cache/**",
-        "src/cli/serve/continuation_*",
-        "src/cli/serve/component_text_cache.hpp",
-        "src/cli/serve/component_cache_metrics.hpp"
+        "src/runtime/cache/**",
+        "src/serving/*/continuation_*",
+        "src/serving/text/component_text_cache.hpp",
+        "src/serving/text/component_cache_metrics.hpp"
       ],
       "priority": 20,
       "profiles": [
@@ -329,9 +1562,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "continuation"
@@ -342,9 +1579,8 @@
     {
       "id": "structured-output",
       "paths": [
-        "src/core/json_constraint.*",
-        "src/core/json_schema_*",
-        "src/cli/serve/response_format.hpp"
+        "src/runtime/constraint/**",
+        "src/serving/text/response_format.hpp"
       ],
       "priority": 20,
       "profiles": [
@@ -353,9 +1589,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "structured",
@@ -367,10 +1607,10 @@
     {
       "id": "sampling",
       "paths": [
-        "src/core/sampling.*",
-        "src/core/text_sampling_defaults.hpp",
-        "src/cli/sampling_options.hpp",
-        "src/cli/serve/sampling_request.hpp"
+        "src/runtime/sampling/sampling.*",
+        "src/runtime/sampling/text_sampling_defaults.hpp",
+        "src/cli/dispatch/src/sampling.rs",
+        "src/serving/text/sampling_request.hpp"
       ],
       "priority": 20,
       "profiles": [
@@ -379,9 +1619,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "sampling"
@@ -392,8 +1636,9 @@
     {
       "id": "framing-and-stops",
       "paths": [
-        "src/cli/serve/quote_tracker.hpp",
-        "src/cli/serve/stop_sequences.hpp"
+        "src/serving/*/generation_parse.*",
+        "src/serving/text/generation_parse/**",
+        "src/serving/text/stop_sequences.hpp"
       ],
       "priority": 20,
       "profiles": [
@@ -402,9 +1647,13 @@
         "qwen27-q8/off",
         "qwen27-q8/dflash2",
         "flash-next-q4/off",
-        "flash-next-q4/mtp",
-        "deepseek4/off",
-        "deepseek4/dspark"
+        "flash-next-q4/dflash2",
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2",
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "deepseek41/off",
+        "deepseek41/dspark"
       ],
       "affects": [
         "framing",
@@ -417,6 +1666,7 @@
     {
       "id": "outside-text-models",
       "paths": [
+        "src/models/embedding_gemma2/**",
         "src/models/qwen3_asr/**",
         "src/models/qwen3_tts/**",
         "src/models/qwen_image_21/**",
@@ -428,6 +1678,76 @@
       "obligations": [
         "Run the changed model family's numerical, functional and speed checks; text suites do not qualify it."
       ],
+      "ignored": false
+    },
+    {
+      "id": "deepseek41-runtime",
+      "paths": [
+        "src/models/deepseek41flash/**"
+      ],
+      "priority": 10,
+      "profiles": [
+        "deepseek41/off",
+        "deepseek41/dspark"
+      ],
+      "affects": [
+        "*"
+      ],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "inkling2-runtime",
+      "paths": [
+        "src/models/inkling2/**"
+      ],
+      "priority": 10,
+      "profiles": [
+        "inkling-2-mini/off",
+        "inkling-2-mini/dflash2"
+      ],
+      "affects": [
+        "*"
+      ],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "qwen4-35b-a3b-continuation",
+      "paths": [
+        "src/models/qwen4_35b_a3b/continuation_*",
+        "src/families/qwen/qwen4exp_engine/continuation_*"
+      ],
+      "priority": 20,
+      "profiles": [
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "qwen4-35b-a3b-q8/off",
+        "qwen4-35b-a3b-q8/dflash2"
+      ],
+      "affects": [
+        "continuation"
+      ],
+      "obligations": [],
+      "ignored": false
+    },
+    {
+      "id": "qwen4-35b-a3b-runtime",
+      "paths": [
+        "src/models/qwen4_35b_a3b/**",
+        "src/families/qwen/qwen4exp_*/**"
+      ],
+      "priority": 10,
+      "profiles": [
+        "qwen4-35b-a3b-q4/off",
+        "qwen4-35b-a3b-q4/dflash2",
+        "qwen4-35b-a3b-q8/off",
+        "qwen4-35b-a3b-q8/dflash2"
+      ],
+      "affects": [
+        "*"
+      ],
+      "obligations": [],
       "ignored": false
     }
   ],
@@ -442,9 +1762,13 @@
       "qwen27-q8/off",
       "qwen27-q8/dflash2",
       "flash-next-q4/off",
-      "flash-next-q4/mtp",
-      "deepseek4/off",
-      "deepseek4/dspark"
+      "flash-next-q4/dflash2",
+      "inkling-2-mini/off",
+      "inkling-2-mini/dflash2",
+      "qwen4-35b-a3b-q4/off",
+      "qwen4-35b-a3b-q4/dflash2",
+      "deepseek41/off",
+      "deepseek41/dspark"
     ],
     "affects": [
       "*"
@@ -454,9 +1778,22 @@
     ]
   },
   "configurations": {
-    "cache-stalls": {"context": 262144, "sessions": 2},
-    "standard": {"context": 32768, "sessions": 2},
-    "single-session": {"context": 32768, "sessions": 1},
-    "cache-pressure": {"context": 32768, "sessions": 1, "cache_ram_bytes": 2147483648}
+    "cache-stalls": {
+      "context": 131072,
+      "sessions": 2
+    },
+    "standard": {
+      "context": 32768,
+      "sessions": 2
+    },
+    "single-session": {
+      "context": 32768,
+      "sessions": 1
+    },
+    "cache-pressure": {
+      "context": 32768,
+      "sessions": 1,
+      "cache_ram_bytes": 2147483648
+    }
   }
 }

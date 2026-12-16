@@ -1,4 +1,4 @@
-#include "src/models/qwen38_flash_next/config.hpp"
+#include "src/families/qwen/qwen4exp_model/config.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -9,7 +9,13 @@
 #include <type_traits>
 #include <variant>
 
-namespace qfn = gufo::models::qwen38_flash_next;
+#include "src/families/qwen/qwen4exp_model/model_traits.hpp"
+#include "src/families/qwen/qwen4exp_model/ngram.hpp"
+#include "src/families/qwen/qwen4exp_model/rope_scaling.hpp"
+#include "src/families/qwen/qwen4exp_model/weights.hpp"
+#include "src/models/qwen38_flash_next/traits.hpp"
+
+namespace qfn = gufo::models::qwen4exp;
 
 namespace {
 
@@ -58,6 +64,10 @@ void CheckSidecarCompatibility() {
   trunk.ple_layer = 1;
   Require(sidecar.MtpMatches(trunk),
           "trunk-only PLE incorrectly required in MTP");
+
+  // The MTP sidecar never carries rope scaling; the trunk's governs both.
+  trunk.rope_scaling = {.factor = 2.5F, .original_context = 262144};
+  Require(sidecar.MtpMatches(trunk), "YaRN trunk rejected an unscaled sidecar");
 }
 
 using Value =
@@ -239,10 +249,115 @@ void CheckMalformedMetadata() {
   assert(draft && trunk && draft->MtpMatches(*trunk));
 }
 
+void CheckScaledContext() {
+  qfn::Config c;
+  c.context_length = 262144;
+  c.compress_ratio = 4;
+  Require(c.MaxContextLength() == 262144, "scaling off must keep native");
+  Require(c.SparseMaskWords(c.context_length) == 2048,
+          "native mask row width changed");
+  c.rope_scaling = {.factor = 1.5625F, .original_context = 262144};
+  Require(c.MaxContextLength() == 409600, "YaRN 1.5625 must reach 409600");
+  Require(c.SparseMaskWords(409600) == 3200, "mask rows must cover 409600");
+  c.rope_scaling.factor = 2.5F;
+  Require(c.MaxContextLength() == 655360, "YaRN 2.5 must reach 655360");
+  Require(c.SparseMaskWords(655360) == 5120, "mask rows must cover 655360");
+  const auto parsed = Parse(ValidMetadata());
+  Require(parsed && parsed->rope_scaling == qfn::RopeScaling{},
+          "the GGUF loader must default rope scaling off (it sets no such "
+          "keys today)");
+}
+
+// The checks FromGguf ends with, as a non-GGUF weight source calls them.
+void CheckValidated() {
+  const auto parsed = Parse(ValidMetadata());
+  Require(parsed.has_value(), "valid metadata must parse");
+  std::string error;
+  const auto again = qfn::Config::Validated(*parsed, true, &error);
+  Require(again && again->num_layers == parsed->num_layers &&
+              again->ple_layer == parsed->ple_layer && error.empty(),
+          "Validated must accept and keep a parsed Config");
+  auto wrong = *parsed;
+  wrong.num_experts_used = wrong.num_experts + 1;
+  Require(!qfn::Config::Validated(wrong, true, &error) && !error.empty(),
+          "Validated must reject an unsupported shape");
+  wrong = *parsed;
+  wrong.hidden_size = 2048;
+  error.clear();
+  Require(!qfn::Config::Validated(wrong, true, &error) &&
+              error == "unsupported qwen4exp kernel geometry",
+          "Validated must reject an unknown kernel geometry");
+  // Qwen4-35B-A3B's geometry is a known family geometry, so Validated keeps
+  // it; this model's traits refuse it.
+  wrong = *parsed;
+  wrong.num_layers = 40;
+  wrong.hidden_size = 2048;
+  wrong.hc_low_rank = 256;
+  wrong.num_heads = 16;
+  wrong.ssm_num_v_heads = 32;
+  wrong.ssm_inner_size = 32 * wrong.ssm_head_dim;
+  wrong.num_experts = 256;
+  wrong.num_experts_used = 8;
+  wrong.expert_ff = 512;
+  wrong.shared_expert_ff = 512;
+  error.clear();
+  const auto other = qfn::Config::Validated(wrong, true, &error);
+  Require(other && other->MatchGeometry() == qfn::kQwen4_35B_A3BGeometry,
+          "Validated must keep another known kernel geometry");
+  Require(!gufo::models::qwen38_flash_next::Traits().AcceptsConfig(*other,
+                                                                   &error) &&
+              error == "unsupported Qwen3.8-Flash-Next kernel geometry",
+          "Flash-Next must refuse another model's kernel geometry");
+  error.clear();
+  Require(gufo::models::qwen38_flash_next::Traits().AcceptsConfig(*parsed,
+                                                                  &error) &&
+              error.empty(),
+          "Flash-Next must accept its own kernel geometry");
+  // The PLE tables the n-gram reader divides and indexes by, on the
+  // fixture with the production PLE geometry added.
+  auto ple = *parsed;
+  ple.ple_layer = 0;
+  ple.ple_ngram_size = 3;
+  ple.ple_heads_per_ngram = 8;
+  ple.ple_heads = 16;
+  ple.ple_head_dim = 160;
+  ple.ple_conv_kernel = 4;
+  for (std::uint32_t h = 0; h < ple.ple_heads; ++h) {
+    ple.ple_head_offsets[h] = h * 100;
+    ple.ple_head_vocab[h] = 100;
+  }
+  ple.ple_rows = 1600;
+  Require(ple.IsLinearLayer(0), "the fixture's layer 0 is a linear layer");
+  error.clear();
+  Require(
+      qfn::Config::Validated(ple, true, &error).has_value(),
+      ("Validated must accept the production PLE geometry: " + error).c_str());
+  wrong = ple;
+  wrong.ple_layer = static_cast<std::int32_t>(wrong.num_layers);
+  Require(!qfn::Config::Validated(wrong, true, &error),
+          "Validated must reject a PLE layer outside the trunk");
+  wrong = ple;
+  wrong.ple_heads_per_ngram = 0;
+  Require(!qfn::Config::Validated(wrong, true, &error),
+          "Validated must reject an empty PLE n-gram");
+  wrong = ple;
+  wrong.ple_head_vocab[0] = 0;
+  Require(!qfn::Config::Validated(wrong, true, &error),
+          "Validated must reject an empty PLE head");
+  wrong = ple;
+  wrong.ple_rows += 1;
+  error.clear();
+  Require(!qfn::Config::Validated(wrong, true, &error) &&
+              error == "PLE row count does not match its head ranges",
+          "Validated must reject PLE rows that do not match the heads");
+}
+
 }  // namespace
 
 int main() {
   CheckSidecarCompatibility();
   CheckMalformedMetadata();
+  CheckScaledContext();
+  CheckValidated();
   std::cout << "Flash-Next metadata checks passed.\n";
 }

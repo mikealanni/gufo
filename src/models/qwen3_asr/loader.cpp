@@ -1,22 +1,18 @@
 #include "src/models/qwen3_asr/loader.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <limits>
+#include <gufo/ext/platform/mapped_file.hpp>
+#include <gufo/ext/platform/prefault.hpp>
+#include <gufo/ext/safetensors.hpp>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
-
-#include "src/core/json.hpp"
 
 namespace gufo::models::qwen3_asr {
 namespace {
@@ -32,130 +28,87 @@ public:
   MappedFile& operator=(MappedFile&&) = delete;
 
   [[nodiscard]] bool Open(const std::filesystem::path& path) {
-    struct stat status{};
-    if (stat(path.c_str(), &status) != 0 || status.st_size <= 0) {
+    mapped_ = platform::ReadOnlyMappedFile::Open(path, &open_error_);
+    if (!mapped_.valid())
       return false;
-    }
-    const int descriptor = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (descriptor < 0) {
-      return false;
-    }
-    void* mapping = mmap(nullptr, static_cast<std::size_t>(status.st_size),
-                         PROT_READ, MAP_PRIVATE, descriptor, 0);
-    close(descriptor);
-    if (mapping == MAP_FAILED) {
-      return false;
-    }
-    data_ = mapping;
-    size_ = static_cast<std::size_t>(status.st_size);
-    (void)madvise(data_, size_, MADV_SEQUENTIAL);
+    data_ = const_cast<std::uint8_t*>(mapped_.data());
+    size_ = mapped_.size();
     return true;
+  }
+
+  [[nodiscard]] const std::string& open_error() const noexcept {
+    return open_error_;
   }
 
   [[nodiscard]] const std::byte* data() const noexcept {
     return static_cast<const std::byte*>(data_);
   }
   [[nodiscard]] std::size_t size() const noexcept { return size_; }
+  platform::PlatformFile file_descriptor() const {
+    return mapped_.PlatformHandle();
+  }
 
 private:
   void Reset() noexcept {
-    if (data_ != nullptr) {
-      (void)munmap(data_, size_);
-      data_ = nullptr;
-      size_ = 0;
-    }
+    mapped_.Close();
+    data_ = nullptr;
+    size_ = 0;
   }
 
+  platform::ReadOnlyMappedFile mapped_;
+  std::string open_error_;
   void* data_{nullptr};
   std::size_t size_{0};
 };
 
-DType ParseDType(std::string_view name) noexcept {
-  if (name == "F32") {
-    return DType::kF32;
+DType ParseDType(safetensors::Dtype dtype) noexcept {
+  switch (dtype) {
+    case safetensors::Dtype::kF32:
+      return DType::kF32;
+    case safetensors::Dtype::kBF16:
+      return DType::kBF16;
+    case safetensors::Dtype::kF16:
+      return DType::kF16;
+    case safetensors::Dtype::kI64:
+      return DType::kI64;
+    case safetensors::Dtype::kI32:
+      return DType::kI32;
+    case safetensors::Dtype::kU8:
+      return DType::kU8;
+    default:
+      return DType::kUnknown;
   }
-  if (name == "BF16") {
-    return DType::kBF16;
-  }
-  if (name == "F16") {
-    return DType::kF16;
-  }
-  if (name == "I64") {
-    return DType::kI64;
-  }
-  if (name == "I32") {
-    return DType::kI32;
-  }
-  if (name == "U8") {
-    return DType::kU8;
-  }
-  return DType::kUnknown;
-}
-
-std::uint64_t ReadLittleEndian64(const std::byte* bytes) noexcept {
-  std::uint64_t value = 0;
-  for (unsigned index = 0; index < 8; ++index) {
-    value |=
-        static_cast<std::uint64_t>(std::to_integer<unsigned char>(bytes[index]))
-        << (index * 8U);
-  }
-  return value;
 }
 
 bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
                      std::vector<std::shared_ptr<void>>* mappings,
-                     std::vector<MappedRegion>* regions) {
+                     std::vector<MappedRegion>* regions, std::string* error) {
   auto mapping = std::make_shared<MappedFile>();
-  if (!mapping->Open(path) || mapping->size() < 8U) {
+  if (!mapping->Open(path)) {
+    if (error != nullptr && !mapping->open_error().empty())
+      *error = "cannot open " + path.string() + ": " + mapping->open_error();
     return false;
   }
-  const std::uint64_t header_size = ReadLittleEndian64(mapping->data());
-  if (header_size == 0 || header_size > mapping->size() - 8U) {
-    return false;
-  }
-  json::Value header;
+  safetensors::Header header;
   try {
-    header = json::parse(
-        std::string_view(reinterpret_cast<const char*>(mapping->data() + 8),
-                         static_cast<std::size_t>(header_size)));
-  } catch (const std::exception&) {
+    header = safetensors::Parse(std::span(mapping->data(), mapping->size()));
+  } catch (const std::exception& failure) {
+    if (error != nullptr)
+      *error = failure.what();
     return false;
   }
-  if (!header.is_object()) {
-    return false;
-  }
-
-  const std::uint64_t payload_offset = 8U + header_size;
   const std::size_t before = store->size();
-  for (const auto& [name, specification] : header.members()) {
-    if (name == "__metadata__" || !specification.is_object()) {
-      continue;
-    }
+  for (auto& entry : header.tensors) {
     Tensor tensor;
-    tensor.name = name;
-    tensor.dtype = ParseDType(specification.member_str("dtype"));
-    if (const json::Value* shape = specification.find("shape");
-        shape != nullptr && shape->is_array()) {
-      for (const auto& dimension : shape->items()) {
-        tensor.shape.push_back(dimension.as_size());
-      }
-    }
-    const json::Value* offsets = specification.find("data_offsets");
-    if (offsets == nullptr || !offsets->is_array() || offsets->size() != 2) {
+    tensor.name = std::move(entry.name);
+    tensor.dtype = ParseDType(entry.dtype);
+    // Types this model has no use for are skipped, as are tensors without
+    // elements.
+    if (DTypeSize(tensor.dtype) == 0 || entry.begin == entry.end)
       continue;
-    }
-    const std::uint64_t begin = offsets->items()[0].as_size();
-    const std::uint64_t end = offsets->items()[1].as_size();
-    const auto elements = tensor.NumElements();
-    const std::size_t element_size = DTypeSize(tensor.dtype);
-    if (!elements.has_value() || element_size == 0 || begin >= end ||
-        end > mapping->size() - payload_offset ||
-        *elements > std::numeric_limits<std::uint64_t>::max() / element_size ||
-        end - begin != static_cast<std::uint64_t>(*elements) * element_size) {
-      continue;
-    }
-    tensor.data = mapping->data() + payload_offset + begin;
-    tensor.byte_count = end - begin;
+    tensor.shape = std::move(entry.shape);
+    tensor.data = mapping->data() + header.payload_offset + entry.begin;
+    tensor.byte_count = entry.end - entry.begin;
     if (!store->Add(std::move(tensor))) {
       return false;
     }
@@ -166,7 +119,8 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
   regions->push_back({
       .data = mapping->data(),
       .size = mapping->size(),
-      .payload_offset = static_cast<std::size_t>(payload_offset),
+      .payload_offset = static_cast<std::size_t>(header.payload_offset),
+      .file_descriptor = mapping->file_descriptor(),
   });
   mappings->push_back(std::move(mapping));
   return true;
@@ -174,13 +128,25 @@ bool LoadSafetensors(const std::filesystem::path& path, TensorStore* store,
 
 }  // namespace
 
+void LoadResult::ReleaseHostPages() const noexcept {
+  for (const auto& region : mapped_regions)
+    platform::ReleaseMappedPages(region.data, region.size);
+}
+
+std::vector<core::GgufMappedRegion> LoadResult::WeightUploadRegions() const {
+  std::vector<core::GgufMappedRegion> result;
+  for (const auto& region : mapped_regions)
+    result.push_back({region.data, region.size, region.file_descriptor});
+  return result;
+}
+
 std::vector<MappedRegion> LoadResult::RegionsFor(
     std::initializer_list<std::string_view> prefixes) const {
   std::vector<MappedRegion> result;
   if (!store)
     return result;
-  const auto system_page_bytes = sysconf(_SC_PAGESIZE);
-  if (system_page_bytes <= 0 || system_page_bytes % 16 != 0)
+  const auto system_page_bytes = platform::SystemPageSize();
+  if (system_page_bytes % 16 != 0)
     throw std::runtime_error("ASR cannot determine mapped weight alignment");
   const auto page_bytes = static_cast<std::size_t>(system_page_bytes);
   for (const auto& region : mapped_regions) {
@@ -228,9 +194,12 @@ LoadResult LoadModelDirectory(const std::string& model_dir) {
   for (const std::string_view shard : {"model-00001-of-00002.safetensors",
                                        "model-00002-of-00002.safetensors"}) {
     const std::filesystem::path path = root / shard;
+    std::string load_error;
     if (!LoadSafetensors(path, result.store.get(), &result.mappings,
-                         &result.mapped_regions)) {
+                         &result.mapped_regions, &load_error)) {
       result.error = "qwen3_asr: cannot load " + path.string();
+      if (!load_error.empty())
+        result.error += ": " + load_error;
       return result;
     }
   }

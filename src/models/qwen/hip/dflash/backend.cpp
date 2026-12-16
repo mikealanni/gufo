@@ -5,6 +5,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <gufo/ext/families/qwen/control_tokens/control_tokens.hpp>
+#include <gufo/ext/sampling.hpp>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -14,8 +16,6 @@
 #include <utility>
 #include <vector>
 
-#include "src/core/sampling.hpp"
-#include "src/models/qwen/control_tokens.hpp"
 #include "src/models/qwen/hip/dflash.hpp"
 
 namespace gufo::hip {
@@ -216,10 +216,9 @@ std::unique_ptr<QwenDFlashGpuDraftBackend> QwenDFlashGpuDraftBackend::Create(
     }
     return nullptr;
   }
-  // The block sets the draft width; --draft-tokens bounds the other drafters.
-  config.max_draft_tokens =
-      std::min({model->GetDFlashConfig().block_size - 1U,
-                speculative::DFlashLengthController::kMaxDraftTokens});
+  config.max_draft_tokens = std::min(
+      {config.max_draft_tokens, model->GetDFlashConfig().block_size - 1U,
+       speculative::DFlashLengthController::kMaxDraftTokens});
   auto executor = QwenDFlashGpuExecutor::Create(std::move(model),
                                                 config.max_context, error_msg);
   if (executor == nullptr) {
@@ -256,6 +255,7 @@ QwenDFlashGpuDraftBackend::CreateFromGguf(
 
 bool QwenDFlashGpuDraftBackend::PrimeTargetContext(
     const speculative::DraftTargetContext& context) {
+  CheckContinuation();
   Reset();
   if (context.prompt_tokens.empty()) {
     return false;
@@ -263,13 +263,6 @@ bool QwenDFlashGpuDraftBackend::PrimeTargetContext(
 
   const std::size_t num_tokens = context.prompt_tokens.size();
   const std::size_t enc_in_dim = executor_->GetTargetFeaturesSize();
-  if (CanSkipTargetContext(context, 0)) {
-    if (!executor_->SkipTargetContext(0,
-                                      static_cast<std::uint32_t>(num_tokens)))
-      return false;
-    primed_ = true;
-    return true;
-  }
 
   if (context.hidden_size != enc_in_dim ||
       context.prompt_hidden_states.size() != num_tokens * enc_in_dim) {
@@ -374,6 +367,7 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
   for (std::size_t index = 0; index < requests.size(); ++index) {
     const auto& request = requests[index];
     const auto& backend = *backends[index];
+    backend.CheckContinuation();
     if (!backend.primed_ || request.tokens.empty() || request.position == 0 ||
         backend.proposal_active_ || !std::isfinite(request.temperature) ||
         request.temperature < 0.0F ||
@@ -445,8 +439,15 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
         shared_count ? *shared_count
                      : backend.controller_.Choose(
                            budgets[index], request.position, greedy_batch_size);
-    if (count == 0)
+    if (count == 0) {
+      if (auto grammar = backend.TryGrammarDraft(
+              request.position,
+              std::min(budgets[index], backend.config_.max_draft_tokens),
+              request.temperature > 0.0F, request.sampler, 1)) {
+        proposals[index] = std::move(*grammar);
+      }
       continue;
+    }
     if (auto copied = backend.TryLookup(
             request.tokens, request.position, budgets[index],
             request.temperature > 0.0F, backend.config_.max_draft_tokens)) {
@@ -487,6 +488,12 @@ std::vector<speculative::DraftProposal> QwenDFlashGpuDraftBackend::ProposeBatch(
   for (std::size_t block = 0; block < generated.size(); ++block) {
     const auto index = indices[block];
     auto& backend = *backends[index];
+    if (requests[index].temperature <= 0.0F) {
+      backend.FitGreedyGrammarDraft(
+          generated[block],
+          std::min(budgets[index], backend.config_.max_draft_tokens),
+          requests[index].sampler);
+    }
     backend.proposed_tokens_ = generated[block].tokens;
     backend.proposal_active_ = !backend.proposed_tokens_.empty();
     proposals[index] = std::move(generated[block]);
@@ -606,6 +613,75 @@ std::optional<speculative::DraftProposal> QwenDFlashGpuDraftBackend::TryLookup(
   return proposal;
 }
 
+std::optional<speculative::DraftProposal>
+QwenDFlashGpuDraftBackend::TryGrammarDraft(
+    std::uint32_t position, std::uint32_t limit, bool sampled,
+    const sampling::SamplerState* sampler, std::size_t minimum) {
+  grammar_proposal_ = false;
+  if (sampler == nullptr || !sampler->HasConstraint() || limit < minimum)
+    return std::nullopt;
+  const auto drafted = sampler->DraftGrammarTokens(limit);
+  if (drafted.size() < minimum)
+    return std::nullopt;
+  speculative::DraftProposal proposal;
+  proposal.start_pos = position;
+  proposal.tokens.reserve(drafted.size());
+  const auto vocab = executor_->GetModel().GetConfig().vocab_size;
+  for (const auto token : drafted) {
+    if (std::size_t(token) >= vocab ||
+        std::ranges::find(lookup_boundaries_, token) !=
+            lookup_boundaries_.end()) {
+      break;
+    }
+    proposal.tokens.push_back(token);
+  }
+  if (proposal.tokens.size() < minimum)
+    return std::nullopt;
+  proposal.from_lookup = true;
+  if (sampled) {
+    proposal.candidates_per_token = 1;
+    proposal.candidate_ids = proposal.tokens;
+    proposal.candidate_probabilities.assign(proposal.tokens.size(), 1.0F);
+  }
+  proposed_tokens_ = proposal.tokens;
+  grammar_proposal_ = true;
+  proposal_active_ = true;
+  return proposal;
+}
+
+void QwenDFlashGpuDraftBackend::FitGreedyGrammarDraft(
+    speculative::DraftProposal& proposal, std::uint32_t limit,
+    const sampling::SamplerState* sampler) {
+  grammar_proposal_ = false;
+  if (sampler == nullptr || !sampler->HasConstraint() || limit == 0)
+    return;
+  auto walk = *sampler;
+  const auto vocab = executor_->GetModel().GetConfig().vocab_size;
+  std::size_t valid = 0;
+  for (; valid < proposal.tokens.size(); ++valid) {
+    const auto token = proposal.tokens[valid];
+    if (std::size_t(token) >= vocab || !walk.AllowsToken(token))
+      break;
+    walk.Accept(token);
+  }
+  const bool truncated = valid < proposal.tokens.size();
+  if (truncated)
+    proposal.tokens.resize(valid);
+  if (proposal.tokens.size() < limit) {
+    const auto tail = walk.DraftGrammarTokens(limit - proposal.tokens.size());
+    for (const auto token : tail) {
+      if (std::size_t(token) >= vocab ||
+          std::ranges::find(lookup_boundaries_, token) !=
+              lookup_boundaries_.end()) {
+        break;
+      }
+      proposal.tokens.push_back(token);
+    }
+  }
+  if (truncated || proposal.tokens.size() != valid)
+    grammar_proposal_ = true;
+}
+
 std::uint32_t QwenDFlashGpuDraftBackend::PendingFeatureCount(
     std::uint32_t current_pos) const {
   if (current_pos < executor_->GetInjectedContextLength()) {
@@ -646,14 +722,9 @@ void QwenDFlashGpuDraftBackend::InjectPendingFeatures(
 
 bool QwenDFlashGpuDraftBackend::AppendTargetContext(
     const speculative::DraftTargetContext& context, std::uint32_t position) {
-  if (!primed_ || proposal_active_)
-    return false;
-  if (CanSkipTargetContext(context, position)) {
-    InjectPendingFeatures(position);
-    return executor_->SkipTargetContext(
-        position, static_cast<std::uint32_t>(context.prompt_tokens.size()));
-  }
-  if (context.hidden_size != executor_->GetTargetFeaturesSize() ||
+  CheckContinuation();
+  if (!primed_ || proposal_active_ ||
+      context.hidden_size != executor_->GetTargetFeaturesSize() ||
       context.prompt_hidden_states.size() !=
           context.prompt_tokens.size() * context.hidden_size) {
     return false;
@@ -669,6 +740,7 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
     std::uint32_t current_pos, std::uint32_t max_tokens, float temperature,
     std::uint64_t* rng_state, const sampling::SamplerState* sampler,
     bool wide) {
+  CheckContinuation();
   if (!primed_ || prompt_tokens.empty() || current_pos == 0) {
     throw std::logic_error("DFlash GPU draft backend is not primed");
   }
@@ -698,6 +770,12 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
   const std::uint32_t count =
       controller_.Choose(std::min(max_tokens, context_budget), current_pos);
   if (count == 0) {
+    if (auto grammar = TryGrammarDraft(
+            current_pos,
+            std::min({max_tokens, context_budget, config_.max_draft_tokens}),
+            temperature > 0.0F, sampler, 1)) {
+      return std::move(*grammar);
+    }
     return proposal;
   }
 
@@ -722,6 +800,13 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
       sampler, draft_subset);
 
   proposal.tokens = proposed_tokens_;
+  if (temperature <= 0.0F) {
+    FitGreedyGrammarDraft(
+        proposal,
+        std::min({max_tokens, context_budget, config_.max_draft_tokens}),
+        sampler);
+    proposed_tokens_ = proposal.tokens;
+  }
   proposal_active_ = !proposal.tokens.empty();
   return proposal;
 }
@@ -729,18 +814,22 @@ speculative::DraftProposal QwenDFlashGpuDraftBackend::ProposeImpl(
 void QwenDFlashGpuDraftBackend::AcceptFeedback(
     std::span<const tokenization::TokenId> accepted,
     tokenization::TokenId correction_token) {
+  CheckContinuation();
   (void)correction_token;
   if (!proposal_active_ || accepted.size() > proposed_tokens_.size()) {
     throw std::logic_error("DFlash GPU proposal feedback is invalid");
   }
 
-  if (lookup_proposal_) {
+  if (grammar_proposal_) {
+    // Grammar-derived drafts do not reflect neural drafter acceptance.
+  } else if (lookup_proposal_) {
     lookup_.Observe(lookup_start_, proposed_tokens_.size(), accepted.size());
     if (lookup_wide_)
       ObserveCopyWidth(proposed_tokens_.size() + 1, accepted.size() + 1);
   } else {
     controller_.Observe(accepted.size(), proposed_tokens_.size());
   }
+  grammar_proposal_ = false;
   lookup_proposal_ = false;
   lookup_wide_ = false;
   proposal_active_ = false;
@@ -786,6 +875,7 @@ void QwenDFlashGpuDraftBackend::CatchUpPendingFeatures() {
 
 void QwenDFlashGpuDraftBackend::UpdateTargetHidden(
     std::span<const float> hidden) {
+  CheckContinuation();
   const std::size_t enc_in_dim = executor_->GetTargetFeaturesSize();
   if (hidden.size() != enc_in_dim) {
     throw std::invalid_argument(
@@ -797,6 +887,7 @@ void QwenDFlashGpuDraftBackend::UpdateTargetHidden(
 
 void QwenDFlashGpuDraftBackend::DiscardPendingTargetContext(
     std::uint32_t position) {
+  CheckContinuation();
   if (proposal_active_ || executor_->GetInjectedContextLength() != position)
     throw std::logic_error("DFlash cancellation frontier is not retained");
   pending_target_features_.clear();
@@ -828,6 +919,7 @@ QwenDFlashGpuDraftBackend::Snapshot() const {
 
 void QwenDFlashGpuDraftBackend::RestoreSnapshot(
     const speculative::IDraftBackendSnapshot& snapshot) {
+  CheckContinuation();
   const auto* dflash_snapshot =
       dynamic_cast<const QwenDFlashDraftSnapshot*>(&snapshot);
   if (dflash_snapshot == nullptr || dflash_snapshot->gpu_snapshot == nullptr) {
@@ -855,6 +947,7 @@ void QwenDFlashGpuDraftBackend::RestoreSnapshot(
   controller_ = controller;
   lookup_.Restore(dflash_snapshot->lookup);
   lookup_proposal_ = false;
+  grammar_proposal_ = false;
   ResetCopyWidth();
   pending_target_features_ = dflash_snapshot->pending_target_features;
   proposed_tokens_.clear();
@@ -865,6 +958,7 @@ void QwenDFlashGpuDraftBackend::RestoreSnapshot(
 
 void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
     std::span<const std::uint8_t> payload) {
+  CheckContinuation();
   if (payload.size() < kDFlashDraftPersistentHeaderBytes ||
       !std::equal(kDFlashDraftPersistentMagic.begin(),
                   kDFlashDraftPersistentMagic.end(), payload.begin()) ||
@@ -951,6 +1045,7 @@ void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
   controller_ = controller;
   lookup_.Restore(lookup);
   lookup_proposal_ = false;
+  grammar_proposal_ = false;
   ResetCopyWidth();
   proposed_tokens_.clear();
   primed_ = primed;
@@ -959,10 +1054,18 @@ void QwenDFlashGpuDraftBackend::RestorePersistentSnapshot(
 }
 
 void QwenDFlashGpuDraftBackend::Reset() noexcept {
+  try {
+    CheckContinuation();
+  } catch (...) {
+    if (continuation_hooks_)
+      continuation_hooks_->WriteFailed();
+    return;
+  }
   executor_->Reset();
   controller_.Reset();
   lookup_.Clear();
   lookup_proposal_ = false;
+  grammar_proposal_ = false;
   ResetCopyWidth();
   pending_target_features_.clear();
   proposed_tokens_.clear();
