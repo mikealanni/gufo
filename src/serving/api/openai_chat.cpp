@@ -10,6 +10,7 @@
 #include <ctime>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <random>
@@ -30,6 +31,9 @@
 #include "src/formats/image/image.hpp"
 #include "src/formats/json/cpp/json.hpp"
 #include "src/formats/utf8/utf8.hpp"
+#include "src/models/jev/jev_finish.hpp"
+#include "src/models/jev/jev_gate.hpp"
+#include "src/models/jev/jev_goal.hpp"
 #include "src/runtime/logging/logging.hpp"
 #include "src/serving/api/responses_logprobs.hpp"
 #include "src/serving/text/chat_request.hpp"
@@ -72,6 +76,8 @@ struct ParsedChatRequest {
   sampling::SamplingConfig sampling;
   bool stream{false};
   bool include_usage{false};
+  models::jev::JevGoalSpec jev_goal;
+  TextGenerationBackend::CancellationCheck is_cancelled;
 };
 
 constexpr std::array<std::string_view, 1> kToolMarkers{
@@ -319,6 +325,186 @@ const char* StatusReason(int status) noexcept {
   }
 }
 
+// Fills the reasoning default from the Flash-Next effort pre-gate. A caller
+// that named an effort or a thinking mode keeps it; the gate only replaces the
+// model-wide xhigh default, never a request's explicit choice.
+const char* JevEffortName(ReasoningEffort effort) {
+  switch (effort) {
+    case ReasoningEffort::kMinimal:
+      return "minimal";
+    case ReasoningEffort::kLow:
+      return "low";
+    case ReasoningEffort::kMedium:
+      return "medium";
+    case ReasoningEffort::kHigh:
+      return "high";
+    case ReasoningEffort::kXHigh:
+      return "xhigh";
+    case ReasoningEffort::kMax:
+      return "max";
+  }
+  return "unknown";
+}
+
+/// Role-neutral view of the conversation for the goal tracker. Index-aligned
+/// with `messages`; system and developer turns map to an inert tool slot.
+std::vector<models::jev::JevGoalMessage> JevGoalHistory(
+    const std::vector<tokenization::ChatMessage>& messages) {
+  using models::jev::JevGoalCall;
+  using models::jev::JevGoalMessage;
+  std::vector<JevGoalMessage> history;
+  history.reserve(messages.size());
+  for (const auto& message : messages) {
+    JevGoalMessage view;
+    view.text = message.content;
+    switch (message.role) {
+      case tokenization::ChatRole::kUser:
+        view.role = JevGoalMessage::Role::kUser;
+        break;
+      case tokenization::ChatRole::kAssistant:
+        view.role = JevGoalMessage::Role::kAssistant;
+        for (const auto& call : message.tool_calls) {
+          JevGoalCall entry;
+          entry.id = call.id;
+          entry.name = call.name;
+          for (const auto& argument : call.arguments) {
+            if (argument.name == "command")
+              entry.command = argument.value;
+            else if (argument.name == "filePath" ||
+                     argument.name == "file_path" || argument.name == "path")
+              entry.path = argument.value;
+          }
+          view.calls.push_back(entry);
+        }
+        break;
+      default:
+        view.role = JevGoalMessage::Role::kTool;
+        view.tool_call_id = message.tool_call_id;
+        view.tool_name = message.name;
+        if (message.role != tokenization::ChatRole::kTool)
+          view.tool_call_id = {};
+        break;
+    }
+    history.push_back(std::move(view));
+  }
+  return history;
+}
+
+/// --jev-goal: detect the magic phrase in the RAW user messages, then strip it
+/// from every user message so the model never sees it. The strip is a pure
+/// function of each message, so the rendered prompt bytes are identical on
+/// every request of a conversation and the prefix cache stays valid.
+void ApplyJevGoal(TextGenerationBackend& backend, ChatRequest* chat,
+                  models::jev::JevGoalSpec* spec) {
+  if (!backend.jev_goal_enabled())
+    return;
+  const auto history = JevGoalHistory(chat->messages);
+  *spec = models::jev::DetectJevGoal(history);
+  if (!spec->active)
+    return;
+  Logger::LogFormatted(
+      LogLevel::kInfo, "jev-goal", "trigger=detected source=%s items=%zu",
+      spec->from_history ? "history" : "this-message", spec->items);
+  for (auto& message : chat->messages) {
+    if (message.role != tokenization::ChatRole::kUser ||
+        !models::jev::HasJevGoalTrigger(message.content)) {
+      continue;
+    }
+    message.content =
+        models::jev::StripJevGoalTrigger(message.content);
+    for (auto& image : message.images)
+      image.offset = std::min(image.offset, message.content.size());
+  }
+}
+
+// Reasoning-token cap for a routine tool-loop turn. The effort directive sits
+// at the start of the rendered prompt, so changing the effort would rewrite
+// the whole prompt and miss the prefix cache; the cap is applied while
+// decoding and leaves every prompt byte as the caller's effort renders it.
+constexpr std::size_t kJevAgentRoutineBudgetTokens = 512;
+
+// Tool-loop turn policy: the pending turn is the trailing run of tool messages.
+// Routine results (reads, listings, inspection commands without failure
+// signals) cap the thinking budget; the caller's effort and budget are never
+// raised, and anything unclear keeps them.
+bool ApplyJevAgentGate(TextGenerationBackend& backend, ChatRequest* chat) {
+  if (!backend.jev_gate_agent_enabled() || chat->messages.empty() ||
+      chat->messages.back().role != tokenization::ChatRole::kTool) {
+    return false;
+  }
+  const ReasoningEffort in_effort = chat->reasoning.effort.value_or(
+      backend.reasoning_defaults().effort.value_or(ReasoningEffort::kMedium));
+  if (chat->reasoning.enabled == false || in_effort <= ReasoningEffort::kLow)
+    return true;
+  using models::jev::JevToolResult;
+  std::vector<std::vector<JevToolResult>> turns;
+  std::map<std::string, std::pair<std::string_view, std::string_view>> calls;
+  for (const auto& message : chat->messages) {
+    if (message.role == tokenization::ChatRole::kUser) {
+      turns.clear();
+    } else if (message.role == tokenization::ChatRole::kAssistant &&
+               !message.tool_calls.empty()) {
+      turns.emplace_back();
+      for (const auto& call : message.tool_calls) {
+        std::string_view command;
+        for (const auto& argument : call.arguments) {
+          if (argument.name == "command")
+            command = argument.value;
+        }
+        calls[call.id] = {call.name, command};
+      }
+    } else if (message.role == tokenization::ChatRole::kTool &&
+               !turns.empty()) {
+      std::string_view tool = message.name;
+      std::string_view command;
+      if (const auto it = calls.find(message.tool_call_id); it != calls.end()) {
+        tool = it->second.first;
+        command = it->second.second;
+      }
+      turns.back().push_back({tool, command, message.content});
+    }
+  }
+  const auto decision = models::jev::ClassifyJevAgentTurn(turns);
+  Logger::LogFormatted(
+      LogLevel::kInfo, "jev-gate",
+      "mode=agent role=tool turns=%zu effort=%s budget=%zu reason=%.*s "
+      "blocker=%s",
+      turns.size(), JevEffortName(in_effort),
+      decision.lower ? kJevAgentRoutineBudgetTokens : std::size_t{0},
+      static_cast<int>(decision.reason.size()), decision.reason.data(),
+      decision.blocker.empty() ? "none" : decision.blocker.c_str());
+  if (decision.lower) {
+    const std::size_t caller =
+        chat->reasoning.budget_tokens.value_or(kJevAgentRoutineBudgetTokens);
+    chat->reasoning.budget_tokens =
+        std::min(caller, kJevAgentRoutineBudgetTokens);
+  }
+  return true;
+}
+
+void ApplyJevGate(TextGenerationBackend& backend, ChatRequest* chat) {
+  if (ApplyJevAgentGate(backend, chat))
+    return;
+  if (!backend.jev_gate_enabled() || chat->reasoning.effort.has_value() ||
+      chat->reasoning.enabled.has_value()) {
+    return;
+  }
+  std::string_view prompt;
+  for (const auto& message : chat->messages) {
+    if (message.role == tokenization::ChatRole::kUser)
+      prompt = message.content;
+  }
+  const auto decision = models::jev::ClassifyJevRequest(prompt);
+  chat->reasoning.effort = decision.effort;
+  chat->reasoning.enabled = decision.needs_thinking;
+  if (!decision.needs_thinking && !chat->reasoning.preserve_thinking)
+    chat->reasoning.preserve_thinking = false;
+  Logger::LogFormatted(
+      LogLevel::kInfo, "jev-gate", "effort=%s thinking=%d chars=%zu",
+      JevEffortName(decision.effort), static_cast<int>(decision.needs_thinking),
+      prompt.size());
+}
+
 // Chat Completions bodies decode in Rust (src/protocol/chat_request); see
 // src/serving/text/chat_request.cpp.
 std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
@@ -338,6 +524,8 @@ std::optional<HttpResponse> ParseRequest(const HttpRequest& request,
   output->sampling = std::move(decoded.sampling);
   output->stream = decoded.stream;
   output->include_usage = decoded.include_usage;
+  ApplyJevGoal(backend, &output->chat, &output->jev_goal);
+  ApplyJevGate(backend, &output->chat);
   return std::nullopt;
 }
 
@@ -509,17 +697,186 @@ private:
   bool item_reasoning_{false};
 };
 
+/// Unfinished-turn continuation (--jev-finish). Silence is stock behavior: any
+/// uncertain case, every length stop and every tool-call turn ends normally.
+constexpr int kJevFinishMaxContinues = 2;
+constexpr std::size_t kJevFinishTailBytes = 200;
+
+struct JevTurn {
+  std::string_view text;
+  bool has_calls{false};
+};
+
+struct JevFinishState {
+  int continues{0};
+  int goal_continues{0};
+  std::string last_reason;
+  std::string last_tail;
+};
+
+std::optional<ChatRequest> JevGoalContinuation(
+    const ChatRequest& chat, const models::jev::JevGoalSpec& goal,
+    const JevTurn& generated, JevFinishState& state) {
+  using models::jev::JevGoalAction;
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto history = JevGoalHistory(chat.messages);
+  const auto decision = models::jev::EvaluateJevGoal(
+      goal, history, std::string(generated.text), state.goal_continues);
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                      std::chrono::steady_clock::now() - t0)
+                      .count();
+  const bool act = decision.action == JevGoalAction::kContinue ||
+                   decision.action == JevGoalAction::kNudge;
+  Logger::LogFormatted(
+      LogLevel::kInfo, "jev-goal",
+      "mode=on items=%zu open=%zu action=%s reason=%s us=%lld", decision.items,
+      decision.open,
+      decision.action == JevGoalAction::kContinue ? "continue"
+      : decision.action == JevGoalAction::kNudge  ? "nudge"
+                                                  : "done",
+      decision.reason.empty() ? "none" : decision.reason.c_str(),
+      static_cast<long long>(us));
+  if (!act)
+    return std::nullopt;
+  ++state.goal_continues;
+  ChatRequest next = chat;
+  next.messages.emplace_back(tokenization::ChatRole::kAssistant,
+                             std::string(generated.text));
+  next.messages.emplace_back(tokenization::ChatRole::kUser, decision.message);
+  return next;
+}
+
+std::optional<ChatRequest> JevFinishContinuation(
+    const ChatRequest& chat, const TextGenerationBackend& backend,
+    const TextGenerationBackend::Result& result,
+    const JevTurn& generated,
+    const models::jev::JevGoalSpec& goal, JevFinishState& state) {
+  const bool goal_on = backend.jev_goal_enabled() && goal.active;
+  if ((!backend.jev_finish_enabled() && !goal_on) ||
+      result.finish_reason != TextGenerationBackend::FinishReason::kStop ||
+      generated.has_calls || chat.response_format ||
+      chat.messages.empty()) {
+    return std::nullopt;
+  }
+  // Agent clients always send tools, which makes every request
+  // `constrained_tools`; the goal tracker must work there. A text-only turn
+  // is a valid end of an agent loop, so the continuation keeps the tools.
+  if (goal_on) {
+    if (auto next = JevGoalContinuation(chat, goal, generated, state))
+      return next;
+  }
+  if (chat.constrained_tools)
+    return std::nullopt;
+  if (!backend.jev_finish_enabled())
+    return std::nullopt;
+  std::string_view task;
+  for (auto it = chat.messages.rbegin(); it != chat.messages.rend(); ++it) {
+    if (it->role == tokenization::ChatRole::kUser) {
+      task = it->content;
+      break;
+    }
+  }
+  const auto verdict = models::jev::JudgeFinish(
+      task, std::string(generated.text), false, "stop");
+  const std::string tail =
+      generated.text.size() > kJevFinishTailBytes
+          ? std::string(generated.text.substr(generated.text.size() -
+                                              kJevFinishTailBytes))
+          : std::string(generated.text);
+  if (!verdict.unfinished) {
+    Logger::LogFormatted(
+        LogLevel::kInfo, "jev-finish", "decision=finished reason=%s score=%.2f",
+        verdict.reason.empty() ? "none" : verdict.reason.c_str(),
+        verdict.score);
+    return std::nullopt;
+  }
+  if (state.continues >= kJevFinishMaxContinues ||
+      (verdict.reason == state.last_reason && tail == state.last_tail)) {
+    Logger::LogFormatted(LogLevel::kInfo, "jev-finish",
+                         "decision=finished reason=%s score=%.2f guard=loop",
+                         verdict.reason.c_str(), verdict.score);
+    return std::nullopt;
+  }
+  ++state.continues;
+  state.last_reason = verdict.reason;
+  state.last_tail = tail;
+  Logger::LogFormatted(LogLevel::kInfo, "jev-finish",
+                       "decision=continue reason=%s score=%.2f round=%d",
+                       verdict.reason.c_str(), verdict.score, state.continues);
+  ChatRequest next = chat;
+  next.messages.emplace_back(tokenization::ChatRole::kAssistant,
+                             std::string(generated.text));
+  next.messages.emplace_back(
+      tokenization::ChatRole::kUser,
+      "Continue; the task is not complete. " + verdict.reason);
+  return next;
+}
+
+/// Adds a continuation round's counters to the first round's result. Prompt,
+/// cache and timing fields keep the latest round; token counts accumulate so
+/// usage covers everything generated for the client.
+void MergeContinuation(TextGenerationBackend::Result* total,
+                       const TextGenerationBackend::Result& round) {
+  const std::size_t completion =
+      total->completion_tokens + round.completion_tokens;
+  const std::size_t reasoning =
+      total->reasoning_tokens + round.reasoning_tokens;
+  const std::size_t prefill = total->prefill_tokens + round.prefill_tokens;
+  *total = round;
+  total->completion_tokens = completion;
+  total->reasoning_tokens = reasoning;
+  total->prefill_tokens = prefill;
+}
+
 HttpResponse NonStreamingResponse(
     const ParsedChatRequest& request, TextGenerationBackend& backend,
     const std::shared_ptr<TextGenerationBackend::GenerationRequest>& generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
-  (void)backend;
-  const auto result = generation->Wait();
-  const auto generated = ParseGeneratedText(
-      ParseSetup(request.chat, initial_output_state,
-                 generation->ReasoningDelimiters(), RequestMarkup(*generation)),
-      result.text,
-      result.finish_reason == TextGenerationBackend::FinishReason::kStop);
+  auto result = generation->Wait();
+  const auto parse = [&](const TextGenerationBackend::Result& round,
+                         const ChatRequest& chat,
+                         TextGenerationBackend::InitialOutputState state,
+                         const TextGenerationBackend::GenerationRequest& from) {
+    return ParseGeneratedText(
+        ParseSetup(chat, state, from.ReasoningDelimiters(),
+                   RequestMarkup(from)),
+        round.text,
+        round.finish_reason == TextGenerationBackend::FinishReason::kStop);
+  };
+  auto generated = parse(result, request.chat, initial_output_state,
+                         *generation);
+  {
+    JevFinishState finish_state;
+    ChatRequest round_chat = request.chat;
+    auto latest_result = result;
+    GeneratedText latest = generated;
+    for (;;) {
+      auto next = JevFinishContinuation(
+          round_chat, backend, latest_result,
+          JevTurn{latest.text, !latest.calls.empty()}, request.jev_goal,
+          finish_state);
+      if (!next)
+        break;
+      try {
+        auto follow = backend.start_chat(*next, request.max_tokens,
+                                         request.sampling, request.is_cancelled,
+                                         false);
+        const auto round = follow->Wait();
+        if (round.cancelled)
+          break;
+        latest = parse(round, *next, backend.initial_output_state(*next),
+                       *follow);
+        generated.text += "\n\n" + latest.text;
+        generated.reasoning += latest.reasoning;
+        generated.calls = latest.calls;
+        MergeContinuation(&result, round);
+        latest_result = round;
+        round_chat = std::move(*next);
+      } catch (const std::exception&) {
+        break;
+      }
+    }
+  }
 
   const std::string id = RandomId("chatcmpl-");
   std::vector<std::string> call_ids;
@@ -573,7 +930,6 @@ HttpResponse StreamingResponse(
     const ParsedChatRequest& request, TextGenerationBackend& backend,
     std::shared_ptr<TextGenerationBackend::GenerationRequest> generation,
     TextGenerationBackend::InitialOutputState initial_output_state) {
-  (void)backend;
   const std::string id = RandomId("chatcmpl-");
   const long long created = Now();
   const std::string model = request.model;
@@ -592,8 +948,8 @@ HttpResponse StreamingResponse(
           },
       .streaming_body =
           [request, generation = std::move(generation), id, created, model,
-           initial_output_state, reasoning, markup,
-           stream_log](const HttpResponse::BodyWriter& writer) {
+           initial_output_state, reasoning, markup, stream_log,
+           &backend](const HttpResponse::BodyWriter& writer) {
             std::unique_ptr<GufoChatStream, void (*)(GufoChatStream*)> stream(
                 gufo_chat_stream_new(CBytes(id), created, CBytes(model)),
                 &gufo_chat_stream_free);
@@ -622,9 +978,16 @@ HttpResponse StreamingResponse(
               generation->Cancel();
               return;
             }
-            GenerationStream parser(ParseSetup(
-                request.chat, initial_output_state, reasoning, markup));
+            auto active = generation;
+            auto round_state = initial_output_state;
+            ChatRequest round_chat = request.chat;
+            JevFinishState finish_state;
+            TextGenerationBackend::Result aggregate;
+            bool have_aggregate = false;
+            auto parser = std::make_unique<GenerationStream>(ParseSetup(
+                request.chat, round_state, reasoning, markup));
             std::size_t final_calls = 0;
+            std::string round_text;
             auto* wctx = const_cast<HttpResponse::BodyWriter*>(&writer);
             const auto on_event = [&](const GenerationEvent& event) {
               using Kind = GenerationEvent::Kind;
@@ -633,6 +996,8 @@ HttpResponse StreamingResponse(
                 case Kind::kContentDelta: {
                   if (event.text.empty())
                     return true;
+                  if (event.kind == Kind::kContentDelta)
+                    round_text += event.text;
                   const auto lp = take_logprobs();
                   connected =
                       gufo_chat_stream_text_delta(
@@ -683,7 +1048,8 @@ HttpResponse StreamingResponse(
             }
 
             try {
-              const auto result = generation->Wait(
+             for (;;) {
+              const auto result = active->Wait(
                   [&](const TokenPiece& piece) {
                     if (piece.logprobs && request.sampling.logprobs) {
                       pending_logprobs =
@@ -691,7 +1057,7 @@ HttpResponse StreamingResponse(
                                        *request.sampling.logprobs)
                               .dump();
                     }
-                    if (!begin() || !parser.Feed(piece.text, on_event))
+                    if (!begin() || !parser->Feed(piece.text, on_event))
                       return false;
                     if (!pending_logprobs.empty()) {
                       const auto lp = take_logprobs();
@@ -713,14 +1079,54 @@ HttpResponse StreamingResponse(
               const bool interrupted =
                   result.finish_reason !=
                   TextGenerationBackend::FinishReason::kStop;
-              if (!parser.Finish(!interrupted, interrupted, on_event))
+              if (!parser->Finish(!interrupted, interrupted, on_event))
                 return;
-              const MetricsHolder metrics(result);
+              if (auto next = JevFinishContinuation(
+                      round_chat, backend, result,
+                      JevTurn{round_text, final_calls > 0}, request.jev_goal,
+                      finish_state)) {
+                try {
+                  auto follow = backend.start_chat(
+                      *next, request.max_tokens, request.sampling,
+                      request.is_cancelled, true);
+                  const auto lp = take_logprobs();
+                  connected = gufo_chat_stream_text_delta(
+                                  stream.get(), false, CBytes("\n\n"),
+                                  CBytes(lp), &WriteToBodyWriter,
+                                  wctx) == GUFO_CHAT_RESPONSE_OK;
+                  if (!connected) {
+                    follow->Cancel();
+                    return;
+                  }
+                  if (have_aggregate)
+                    MergeContinuation(&aggregate, result);
+                  else
+                    aggregate = result;
+                  have_aggregate = true;
+                  round_state = backend.initial_output_state(*next);
+                  round_chat = std::move(*next);
+                  active = std::move(follow);
+                  parser = std::make_unique<GenerationStream>(ParseSetup(
+                      round_chat, round_state, reasoning, markup));
+                  round_text.clear();
+                  final_calls = 0;
+                  continue;
+                } catch (const std::exception&) {
+                }
+              }
+              auto final_result = result;
+              if (have_aggregate) {
+                MergeContinuation(&aggregate, result);
+                final_result = aggregate;
+              }
+              const MetricsHolder metrics(final_result);
               (void)gufo_chat_stream_finish(
-                  stream.get(), CFinishReason(result.finish_reason),
+                  stream.get(), CFinishReason(final_result.finish_reason),
                   final_calls > 0, request.include_usage,
                   request.chat.cache_persist, &metrics.raw, &WriteToBodyWriter,
                   wctx);
+              break;
+             }
             } catch (const TextGenerationError& exception) {
               if (!started)
                 throw;
@@ -1156,6 +1562,7 @@ HttpResponse HandleOpenAiChat(const HttpRequest& request,
   if (auto error = ParseRequest(request, backend, &parsed); error.has_value()) {
     return std::move(*error);
   }
+  parsed.is_cancelled = request.is_cancelled;
   if (auto pre = TryJevPreRoute(parsed, backend); pre.has_value())
     return std::move(*pre);
   try {
