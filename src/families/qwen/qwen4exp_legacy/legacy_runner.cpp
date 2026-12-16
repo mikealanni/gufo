@@ -1,12 +1,12 @@
 #include "src/families/qwen/qwen4exp_legacy/legacy_runner.hpp"
 
+#include <hip/hip_runtime.h>
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <utility>
-
-#include <hip/hip_runtime.h>
 
 #include "gufo/ext/component_cache_resources.hpp"
 #include "gufo/ext/host_budget.hpp"
@@ -96,9 +96,7 @@ public:
       return {};
     }
     const std::size_t blocks = std::max<std::size_t>(ram_bytes / block, 1);
-    return {{.block_bytes = block,
-             .blocks = blocks,
-             .metadata_bytes = 4096}};
+    return {{.block_bytes = block, .blocks = blocks, .metadata_bytes = 4096}};
   }
 
   [[nodiscard]] cache::Capabilities GetCapabilities() const override {
@@ -113,14 +111,14 @@ public:
     if (StateBytes() == 0) {
       return {};
     }
-    descriptor_ = cache::ComponentDescriptor{
-        .id = kStateComponent,
-        .layout_version = 1,
-        .kind = cache::ComponentKind::kPrivateState,
-        .row_bytes = 0,
-        .rows_per_chunk = 0,
-        .state_bytes = StateBytes(),
-        .window_rows = 0};
+    descriptor_ =
+        cache::ComponentDescriptor{.id = kStateComponent,
+                                   .layout_version = 1,
+                                   .kind = cache::ComponentKind::kPrivateState,
+                                   .row_bytes = 0,
+                                   .rows_per_chunk = 0,
+                                   .state_bytes = StateBytes(),
+                                   .window_rows = 0};
     return {&descriptor_, 1};
   }
 
@@ -138,8 +136,7 @@ public:
     if (StateBytes() == 0) {
       return {};
     }
-    return {{.id = kStateComponent,
-             .valid_rows = As(slot).position()}};
+    return {{.id = kStateComponent, .valid_rows = As(slot).position()}};
   }
 
   [[nodiscard]] std::vector<cache::Rows> PlanPrefill(
@@ -164,13 +161,11 @@ public:
       }
       return;
     }
-    if (positions.size() != 1 ||
-        !(positions.front().id == kStateComponent)) {
+    if (positions.size() != 1 || !(positions.front().id == kStateComponent)) {
       throw std::invalid_argument("missing continuation position");
     }
-    state.restore_position = static_cast<std::uint32_t>(
-        std::min<cache::Rows>(positions.front().valid_rows,
-                             impl_->settings.max_context));
+    state.restore_position = static_cast<std::uint32_t>(std::min<cache::Rows>(
+        positions.front().valid_rows, impl_->settings.max_context));
     state.restore.assign(StateBytes(), std::uint8_t{0});
   }
 
@@ -194,8 +189,8 @@ public:
       std::string error;
       const std::size_t used = state.session().SnapshotBytes();
       if (used > snapshot.size() ||
-          !state.session().SaveSnapshot(
-              std::span(snapshot).first(used), &error)) {
+          !state.session().SaveSnapshot(std::span(snapshot).first(used),
+                                        &error)) {
         throw std::runtime_error("continuation capture failed: " + error);
       }
       state.set_snapshot_valid(true);
@@ -204,21 +199,24 @@ public:
     return ReadyCompletion();
   }
 
-  [[nodiscard]] cache::Completion CopyRowsOut(
-      const cache::Slot&, cache::ComponentId, cache::Rows, cache::Rows,
-      std::span<std::byte>, cache::Stream&) override {
+  [[nodiscard]] cache::Completion CopyRowsOut(const cache::Slot&,
+                                              cache::ComponentId, cache::Rows,
+                                              cache::Rows, std::span<std::byte>,
+                                              cache::Stream&) override {
     throw std::logic_error("no append components");
   }
 
-  [[nodiscard]] cache::Completion CopyRowsIn(
-      cache::Slot&, cache::ComponentId, cache::Rows, cache::Rows,
-      std::span<const std::byte>, cache::Stream&) override {
+  [[nodiscard]] cache::Completion CopyRowsIn(cache::Slot&, cache::ComponentId,
+                                             cache::Rows, cache::Rows,
+                                             std::span<const std::byte>,
+                                             cache::Stream&) override {
     throw std::logic_error("no append components");
   }
 
-  [[nodiscard]] cache::Completion LoadPrivate(
-      cache::Slot& slot, cache::ComponentId id, std::span<const std::byte> bytes,
-      cache::Stream& stream) override {
+  [[nodiscard]] cache::Completion LoadPrivate(cache::Slot& slot,
+                                              cache::ComponentId id,
+                                              std::span<const std::byte> bytes,
+                                              cache::Stream& stream) override {
     return LoadPrivatePiece(slot, id, 0, bytes, stream);
   }
 
@@ -250,9 +248,9 @@ public:
         positions.front().valid_rows != state.restore_position) {
       return false;
     }
-    const bool complete =
-        state.loaded.size() == 1 && state.loaded.front().first == 0 &&
-        state.loaded.front().second == StateBytes();
+    const bool complete = state.loaded.size() == 1 &&
+                          state.loaded.front().first == 0 &&
+                          state.loaded.front().second == StateBytes();
     if (!complete) {
       return false;
     }
@@ -343,7 +341,7 @@ LegacyTextRunner::LegacyTextRunner(LegacyRunnerSettings settings)
 
 LegacyTextRunner::~LegacyTextRunner() = default;
 
- ext::TextRunnerDescriptor LegacyTextRunner::Descriptor() const {
+ext::TextRunnerDescriptor LegacyTextRunner::Descriptor() const {
   const bool snapshots = settings_.max_snapshot_bytes != 0;
   return {
       .model_id = settings_.model_id,
@@ -368,8 +366,7 @@ LegacyTextRunner::~LegacyTextRunner() = default;
   };
 }
 
- ext::TextRunnerResourceClaim LegacyTextRunner::ResourceClaim()
-    const {
+ext::TextRunnerResourceClaim LegacyTextRunner::ResourceClaim() const {
   std::size_t free_bytes = 0;
   std::size_t total_bytes = 0;
   std::optional<std::size_t> capacity;
@@ -382,40 +379,38 @@ LegacyTextRunner::~LegacyTextRunner() = default;
       .per_request_state_bytes = settings_.max_snapshot_bytes,
       .temporary_scratch_bytes = 0,
       .retained_snapshot_capacity_bytes =
-          snapshots ? std::optional<std::size_t>(
-                          ext::HostSnapshotBudgetBytes())
+          snapshots ? std::optional<std::size_t>(ext::HostSnapshotBudgetBytes())
                     : std::nullopt,
       .retained_snapshot_ceiling_bytes =
-          snapshots ? std::optional<std::size_t>(
-                          ext::HostSnapshotCeilingBytes())
-                    : std::nullopt,
+          snapshots
+              ? std::optional<std::size_t>(ext::HostSnapshotCeilingBytes())
+              : std::nullopt,
       .requires_device_runtime_lock = true,
   };
 }
 
- std::vector<ext::TextExecutionPlan>
-LegacyTextRunner::SupportedPlans() const {
+std::vector<ext::TextExecutionPlan> LegacyTextRunner::SupportedPlans() const {
   return {{.kind = ext::TextExecutionPlanKind::kSerial, .physical_width = 1}};
 }
 
- std::vector<ext::TextRunnerToken> LegacyTextRunner::Tokenize(
+std::vector<ext::TextRunnerToken> LegacyTextRunner::Tokenize(
     std::string_view text) const {
   return settings_.tokenize(text);
 }
 
- std::optional<std::vector<ext::TextRunnerToken>>
+std::optional<std::vector<ext::TextRunnerToken>>
 LegacyTextRunner::RenderAndTokenize(const ext::ChatRequest& request) const {
   return settings_.render(request);
 }
 
- std::string LegacyTextRunner::Decode(
+std::string LegacyTextRunner::Decode(
     std::span<const ext::TextRunnerToken> tokens) const {
   return settings_.decode(tokens);
 }
 
- std::unique_ptr<ext::ComponentCacheResources>
-LegacyTextRunner::CreateComponentCacheResources(
-    cache::ResourceLedger& ledger, std::size_t) const {
+std::unique_ptr<ext::ComponentCacheResources>
+LegacyTextRunner::CreateComponentCacheResources(cache::ResourceLedger& ledger,
+                                                std::size_t) const {
   hip::ComponentCacheHooks hooks{
       [] { return ext::HostSnapshotCeilingBytes(); },
       [](std::string_view message) {
@@ -426,13 +421,12 @@ LegacyTextRunner::CreateComponentCacheResources(
         std::fprintf(stderr, "[legacy cache] %.*s\n",
                      static_cast<int>(message.size()), message.data());
       }};
-  return hip::CreateHipComponentCacheResources(
-      std::make_unique<Adapter>(impl_), ledger, std::move(hooks));
+  return hip::CreateHipComponentCacheResources(std::make_unique<Adapter>(impl_),
+                                               ledger, std::move(hooks));
 }
 
- std::unique_ptr<ext::TextRunnerState>
-LegacyTextRunner::BindComponentState(cache::Adapter& adapter,
-                                     cache::Slot& slot) const {
+std::unique_ptr<ext::TextRunnerState> LegacyTextRunner::BindComponentState(
+    cache::Adapter& adapter, cache::Slot& slot) const {
   auto& legacy = dynamic_cast<Adapter&>(adapter);
   (void)legacy;
   return std::make_unique<State>(dynamic_cast<Slot&>(slot), adapter);
@@ -447,10 +441,9 @@ void LegacyTextRunner::ReconcileComponentState(ext::TextRunnerState& state,
   }
 }
 
- ext::TextPrefillStep LegacyTextRunner::Prefill(
-    ext::TextRunnerState& state,
-    std::span<const ext::TextRunnerToken> prompt, std::size_t offset,
-    std::size_t max_input_tokens) const {
+ext::TextPrefillStep LegacyTextRunner::Prefill(
+    ext::TextRunnerState& state, std::span<const ext::TextRunnerToken> prompt,
+    std::size_t offset, std::size_t max_input_tokens) const {
   auto& legacy = dynamic_cast<State&>(state);
   auto& slot = legacy.slot();
   if (offset > prompt.size()) {
@@ -479,7 +472,7 @@ void LegacyTextRunner::ReconcileComponentState(ext::TextRunnerState& state,
           .decode_ready = offset + take == prompt.size()};
 }
 
- ext::TextDecodeSelection LegacyTextRunner::SelectNext(
+ext::TextDecodeSelection LegacyTextRunner::SelectNext(
     ext::TextRunnerState& state, sampling::SamplerState& sampler) const {
   auto& legacy = dynamic_cast<State&>(state);
   auto& slot = legacy.slot();
@@ -491,8 +484,8 @@ void LegacyTextRunner::ReconcileComponentState(ext::TextRunnerState& state,
     throw std::runtime_error("token selection has no logits");
   }
   const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
-  if (state.stop_at_eos() && settings_.is_stop(
-                                static_cast<ext::TextRunnerToken>(token))) {
+  if (state.stop_at_eos() &&
+      settings_.is_stop(static_cast<ext::TextRunnerToken>(token))) {
     return {.stop = true, .token = 0, .piece = {}};
   }
   const ext::TextRunnerToken selected =
@@ -517,7 +510,7 @@ void LegacyTextRunner::Advance(ext::TextRunnerState& state,
   slot.InvalidateSnapshot();
 }
 
- std::size_t LegacyTextRunner::CheckpointPosition(
+std::size_t LegacyTextRunner::CheckpointPosition(
     const ext::TextRunnerState& state) const {
   return dynamic_cast<const State&>(state).slot().position();
 }
@@ -528,7 +521,7 @@ ext::TextDecodeStep LegacyTextRunner::DecodeStep(
   if (settings_.speculative_decode) {
     auto& legacy = dynamic_cast<State&>(state);
     if (auto step = settings_.speculative_decode(legacy.slot().session(),
-                                                  max_tokens, sampler)) {
+                                                 max_tokens, sampler)) {
       legacy.slot().set_position(legacy.slot().session().Position());
       legacy.slot().InvalidateSnapshot();
       return std::move(*step);

@@ -1,13 +1,12 @@
-#include <gufo/ext/generated/flint_constants.hpp>
-#include <gufo/ext/registry.hpp>
-#include <gufo/ext/sampling.hpp>
-#include <gufo/ext/text.hpp>
-
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/generated/flint_constants.hpp>
+#include <gufo/ext/registry.hpp>
+#include <gufo/ext/sampling.hpp>
+#include <gufo/ext/text.hpp>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -144,8 +143,7 @@ public:
     if (logits.empty())
       throw std::runtime_error("Flint token selection has no logits");
     const auto is_stop = [&](std::int32_t token) {
-      return tokenizer_->IsStopToken(
-          static_cast<tokenization::TokenId>(token));
+      return tokenizer_->IsStopToken(static_cast<tokenization::TokenId>(token));
     };
     const std::int32_t anchor =
         static_cast<std::int32_t>(working.Sample(logits));
@@ -192,9 +190,9 @@ public:
               std::span(candidate_probabilities)
                   .subspan(row * selector, selector),
               static_cast<sampling::TokenId>(drafted[row]));
-          complete = proposal.size != 0 &&
-                     proposal.token ==
-                         static_cast<sampling::TokenId>(drafted[row]);
+          complete =
+              proposal.size != 0 &&
+              proposal.token == static_cast<sampling::TokenId>(drafted[row]);
           if (complete)
             proposals.push_back(proposal);
         }
@@ -293,10 +291,11 @@ std::vector<ext::TextRunnerToken> Tokenize(
   return {tokens.begin(), tokens.end()};
 }
 
-std::string Decode(const std::shared_ptr<tokenization::QwenTokenizer>& tokenizer,
-                   std::span<const ext::TextRunnerToken> tokens) {
-  return tokenizer->Decode(std::span<const tokenization::TokenId>(
-      tokens.data(), tokens.size()));
+std::string Decode(
+    const std::shared_ptr<tokenization::QwenTokenizer>& tokenizer,
+    std::span<const ext::TextRunnerToken> tokens) {
+  return tokenizer->Decode(
+      std::span<const tokenization::TokenId>(tokens.data(), tokens.size()));
 }
 
 std::optional<std::vector<ext::TextRunnerToken>> RenderChatTokens(
@@ -304,9 +303,8 @@ std::optional<std::vector<ext::TextRunnerToken>> RenderChatTokens(
     const ext::ChatRequest& request) {
   ChatTemplateOptions options;
   options.enable_thinking = request.reasoning.enabled.value_or(false);
-  const auto text =
-      ::gufo::models::flint::RenderChat(request.messages, request.tools,
-                                        options);
+  const auto text = ::gufo::models::flint::RenderChat(request.messages,
+                                                      request.tools, options);
   return Tokenize(tokenizer, text);
 }
 
@@ -329,9 +327,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return nullptr;
   }
   const auto& config = model->config();
-  const std::uint32_t max_context = options.max_context != 0
-                                       ? options.max_context
-                                       : config.context_length;
+  const std::uint32_t max_context =
+      options.max_context != 0 ? options.max_context : config.context_length;
   if (max_context == 0) {
     if (error != nullptr) {
       *error = "Flint context length is unknown";
@@ -356,17 +353,15 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return std::make_unique<FlintSession>(model, tokenizer, max_context,
                                           max_draft_tokens, drafting);
   };
-  settings.speculative_decode =
-      [](qwen4exp_legacy::LegacySession& session, std::size_t max_tokens,
-         sampling::SamplerState& sampler) {
-        return static_cast<FlintSession&>(session).DecodeStep(max_tokens,
-                                                              sampler);
-      };
+  settings.speculative_decode = [](qwen4exp_legacy::LegacySession& session,
+                                   std::size_t max_tokens,
+                                   sampling::SamplerState& sampler) {
+    return static_cast<FlintSession&>(session).DecodeStep(max_tokens, sampler);
+  };
   settings.tokenize = [tokenizer](std::string_view text) {
     return Tokenize(tokenizer, text);
   };
-  settings.decode = [tokenizer](
-                        std::span<const ext::TextRunnerToken> tokens) {
+  settings.decode = [tokenizer](std::span<const ext::TextRunnerToken> tokens) {
     return Decode(tokenizer, tokens);
   };
   settings.render = [tokenizer](const ext::ChatRequest& request) {
@@ -390,8 +385,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
 }  // namespace gufo::models::flint
 
 void flint_provider_register(gufo::ext::Registry& registry) {
-  registry.AddProvider(
-      gufo::ext::generated::extension_flint::kProvider_flint);
+  registry.AddProvider(gufo::ext::generated::extension_flint::kProvider_flint);
   registry.AddTextProvider({
       .id = "flint",
       .create = &gufo::models::flint::CreateRunner,

@@ -516,7 +516,7 @@ bool TensorUpload::Upload(const core::GgufTensorInfo& tensor, void* device,
       return false;
   }
   if (!stager_->CopyMapped(tensor.data, tensor.size_bytes,
-                          static_cast<char*>(device) + dst_offset, error))
+                           static_cast<char*>(device) + dst_offset, error))
     return false;
   return stager_->Finish(error);
 }

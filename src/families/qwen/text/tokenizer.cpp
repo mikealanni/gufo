@@ -1036,8 +1036,9 @@ std::vector<TokenId> QwenTokenizer::LagunaEncodeText(
   return tokens;
 }
 
-std::vector<TokenId> QwenTokenizer::RegexEncodeText(
-    std::string_view text, const char* pattern, bool ignore_merges) const {
+std::vector<TokenId> QwenTokenizer::RegexEncodeText(std::string_view text,
+                                                    const char* pattern,
+                                                    bool ignore_merges) const {
   UErrorCode status = U_ZERO_ERROR;
   icu::RegexMatcher matcher(icu::UnicodeString::fromUTF8(pattern), 0, status);
   if (U_FAILURE(status)) {

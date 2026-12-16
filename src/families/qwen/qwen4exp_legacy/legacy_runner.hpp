@@ -4,13 +4,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/text.hpp>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
-
-#include <gufo/ext/text.hpp>
 
 namespace gufo::models::qwen4exp_legacy {
 
@@ -24,9 +23,8 @@ public:
   /// Processes prompt[offset, offset + count). Sessions that continue a prompt
   /// by absolute position (GLM Sync) override it; the default appends the
   /// slice.
-  virtual bool Prefill(std::span<const std::int32_t> prompt,
-                       std::size_t offset, std::size_t count,
-                       std::string* error) {
+  virtual bool Prefill(std::span<const std::int32_t> prompt, std::size_t offset,
+                       std::size_t count, std::string* error) {
     return Append(prompt.subspan(offset, count), error);
   }
   virtual std::span<const float> Logits() const = 0;
@@ -66,8 +64,8 @@ struct LegacyRunnerSettings {
   std::function<bool(ext::TextRunnerToken)> is_stop;
   /// Optional speculative decode over the session; nullopt falls back to the
   /// ordinary one-token step.
-  std::function<std::optional<ext::TextDecodeStep>(
-      LegacySession&, std::size_t, sampling::SamplerState&)>
+  std::function<std::optional<ext::TextDecodeStep>(LegacySession&, std::size_t,
+                                                   sampling::SamplerState&)>
       speculative_decode;
   std::optional<sampling::TextSamplingDefaults> sampling_defaults;
   sampling::TextModelPreset sampling_preset{
@@ -105,7 +103,8 @@ public:
       ext::TextRunnerState& state, std::span<const ext::TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override;
   [[nodiscard]] ext::TextDecodeSelection SelectNext(
-      ext::TextRunnerState& state, sampling::SamplerState& sampler) const override;
+      ext::TextRunnerState& state,
+      sampling::SamplerState& sampler) const override;
   void Advance(ext::TextRunnerState& state,
                ext::TextRunnerToken token) const override;
   [[nodiscard]] ext::TextDecodeStep DecodeStep(

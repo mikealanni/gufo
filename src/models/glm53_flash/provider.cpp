@@ -1,10 +1,9 @@
+#include <algorithm>
+#include <cstring>
 #include <gufo/ext/generated/glm53_flash_constants.hpp>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/session_mode.hpp>
 #include <gufo/ext/text.hpp>
-
-#include <algorithm>
-#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -31,7 +30,8 @@ constexpr std::uint32_t kDefaultContext = 131072;
 class GlmSession final : public qwen4exp_legacy::LegacySession {
 public:
   GlmSession(std::shared_ptr<Model> model, std::uint32_t max_context)
-      : session_(model->CreateSession(SessionMode::kAutoregressive, max_context)),
+      : session_(
+            model->CreateSession(SessionMode::kAutoregressive, max_context)),
         max_context_(max_context) {
     if (session_ == nullptr) {
       throw std::runtime_error("failed to create a GLM-5.3-Flash session");
@@ -102,8 +102,7 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   model_options.max_context = max_context;
   if (options.speculative.backend == ext::TextSpeculativeBackend::kDFlash) {
     model_options.dflash_model_path = options.speculative.draft_model_path;
-  } else if (options.speculative.backend ==
-             ext::TextSpeculativeBackend::kMtp) {
+  } else if (options.speculative.backend == ext::TextSpeculativeBackend::kMtp) {
     model_options.mtp_model_path = options.speculative.draft_model_path;
   }
   model_options.max_draft_tokens = std::clamp<std::uint32_t>(
@@ -130,16 +129,14 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     const auto tokens = tokenizer->Encode(text);
     return std::vector<ext::TextRunnerToken>(tokens.begin(), tokens.end());
   };
-  settings.decode = [tokenizer](
-                        std::span<const ext::TextRunnerToken> tokens) {
-    return tokenizer->Decode(std::span<const tokenization::TokenId>(
-        tokens.data(), tokens.size()));
+  settings.decode = [tokenizer](std::span<const ext::TextRunnerToken> tokens) {
+    return tokenizer->Decode(
+        std::span<const tokenization::TokenId>(tokens.data(), tokens.size()));
   };
   settings.render = [tokenizer](const ext::ChatRequest& request)
       -> std::optional<std::vector<ext::TextRunnerToken>> {
-    const auto text =
-        RenderChat(request.messages, request.tools,
-                   RenderOptionsFor(request.reasoning));
+    const auto text = RenderChat(request.messages, request.tools,
+                                 RenderOptionsFor(request.reasoning));
     const auto tokens = tokenizer->Encode(text);
     return std::vector<ext::TextRunnerToken>(tokens.begin(), tokens.end());
   };

@@ -1,7 +1,6 @@
 #include <gufo/ext/generated/laguna_constants.hpp>
 #include <gufo/ext/registry.hpp>
 #include <gufo/ext/text.hpp>
-
 #include <memory>
 #include <optional>
 #include <span>
@@ -98,9 +97,8 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
     return nullptr;
   }
   const auto& config = model->config();
-  const std::uint32_t max_context = options.max_context != 0
-                                       ? options.max_context
-                                       : config.context_length;
+  const std::uint32_t max_context =
+      options.max_context != 0 ? options.max_context : config.context_length;
   if (max_context == 0) {
     if (error != nullptr) {
       *error = "Laguna context length is unknown";
@@ -123,10 +121,9 @@ std::shared_ptr<ext::TextModelRunner> CreateRunner(
   settings.tokenize = [tokenizer](std::string_view text) {
     return Tokenize(*tokenizer, text);
   };
-  settings.decode = [tokenizer](
-                        std::span<const ext::TextRunnerToken> tokens) {
-    return tokenizer->Decode(std::span<const tokenization::TokenId>(
-        tokens.data(), tokens.size()));
+  settings.decode = [tokenizer](std::span<const ext::TextRunnerToken> tokens) {
+    return tokenizer->Decode(
+        std::span<const tokenization::TokenId>(tokens.data(), tokens.size()));
   };
   settings.render = [tokenizer](const ext::ChatRequest& request) {
     return RenderChat(*tokenizer, request);

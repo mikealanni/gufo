@@ -261,9 +261,9 @@ void QwenDFlashGpuExecutor::Allocate() {
   const std::size_t block_size = df_cfg.block_size;
   const std::size_t num_layers = df_cfg.num_layers;
   const std::size_t enc_in_dim =
-      df_cfg.target_layer_ids.size() *
-      (df_cfg.target_hidden_size != 0 ? df_cfg.target_hidden_size
-                                      : hidden_size);
+      df_cfg.target_layer_ids.size() * (df_cfg.target_hidden_size != 0
+                                            ? df_cfg.target_hidden_size
+                                            : hidden_size);
   const std::size_t dynamic_size =
       2U * df_cfg.conv_kernel_size * (hidden_size / df_cfg.conv_group_size);
 
@@ -928,8 +928,8 @@ bool QwenDFlashGpuExecutor::InjectTargetContextDevice(
   for (std::uint32_t offset = first_chunk; offset < num_tokens;) {
     const auto count = std::min(injection_capacity_, num_tokens - offset);
     if (!InjectTargetContextDeviceChunk(
-            target_features + static_cast<std::size_t>(offset) *
-                                  GetTargetFeaturesSize(),
+            target_features +
+                static_cast<std::size_t>(offset) * GetTargetFeaturesSize(),
             position + offset, count, trace)) {
       return false;
     }
