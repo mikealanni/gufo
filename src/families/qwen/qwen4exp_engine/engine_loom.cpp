@@ -494,8 +494,12 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   });
   while (loom_job.wait_for(std::chrono::seconds(0)) !=
          std::future_status::ready) {
+    const auto round_start = std::chrono::steady_clock::now();
     const auto& hook = core::WaitHook();
-    if (!hook || !hook())
+    const bool yielded = model_->executor_->RunYieldHook() ||
+                         (hook && hook());
+    if (!yielded || std::chrono::steady_clock::now() - round_start <
+                        std::chrono::milliseconds(1))
       loom_job.wait_for(std::chrono::milliseconds(1));
   }
   const auto image = loom_job.get();

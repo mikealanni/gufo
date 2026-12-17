@@ -563,6 +563,14 @@ public:
     hook_layers_ = std::move(after_layers);
     hook_ = std::move(between);
   }
+  /// Runs the host's decode round outside a pass, such as while a sidecar
+  /// prefills; false when no hook is set.
+  bool RunYieldHook() const {
+    if (!hook_)
+      return false;
+    hook_();
+    return true;
+  }
 
   /// Request adapter sites: each trunk layer's `slot` projections take site
   /// LoraSite(layer, slot) of a session's plan.
