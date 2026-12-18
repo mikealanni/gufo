@@ -7,6 +7,7 @@ is [benchmarks](../benchmarks.md). Measure release binaries (`nix build`, then
 - [DeepSeek V4.1 Flash](models/deepseek-v4.1-flash/BENCHMARKS.md)
 - [EmbeddingGemma 2](models/embeddinggemma-2/BENCHMARKS.md)
 - [Inkling 2 Mini](models/inkling-2-mini/BENCHMARKS.md)
+- [Loom packages](models/loom/BENCHMARKS.md)
 - [MiniMax H3](models/minimax-h3/BENCHMARKS.md)
 - [Qwen-Image-2.1](models/qwen-image-2.1/BENCHMARKS.md)
 - [Qwen3.8 27B](models/qwen3.8-27b/BENCHMARKS.md)
@@ -14,14 +15,17 @@ is [benchmarks](../benchmarks.md). Measure release binaries (`nix build`, then
 - [Qwen3-ASR](models/qwen3-asr/BENCHMARKS.md)
 - [Qwen3-Reranker-0.6B](models/qwen3-reranker-0.6b/BENCHMARKS.md)
 - [Qwen3-TTS](models/qwen3-tts/BENCHMARKS.md)
+- [Qwen4 35B-A3B](models/qwen4-35b-a3b/BENCHMARKS.md)
+- [YuE2](models/yue2/BENCHMARKS.md)
 
 ## Model benchmark driver
 
 `tools/bench/model-bench.py` measures the tables of a model's `BENCHMARKS.md`
 over HTTP for Gufo and for the reference project of its category (llama.cpp
-for the LLMs), writes per-table artifacts, and renders the tables
-and SVG charts between the `<!-- bench:<id> -->` markers. Workloads and table
-layouts are declared in `docs/internal/models/<model>/artifacts/bench.json`; the
+for the LLMs), records the results in the model's
+[results file](#results-file), and renders the tables and SVG charts between
+the `<!-- bench:<id> -->` markers from it. Workloads and table layouts are
+declared in `docs/internal/models/<model>/artifacts/bench.json`; the
 `benchmark-model` skill in `.agents/skills` describes the procedure.
 
 Reference runtimes are explicitly selected Nix packages, excluded from Gufo,
@@ -39,7 +43,7 @@ For example, enter the development shell and add only the needed baseline:
 nix develop
 nix shell .#llama-cpp-reference .#llama-cpp-mtp-reference
 python3 tools/bench/model-bench.py --model qwen3.8-flash-next --gguf "$MODEL" \
-  --mtp "$MTP" run --target reference --table single-mtp
+  --mtp "$MTP" run --target reference --table single-drafter
 ```
 
 New or refreshed text-model cards use the same pp2048 prose/copying prompts
@@ -55,6 +59,285 @@ preparations, then time identical tg128 requests with prefix reuse. The driver
 pins llama.cpp slots and rejects replay exceeding four prompt tokens. This keeps
 peers' long prefills outside llama.cpp's elapsed generation timer; Gufo reports
 active decode time. Preserve a separate fresh AR completion-hash control.
+
+Nothing timed is a server's first request of its shape. Before the timed
+repetitions of each single-user depth, the driver sends one discarded request
+at that depth: the same prefix and a pp2048 turn of its own text, with the
+table's output length. Each concurrency level's own server runs the table's
+`warmup` rounds (default 1) of that cohort before timing: a prepared cohort
+warms up prepared, then decodes 16 tokens. Without them, the first request at
+a new depth ran up to 30% slow on DeepSeek V4.1, which streams experts from
+disk, and the first decode after loading measured 15-23% low. They replace the
+per-server startup request, which warmed only d0's shape. `run --warmup N`
+sets both counts; 0 times cold starts, for experiments only. Each run's notes
+record the count. Cells stay the mean (± sd above one repetition): once the
+cold sample is excluded the repetitions are warm, and at the default single
+repetition mean and median are the same sample.
+
+## Results file
+
+Each model's results live in one file,
+`docs/internal/models/<model>/benchmarks.json` (`"schema": "gufo-benchmarks/2"`,
+[JSON Schema](../../schemas/benchmarks.schema.json)). It is the source
+gufo.blog/benchmarks publishes from `main`: a push to `main` that changes a
+results file or the benchmark schemas sends the `gufo-benchmarks` dispatch
+(`.github/workflows/benchmarks-website.yml`), and gufo-org/website syncs the
+pages from that revision. It holds:
+
+- `model`: id (the directory name), name, category, summary, optional
+  `short`, `format`, `notes` and `variants`, `sources`, the path globs of the
+  code the model runs on, and for an LLM `max_context`, its native context in
+  tokens (the GGUF context length; required in every /2 file), and `drafter`,
+  the drafter its published serving command runs (`mtp`, `dflash2`,
+  `dspark`). `default_variant` names the variant the highlights show (the
+  first of `variants` when absent). Highlights are not in
+  the file: they derive from the category profile (see
+  [Comparable categories](#comparable-categories)).
+- `hosts`: machine fingerprints by `fingerprintId`, each with its `platform`
+  (see [Platforms](#platforms)). Results migrated from
+  older cards keep only the fields their card states (`gpuArchitecture`,
+  `osName`, `rocmVersion`) under a descriptive key, and their run notes say
+  which provenance the card lacked; their `platform` is Strix Halo, the only
+  gfx1151 platform measured before the field existed.
+- `engines`: Gufo (`subject`) and each reference project (`reference`).
+- `runs`: one measurement session of one engine build: `version` (Gufo commit
+  or reference build), date, host, server command, notes, and for Gufo
+  `dirty`, `build` and `patch_id`, the rebase-stable identity of the measured
+  working copy against `--base` (`gufo.benchmarks.code_patch_id`; see the
+  [freshness gate](testing.md#benchmark-freshness-gate)).
+- `suites`: one per rendered table, `id` = marker id. A suite names its
+  `fixed` parameters, the `axes` that vary across its rows, its `metrics` and
+  the `compare` engine. Each result is one engine at one axis point, with a
+  `status` (`measured`, `todo`, `unsupported` with a `reason`, or
+  `inconclusive`), its `run` (required when measured or inconclusive; an
+  unsupported result may name the run that found it unmeasurable), metric
+  values (`value`, `sd`, `n`, and `digits`, the decimals it was reported with
+  when not 2). A reference cell declared unmeasurable by hand is `unsupported`
+  with `"declared": true` and no run. Every run is referenced by a result and
+  every host by a run. A suite's optional
+  `display` changes only the Markdown: `columns` shows an axis as column
+  groups, `ratio` adds a speed ratio between two of its values, `labels`
+  renames an axis header, `units` shows a metric in another unit of the same
+  dimension.
+
+Raw per-sample data that is never rendered (counts, completion hashes, cohort
+reports) is `evidence`. It stays local, next to the run logs, and is never
+committed or attached to a pull request: an in-tree `benchmarks.json` carries
+none, and no model directory has an `artifacts/evidence/` directory.
+model-bench `run`, `record` and `declare` write it under their `--log-dir`
+(default `artifacts/model-bench/`, ignored by Git) as
+`evidence/<model>/<run-id>.json` (`"schema": "gufo-benchmark-evidence/1"`):
+the run's own `evidence` and a `results` list of `{suite, params, evidence}`
+for the results naming that run. An `--artifacts-dir` experiment keeps its
+evidence apart, in `evidence/<model>/artifacts-dir/<key>/`, where `<key>` is
+derived from the experiment directory's path, so it never collides with or
+merges into the model's own evidence (`--config` alone still writes the
+model's `benchmarks.json`, and so its evidence directory). They read it back,
+so a speculative serving run finds the isolated AR completion hashes measured
+earlier on the same machine; on a fresh checkout, or in a new experiment
+directory, measure C1 AR first. model-bench also moves inline `evidence` of an
+extension's `benchmarks.json` (`--bench-dir`) to the local directory when it
+writes that file: benchmarking never pushes evidence, in gufo or in an
+extension. The check rejects inline
+`evidence` in an in-tree file and an `artifacts/evidence/` directory beside
+it. The schema keeps `evidence` optional on runs and results, so readers and
+extension files may still carry it inline.
+
+### Platforms
+
+A platform is one hardware product line: Strix Halo (Ryzen AI Max 3xx,
+Radeon 8060S/8050S), Gorgon Halo (Ryzen AI Max 4xx, Radeon 8065S) and Strix
+Point (gfx1150). Gorgon Halo is also gfx1151 but faster, so numbers are
+compared only within one platform. Every in-tree host records `platform`;
+model-bench `run` and `record` derive it from the fingerprint with
+`PLATFORM_RULES` in `tools/gufo/benchmarks/core.py` and stop on hardware no
+rule names, so new hardware adds a rule first. A result's platform is its
+run's host's; results without a run belong to the model's default
+`model.platform` (Strix Halo when absent). One engine can hold a result at the
+same params on each platform, and a new run replaces only the result on its
+own platform. The check rejects a subject result and its `compare` reference
+at the same params that share no platform. Highlights show the model's
+default platform.
+
+Each table shows one platform. `<!-- bench:<suite> -->` renders the default
+platform; results on another platform render only in
+`<!-- bench:<suite>@<platform-slug> -->` (for example
+`<!-- bench:single-ar@gorgon-halo -->`), and the check fails while a marked
+suite has results on a platform without its marker. Publish Strix Halo as
+the default; measure a reference on the same platform as the Gufo run it is
+compared with.
+
+Metric, parameter and category ids, labels and units are defined once in
+[`schemas/benchmark-metrics.json`](../../schemas/benchmark-metrics.json).
+Metric ids name no unit and values are in base units (seconds, bytes, tok/s);
+a metric's `display_unit` says how tables show it. The `model_variant`
+parameter is a row axis over `model.variants`; a suite measuring one variant
+sets its `variant` field instead. Its
+profiles say, per category, what is tracked, when to re-measure, and which
+suites are required; a required id `R` is met by the suite `R` or by
+per-variant suites `R-<variant>`. `python3 tools/ci/check-benchmarks.py`
+(part of `nix flake check`) validates every results file against the registry
+and checks that each `BENCHMARKS.md` table is rendered from it; required
+suites with only `TODO` results are reported, and a `BENCHMARKS.md` with
+`bench` markers but no results file fails. In-tree files need non-empty
+`model.sources` and a summary that is no longer the `TODO` placeholder. The
+library behind it and the driver is `tools/gufo/benchmarks/` (standard
+library only).
+
+To add an LLM, run the driver once to create the file, then fill in
+`model`. Categories without a model-bench runner (embedding, reranker, ASR,
+TTS, music, image, video, 3D) measure with their own tooling and add each run
+with `model-bench.py --model <model> record --input <file>`: a
+`gufo-benchmark-record/1` file naming the engine, run date, command and notes,
+new suites and results. `record` takes a Gufo run's commit, `dirty` and code
+`patch_id` from the checkout and the host from `gufo diagnose --fingerprint
+--json`, and writes nothing unless the whole file validates. `render` then
+fills every marker whose suite has no model-bench layout with the generic
+table: axis columns, then each metric per engine with a gain column. A
+`bench.json` table with `"layout": "generic"` keeps its suites in the generic
+table as well, so `run` writes into tables published before the model had a
+workload spec (Qwen4-35B-A3B) without changing their layout. A new metric,
+parameter or category is an entry in the registry, not a schema change.
+Declare a reference cell the reference cannot measure with
+`model-bench.py --model <model> declare --table <id> --reason "<why>"`.
+
+A table goes in `benchmarks.json` when each of its cells is one engine
+build's value at one parameter point, so the renderer rebuilds it and derives
+the gains. Every other table stays hand-written outside the markers:
+comparisons of two Gufo builds (a pull request against main, before and after
+a change), paired changes against a stock request in the same process (the
+text LoRA overhead tables), fits derived from other suites' results (cache cost
+calibration), ratios across platforms or to a hardware ceiling, profiles,
+kernel microbenchmarks and quality results. Another platform is no reason to
+keep a table by hand: its results go in the same file under a
+`@<platform-slug>` marker, as the Qwen3.8 27B Strix Point table does.
+
+The re-measure rule: a `perf` pull request, or a `feat` one touching kernel
+paths, updates the `benchmarks.json` of each model whose `model.sources` it
+changes with a Gufo run of its code (matching `patch_id`, or a `version` on
+the branch with no later code change) that re-measures every measured point
+of its derived highlights at depths up to 131,072 (without any, one of the
+profile's required suites); deeper canonical depths, up to `max_context`, are
+measured in campaigns and releases, not per pull request. Models
+reached only through includes
+are listed, not required. The `benchmarks-not-affected` label, with the reason
+in the pull request body, waives it. The
+[freshness gate](testing.md#benchmark-freshness-gate)
+(`tools/ci/check-benchmarks-fresh.py`) enforces the rule and the label.
+
+### Comparable categories
+
+Each category profile in `benchmark-metrics.json` defines the canonical
+suites every model of that category is measured on: per suite its `axes`,
+`metrics`, `fixed` settings and its parameter `grid` (crossed; `"$variants"`
+stands for the model's variants) or explicit `points`. Results at the
+canonical cells compare across models; other cells are allowed (an extra
+depth such as 12,288) but stay outside the comparison. The check reports, as
+notices and never as errors, each canonical cell without a measured result,
+each suite whose `fixed` settings or metrics differ from the profile's, and a
+`bench.json` that measures a drafter other than `model.drafter`.
+
+The LLM depth grid is 0, 4,096, 8,192, 16,384, 32,768, 65,536, 131,072,
+262,144, 524,288 and 1,048,576 tokens. Its `context_fit` keeps the depths
+where a whole turn (depth, prompt and output) fits `model.max_context`, then
+adds the deepest 4,096-aligned depth that still fits. Each depth fits with its
+depth tolerance free (`gufo.benchmarks.DEPTH_TOLERANCE`, 0.5% and at least 32
+tokens, model-bench's default `depth_tolerance`): a prefix estimated from a
+short tokenizer probe can come out that much longer, and the server cannot
+exceed the model's context. That gives 258,048 for a 262,144-token model and
+1,040,384 for a 1,048,576-token one (1,044,480 plus its 5,222-token tolerance
+and the turn would overflow it). A `bench.json` single-user table lists every
+canonical depth, each fitting its `context` or `long_context` with the
+tolerance free; depths beyond `context` run on a second server started with
+`long_context` tokens. `run --context N` caps every server, so a depth that
+does not fit `N` is an error: leave it out with `--depths`.
+
+Image models compare at their own recommended steps: `steps` stays a
+per-model setting, an axis of the model's suites rather than of the profile's
+cells, so each model counts at the steps its serving command uses (Qwen-Image
+2.1 at 40, its Turbo variant at 8).
+
+Speculative decoding is one suite family whatever the drafter:
+`single-drafter` and `multi-drafter` (or their `-<variant>` suites), with the
+drafter technology in `fixed.drafter` and `mode` = `ar` | `drafter` in multi
+tables. A suite named after its drafter (`single-mtp`) is rejected. The
+canonical drafter suites always hold the drafter the model serves by
+default, `model.drafter`. Results for another drafter the model also
+supports go in model-specific suites `single-drafter-<drafter>` and
+`multi-drafter-<drafter>` (then `-<variant>`, `-tp2`: `single-drafter-mtp-q8`),
+which are published but stay outside the comparison and the highlights; a
+canonical suite of another drafter, or a `-<drafter>` suite of the served one,
+is an error. In `bench.json`, `speculative` is the served drafter and the
+canonical tables measure it; a table of another drafter sets `"drafter": "mtp"`,
+is named `<kind>-drafter-mtp`, and runs the `drafters.mtp` block (Gufo
+options, reference options and build). Qwen3.8 Flash-Next and Qwen4 35B-A3B
+serve DFlash2 and keep their MTP tables this way; `tp2_drafter` names the
+drafter their TP=2 tables run, because a pair refuses DFlash2. When
+`model.drafter` is set, the profile's `drafter` suites are required; the
+check also reads the model's `src/models/*/extension.json` and fails when a
+default-installed component that the provider names in
+`serving.draft_options` has no matching `model.drafter`, or when the model's
+`sources` match no manifest. A `bench.json` that measures another drafter
+names its drafter tables `<kind>-drafter-<drafter>` too, so model-bench never
+stores them in the canonical suites; it is a notice for now. TODO: it becomes
+an error after the DFlash2 re-measurement campaign, once every `bench.json`
+measures its model's served drafter. A device comparison
+is likewise `devices`, with the device an axis value. A suite whose drafter
+or setup Gufo no longer supports keeps its results with `retired: {reason}`:
+it renders with the reason and stays out of the required set and the
+comparison (Inkling 2 Mini's DSpark suites, #1573).
+
+Highlights derive from the profile's `highlights`: suite, metric, optional
+`over` axis (a curve over the canonical cells) and params. All of a model's
+highlights show one variant, `model.default_variant` or else the first
+listed: a required id `R` resolves to the suite `R`, else to that variant's
+`R-<variant>`, and a card whose suite that variant lacks reads not measured
+yet rather than showing another variant. For an LLM they are the prefill and
+decode curves over the canonical depths, aggregate decode at 8 users and the
+drafter decode curve, which shows the served drafter only: unmeasured, it
+reads not measured yet, never another drafter's numbers. Without
+`max_context` (an extension's /1 file), a curve runs over the grid depths the
+suite measured. Extensions derive them the same way: a hand-picked list
+cannot be compared with another model's. `gufo.benchmarks.highlights` returns
+each with its points and results.
+
+### Schema versions
+
+Additive fields keep the current major, and readers ignore unknown fields.
+Removing or renaming a field, or changing its meaning, moves to the next
+major. `gufo-benchmarks/2` renamed drafter-named suites, made highlights
+derived and added `max_context`, `drafter` and `retired`.
+`tools/gufo/benchmarks/core.py` `upgrade` reads a `gufo-benchmarks/1` file as
+/2 in memory, so `validate` accepts an extension's /1 file; an in-tree /1
+file is an error. Upgrade a model directory with
+
+```sh
+python3 tools/bench/model-bench.py --model <model> migrate   # or: --bench-dir <dir> migrate
+python3 tools/gufo/benchmarks/migrate.py [--check] <model-dir>...
+```
+
+It upgrades `benchmarks.json` (renamed suites and `mode` values, drafter in
+`fixed`, `max_context` and `drafter` for in-tree models, another drafter's
+suites moved to `<kind>-drafter-<drafter>`, TODO suites of the served drafter
+when they are missing), rewrites `BENCHMARKS.md` markers and chart links,
+renames `artifacts/charts/` files, and in `bench.json` renames drafter-named
+tables and workloads by the same rule, merges the canonical depths and sets
+`long_context`. A /1 file measuring two drafters, or a /2 file of an earlier
+migration whose canonical suites hold another drafter, upgrades by the same
+rule; `core.upgrade` without a served drafter (an extension's /1 file) keeps
+a lone drafter canonical and names several by their drafter.
+Runs, hosts and result values are kept unchanged. A `bench.json` that still
+measures a retired drafter is left alone with a warning: take that model's
+`bench.json` and `BENCHMARKS.md` from `main`. Then `render`. Readers such as
+the website sync accept the current and previous major.
+
+Extensions publish the same file. Run the driver from the extension's
+repository with `--bench-dir <dir>` (its `BENCHMARKS.md`, `bench.json` and
+`benchmarks.json`) and `--extension NAME=VERSION@REVISION`: every Gufo run
+then records `run.extension` and the file carries no `model.sources`. The
+extension registry is designed to read it at the release revision, or at an
+earlier commit that differs from it only in the results file and Markdown;
+that reader is added separately from the file.
 
 ## Direct and serving measurements
 
@@ -163,7 +446,7 @@ A numerical mismatch or device failure is not a passing result. Add repetitions
 when timing noise or a suspected regression requires them.
 
 Checked-in JSON retains fixtures, model provenance, controller calibration,
-and bounded result summaries. Serving summaries preserve aggregate metrics,
+bounded result summaries and each model's `benchmarks.json`. Serving summaries preserve aggregate metrics,
 per-case completion hashes, and the original report digest. Raw samples,
 profiler traces, generated tuning databases, and full-logit captures stay in
 ignored `artifacts/`, except for independent reference data needed by a

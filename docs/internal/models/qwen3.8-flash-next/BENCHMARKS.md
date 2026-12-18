@@ -22,16 +22,37 @@ Context capacities differ between engines; see the measurement details.
 | 32,768 | 1672.60 | 301.31 | +455.1% | 28.18 | 16.54 | +70.4% |
 | 65,536 | 1602.93 | 221.94 | +622.2% | 28.09 | 11.62 | +141.7% |
 | 131,072 | 1557.18 | 144.78 | +975.5% | 27.85 | 7.98 | +249.0% |
+| 258,048 | TODO | TODO | TODO | TODO | TODO | TODO |
 <!-- /bench -->
 
 ![Single user, autoregressive](artifacts/charts/single-ar.svg)
 
+## Single user, DFlash2
+
+DFlash2 is the drafter `gufo serve` runs by default, so these are the
+comparable drafter tables; they stay TODO until the DFlash2 re-measurement.
+
+<!-- bench:single-drafter -->
+| Flash-Next Q4 DFlash2<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4,096 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 8,192 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 12,288 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 16,384 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 32,768 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 65,536 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 131,072 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+| 258,048 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
+<!-- /bench -->
+
 ## Single user, MTP
 
-pp is the highest measured rate per engine and depth across mixed/repetitive
-text, including Gufo predictor catch-up.
+MTP is optional (`--speculative mtp`); its tables stay outside the category
+comparison. pp is the highest measured rate per engine and depth across
+mixed/repetitive text, including Gufo predictor catch-up.
 
-<!-- bench:single-mtp -->
+<!-- bench:single-drafter-mtp -->
 | Flash-Next Q4 MTP<br>Depth (tokens) | Gufo pp (tok/s) | llama.cpp pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | llama.cpp tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | llama.cpp tg repetitive (tok/s) | Gain repetitive |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 1734.96 ± 0.85 | 468.76 | +270.1% | 35.79 | 31.73 | +12.8% | 116.93 ± 0.10 | 48.12 | +143.0% |
@@ -42,9 +63,10 @@ text, including Gufo predictor catch-up.
 | 32,768 | 1618.63 | 277.61 | +483.1% | 39.97 | 25.41 | +57.3% | 105.38 ± 0.17 | 39.28 | +168.3% |
 | 65,536 | 1556.32 | 208.04 | +648.1% | 39.23 | 19.65 | +99.6% | 104.78 ± 0.21 | 27.75 | +277.6% |
 | 131,072 | 1481.19 | 135.42 | +993.8% | 39.87 | 14.63 | +172.5% | 108.37 | 20.96 | +417.0% |
+| 258,048 | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO | TODO |
 <!-- /bench -->
 
-![Single user, MTP](artifacts/charts/single-mtp.svg)
+![Single user, MTP](artifacts/charts/single-drafter-mtp.svg)
 
 ## Multiple users, autoregressive
 
@@ -64,13 +86,25 @@ llama.cpp re-evaluates its four-token checkpoint tail.
 
 ![Multiple users, autoregressive](artifacts/charts/multi-ar.svg)
 
+## Multiple users, DFlash2
+
+<!-- bench:multi-drafter -->
+| Flash-Next Q4 DFlash2<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 2 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 4 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 6 | TODO | TODO | TODO | TODO | TODO | TODO |
+| 8 | TODO | TODO | TODO | TODO | TODO | TODO |
+<!-- /bench -->
+
 ## Multiple users, MTP
 
 Same pp2048 mixed/repetitive prompts as single-user d0, tg128, context 4096
 per user. All sessions prefilled before timed decoding; rates sum individual
 request decode rates. C1 cross-checks the single-user table.
 
-<!-- bench:multi-mtp -->
+<!-- bench:multi-drafter-mtp -->
 | Flash-Next Q4 MTP<br>Users | Gufo mixed (tok/s) | llama.cpp mixed (tok/s) | Gain | Gufo repetitive (tok/s) | llama.cpp repetitive (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 35.74 | 31.77 | +12.5% | 116.50 | 46.93 | +148.2% |
@@ -80,7 +114,7 @@ request decode rates. C1 cross-checks the single-user table.
 | 8 | 127.02 | 61.92 | +105.1% | 245.81 | 58.13 | +322.9% |
 <!-- /bench -->
 
-![Multiple users, MTP](artifacts/charts/multi-mtp.svg)
+![Multiple users, MTP](artifacts/charts/multi-drafter-mtp.svg)
 
 ## Two hosts over RDMA
 
@@ -118,7 +152,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 
 ### Single user, MTP
 
-<!-- bench:single-mtp-tp2 -->
+<!-- bench:single-drafter-mtp-tp2 -->
 | Flash-Next Q4 MTP<br>Depth (tokens) | Gufo pp (tok/s) | Gufo RDMA pp (tok/s) | Gain pp | Gufo tg mixed (tok/s) | Gufo RDMA tg mixed (tok/s) | Gain mixed | Gufo tg repetitive (tok/s) | Gufo RDMA tg repetitive (tok/s) | Gain repetitive |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 1778.02 | 2034.61 | +14.4% | 44.50 | 60.92 | +36.9% | 163.88 | 224.06 | +36.7% |
@@ -129,7 +163,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 | 258,048 | — | 1642.23 | — | — | 58.26 | — | — | 176.44 | — |
 <!-- /bench -->
 
-![Single user, MTP, one host and RDMA](artifacts/charts/single-mtp-tp2.svg)
+![Single user, MTP, one host and RDMA](artifacts/charts/single-drafter-mtp-tp2.svg)
 
 ### Multiple users, autoregressive
 
@@ -147,7 +181,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 
 ### Multiple users, MTP
 
-<!-- bench:multi-mtp-tp2 -->
+<!-- bench:multi-drafter-mtp-tp2 -->
 | Flash-Next Q4 MTP<br>Users | Gufo mixed (tok/s) | Gufo RDMA mixed (tok/s) | Gain | Gufo repetitive (tok/s) | Gufo RDMA repetitive (tok/s) | Gain |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 44.78 | 63.67 | +42.2% | 176.53 | 234.37 | +32.8% |
@@ -157,7 +191,7 @@ topology's AR control. A TP=2 pair refuses a DFlash2 drafter.
 | 8 | 166.86 | 206.73 | +23.9% | 264.50 | 343.12 | +29.7% |
 <!-- /bench -->
 
-![Multiple users, MTP, one host and RDMA](artifacts/charts/multi-mtp-tp2.svg)
+![Multiple users, MTP, one host and RDMA](artifacts/charts/multi-drafter-mtp-tp2.svg)
 
 ## DFlash2 against MTP (December 1, 2026)
 

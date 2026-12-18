@@ -47,6 +47,7 @@ add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   engine_loom.cpp
   engine_lora.cpp
   engine_plan.cpp
+  engine_text.cpp
   rocm/batch.cpp
   rocm/blaslt.cpp
   rocm/device_model.cpp

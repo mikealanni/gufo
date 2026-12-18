@@ -90,6 +90,7 @@ def _bars(ax: Any, labels: list[str], series: list[tuple[str, list[float], str]]
 
 def chart_for(config: BenchConfig, table: TableSpec, rows: dict[str, dict[str, str]], path: Path) -> bool:
     """Write one SVG for a rendered table; return False when there is nothing to draw."""
+    config = config.for_table(table)
     layout = layout_for(config, table)
     labels = layout.rows
     ref = config.reference_name
@@ -196,9 +197,11 @@ def chart_for(config: BenchConfig, table: TableSpec, rows: dict[str, dict[str, s
 
 def render_charts(config: BenchConfig, document: str, only: set[str] | None = None) -> tuple[str, list[str]]:
     """Draw charts for rendered tables and place an image line after each table."""
-    from .tp2 import Q8_LABEL, TABLES as RDMA_TABLES, chart_q8, chart_rdma
+    from .tp2 import Q8_LABEL, chart_q8, chart_rdma, tables as rdma_tables
 
-    known = {t.id: t for t in config.tables()}
+    RDMA_TABLES = list(rdma_tables(config))
+
+    known = {t.id: t for t in config.tables() if not t.generic}
     written: list[str] = []
     chart_dir = config.model_dir / CHART_DIR
     tables = {m.group("id"): parse_table(m.group("body")) for m in MARKER_RE.finditer(document)}
