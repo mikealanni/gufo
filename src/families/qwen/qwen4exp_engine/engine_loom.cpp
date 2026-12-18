@@ -478,7 +478,7 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   const std::size_t kLoomMinTail = kLoomDraftTail;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const bool loom_continue = common > 0 && LoomContinues(prompt);
-  constexpr std::size_t kLoomColdPrompt = 8192;
+  constexpr std::size_t kLoomColdPrompt = 1500;
   if (!loom_continue &&
       !(common == 0 && tokens_.empty() && prompt.size() >= kLoomColdPrompt &&
         prompt.size() > kLoomMinTail && LoomSidecar::Get().Enabled()))
