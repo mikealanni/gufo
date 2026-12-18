@@ -1056,6 +1056,7 @@ struct TextRunnerPool::Request::Impl {
   bool retain_snapshot{false};
   std::chrono::steady_clock::time_point snapshot_start;
   std::future<std::unique_ptr<ContinuationSnapshot>> snapshot_future;
+  bool capture_prepared{false};
 };
 
 TextRunnerPool::Request::Request() = default;
@@ -1464,6 +1465,11 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   // Fallback captures and admission must finish before pinning starts. The
   // chunk's GPU work can overlap preparation; cached decode never calls it.
   impl_->lease->PreparePrefill(std::min(remaining, max_input_tokens));
+  constexpr std::size_t kLargePromptTokens = 65536;
+  if (!impl_->capture_prepared && impl_->prompt.size() >= kLargePromptTokens) {
+    impl_->capture_prepared = true;
+    impl_->lease->PrepareCapture(impl_->prompt.size());
+  }
   // The following step starts at this frontier and stops at the next one, so
   // a runner may read its inputs during this step.
   // Checkpoints and prompt targets end the following step only when this

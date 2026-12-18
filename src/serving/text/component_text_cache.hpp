@@ -75,6 +75,7 @@ public:
         std::size_t boundary) const;
     [[nodiscard]] std::unique_ptr<ContinuationSnapshot> Capture();
     void PreparePrefill(std::size_t tokens);
+    void PrepareCapture(std::size_t boundary);
     [[nodiscard]] ComponentCacheMetrics Metrics() const;
     /// An optional checkpoint prefill captures on the way. `branch` marks a
     /// point other prompts are expected to share, from `branch_points`.

@@ -3574,6 +3574,13 @@ void ComponentTextCache::Lease::PreparePrefill(std::size_t tokens) {
     impl_->cache->resources->prepare_prefill(tokens);
 }
 
+void ComponentTextCache::Lease::PrepareCapture(std::size_t boundary) {
+  if (!impl_->cache->resources->prepare_capture)
+    return;
+  if (const auto bytes = CaptureBytes(boundary))
+    impl_->cache->resources->prepare_capture(*bytes);
+}
+
 std::size_t ComponentTextCache::Lease::CaptureBytes() const {
   return impl_->entry->history->NewPayloadBytes(
       impl_->cache->resources->adapter->Positions(impl_->slot.Execution()));
