@@ -30,6 +30,7 @@
 #include "src/runtime/mem/ledger.hpp"
 #include "tests/runtime/cache/fake_adapter.hpp"
 #include "tests/runtime/constraint/typed_tagged_syntax.hpp"
+#include "tests/serving/metrics/metrics_values.hpp"
 #include "tests/serving/text/fake_cache_resources.hpp"
 #include "tests/support/temporary_directory.hpp"
 
@@ -220,6 +221,10 @@ public:
         {
             .kind = TextExecutionPlanKind::kBatched,
             .physical_width = 4,
+        },
+        {
+            .kind = TextExecutionPlanKind::kBatched,
+            .physical_width = 8,
         },
     };
   }
@@ -586,6 +591,48 @@ void TestBatchedAdvancePreservesIndependentRequests() {
   second.Invalidate();
 }
 
+void TestDecodeSubmissionRows() {
+  namespace metrics = gufo::server::testing;
+  constexpr auto name = "gufo_decode_submission_rows";
+  const auto count = metrics::HistogramCount(name);
+  const auto sum = metrics::HistogramSum(name);
+  const auto bucket = [](int limit) {
+    return metrics::Unsigned("gufo_decode_submission_rows_bucket{le=\"" +
+                             std::to_string(limit) + "\"}");
+  };
+  const auto singles = bucket(1);
+  const auto small = bucket(4);
+  const auto total = bucket(8);
+
+  auto stats = std::make_shared<FakeStats>();
+  TextRunnerPool pool(std::make_shared<FakeRunner>(stats, 64, 1024), 8);
+  const auto plan = pool.SelectDecodePlan(8);
+  TextRunnerToken prompt = 0;
+  for (const auto width : {8U, 8U, 4U, 1U}) {
+    std::vector<TextRunnerPool::Request> requests;
+    std::vector<TextRunnerPool::Request*> rows;
+    requests.reserve(width);
+    for (std::size_t i = 0; i < width; ++i) {
+      auto& request = requests.emplace_back(pool.Acquire({++prompt}));
+      Expect(request.Prefill(1).decode_ready && !request.SelectNext().stop,
+             "row ready to advance");
+      rows.push_back(&request);
+    }
+    if (width == 1) {
+      requests.front().Advance();
+    } else {
+      // The four-row submission also uses the width-eight plan.
+      pool.AdvanceBatch(rows, plan);
+    }
+  }
+  Expect(metrics::HistogramCount(name) - count == 4 &&
+             metrics::HistogramSum(name) - sum == 21,
+         "count each advance once and sum the rows submitted to the runner");
+  Expect(bucket(1) - singles == 1 && bucket(4) - small == 2 &&
+             bucket(8) - total == 4,
+         "bucket submitted rows independently of the plan width");
+}
+
 void TestReasoningDelimitersFollowTheRunner() {
   class MarkupRunner final : public FakeRunner {
   public:
@@ -825,6 +872,87 @@ void TestConfiguredHostReserve() {
   Expect(!gufo::mem::HostReserveConfigured() &&
              SnapshotBudgetBytes(host) == 50 * gib,
          "clearing the reserve restores the default");
+}
+
+/// CMA pages that hold page cache are no more pinnable than free ones
+/// (#2096). The DeepSeek V4.1 Flash report: 8.7 GiB of KHO scratch, CmaTotal
+/// 0, held 8.2 GiB of page cache at the load, which MemAvailable counted, so
+/// the streamed expert cache grew into the memory images still needed.
+void TestPinnableExcludesCmaPageCache() {
+  using gufo::ext::CmaPageCacheBytes;
+  using gufo::ext::HostMemorySample;
+  using gufo::ext::MeminfoAvailableBytes;
+  using gufo::ext::MeminfoSample;
+  using gufo::ext::PinnableBytes;
+  using gufo::ext::SnapshotCeilingBytes;
+  constexpr std::uint64_t gib = std::uint64_t{1} << 30;
+  constexpr std::uint64_t kib = 1024;
+
+  const auto parsed = MeminfoSample(
+      "MemTotal:       131144000 kB\n"
+      "MemAvailable:   111664788 kB\n"
+      "Active(file):     2000000 kB\n"
+      "Inactive(file):   9000000 kB\n"
+      "CmaTotal:               0 kB\n"
+      "CmaFree:           515472 kB\n");
+  Expect(parsed && parsed->file == 11000000 * kib &&
+             parsed->cma_free == 515472 * kib &&
+             parsed->cma_area == 515472 * kib,
+         "file pages parse; KHO scratch's area is at least its free pages");
+  Expect(CmaPageCacheBytes(*parsed) == 0,
+         "text alone cannot tell how much page cache KHO scratch holds");
+
+  // Once this process has seen the scratch drain (SampleHostMemory), its
+  // used pages count as CMA pages too, as far as page cache reaches.
+  HostMemorySample learned = *parsed;
+  learned.cma_area = 35 * gib / 4;  // 8.75 GiB
+  const std::uint64_t cma_cache = learned.cma_area - learned.cma_free;
+  Expect(CmaPageCacheBytes(learned) == cma_cache,
+         "used CMA pages may all hold page cache");
+  Expect(PinnableBytes(learned) == learned.available - learned.cma_area,
+         "neither free nor cached CMA pages are pinnable");
+  Expect(SnapshotCeilingBytes(learned) == learned.available - learned.cma_area,
+         "CMA pages beyond the reserve keep the reserve");
+  learned.file = 1 * gib;
+  Expect(CmaPageCacheBytes(learned) == 1 * gib &&
+             PinnableBytes(learned) ==
+                 learned.available - learned.cma_free - 1 * gib,
+         "CMA pages hold no more page cache than the host has");
+
+  // The failure: the scratch drained to 8.83 GiB free, the GPU took the rest.
+  HostMemorySample drained{.available = 8 * gib,
+                           .cma_free = 8 * gib,
+                           .cma_area = 9 * gib,
+                           .file = 4 * gib};
+  Expect(PinnableBytes(drained) == 0,
+         "a host whose available memory is all CMA pages has none to pin");
+
+  // Without CMA, or with all of it free, nothing changes.
+  const HostMemorySample none{.available = 40 * gib, .file = 20 * gib};
+  Expect(CmaPageCacheBytes(none) == 0 && PinnableBytes(none) == 40 * gib,
+         "no CMA area leaves page cache available");
+  const HostMemorySample free_area{.available = 40 * gib,
+                                   .cma_free = 8 * gib,
+                                   .cma_area = 8 * gib,
+                                   .file = 20 * gib};
+  Expect(PinnableBytes(free_area) == 32 * gib,
+         "an all-free CMA area is subtracted once");
+
+  // A registered CMA area is known from CmaTotal without draining.
+  Expect(MeminfoAvailableBytes("MemAvailable:   10485760 kB\n"
+                               "Inactive(file):  8388608 kB\n"
+                               "CmaTotal:        4194304 kB\n"
+                               "CmaFree:         1048576 kB\n") == 6 * gib,
+         "CmaTotal bounds the page cache in CMA pages");
+  Expect(MeminfoAvailableBytes("MemAvailable:   10485760 kB\n"
+                               "Active(file):    1048576 kB\n"
+                               "CmaTotal:        4194304 kB\n"
+                               "CmaFree:         1048576 kB\n") == 8 * gib,
+         "page cache bounds it when there is less");
+
+  const auto live = gufo::ext::SampleHostMemory();
+  Expect(live.cma_area >= live.cma_free,
+         "a live sample's CMA area covers its free pages");
 }
 
 void TestSnapshotCeilingOverlapsCmaWithReserve() {
@@ -2012,11 +2140,13 @@ int main() {
   TestAbandonedRequestRollsBackState();
   TestRequestBindsAndClearsCancellation();
   TestBatchedAdvancePreservesIndependentRequests();
+  TestDecodeSubmissionRows();
   TestResourceClaimsAreValidatedBeforeAllocation();
   TestRamCacheOptionParsing();
   TestMeminfoAvailableExcludesFreeCma();
   TestMeminfoByteRange();
   TestSnapshotCeilingOverlapsCmaWithReserve();
+  TestPinnableExcludesCmaPageCache();
   TestConfiguredHostReserve();
   TestCgroupAvailableCountsReclaimableCache();
   TestSnapshotCeilingBudgetsStateWhereCharged();

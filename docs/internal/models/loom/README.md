@@ -29,6 +29,17 @@ gufo serve llm --model loom-fun/<name>
 One Gufo session is one Loom row. Prefill runs in chunks of the package's
 prefill capacity; there is no layered prefill.
 
+A package with a drafter verifies proposals on the device. When a request's
+output repeats an earlier stretch of its context (Gufo's prompt-lookup rules,
+`speculative::PromptLookup`), the runner proposes the copied tokens instead of
+the drafter's; Loom verifies them as it verifies its own, so output is
+unchanged. Copied proposals count as drafts, with `lookup` as their subset.
+Whether copies pay depends on the package (they speed up Qwen3.5's DFlash
+drafter, not Qwen4's MTP drafter), so the runner copies only in epochs of
+one row and measures: runs of copying and drafting epochs are compared by
+output tokens per millisecond, and copies back off where they lose
+(`CopyGate`).
+
 ## Install and load
 
 - **Install.** `gufo model install loom-fun/<name>` resolves the package

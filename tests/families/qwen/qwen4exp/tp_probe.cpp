@@ -21,6 +21,14 @@
 // Prefills of 1,024 tokens or more take other kernel shapes than short ones;
 // qualify TP=2 with the default prompt and with --prompt-tokens 2048 (raise
 // --context above the prompt and the decoded tokens for longer ones).
+//
+// A TP=2 rank runs one prompt pass as two overlapped batches. --prefill-step
+// feeds the prompt in calls of that many tokens instead, so a step of one batch
+// keeps them apart. The two must leave the same state:
+//
+//   probe ... --prompt-tokens 2048 --prefill-step 1024 --out steps.bin
+//   probe ... --prompt-tokens 2048 --compare steps.bin --exact
+//
 // The bootstrap runs over the authenticated TP=2 link of the serving layer
 // (TCP, tagged frames, not encrypted); --token-file and, for rank 0, --bind
 // are required. T holds the pair's token, at least 32 random bytes, for
@@ -42,17 +50,16 @@
 #include <string>
 #include <vector>
 
-#include "src/families/qwen/qwen4exp_engine/distributed/rdma_communicator.hpp"
-#include "src/families/qwen/qwen4exp_engine/distributed/tp_communicator.hpp"
 #include "src/families/qwen/qwen4exp_engine/engine.hpp"
-#include "tests/families/qwen/qwen4exp/tp_link_bootstrap.hpp"
+#include "src/runtime/distributed/rdma_communicator.hpp"
+#include "src/runtime/distributed/tp_communicator.hpp"
+#include "tests/runtime/distributed/tp_link_bootstrap.hpp"
 #include QWEN4EXP_TEST_MODEL_OPS
 #include QWEN4EXP_TEST_MODEL_TRAITS
 
 namespace {
 
 namespace q = gufo::models::qwen4exp;
-namespace distributed = q::distributed;
 namespace sampling = gufo::sampling;
 
 struct Options {
@@ -66,6 +73,8 @@ struct Options {
   /// When nonzero, the prompt is --prompt repeated and cut to this many
   /// tokens: long prefills take other kernel shapes than short ones.
   std::uint32_t prompt_tokens{0};
+  /// When nonzero, the prompt is fed in calls of this many tokens.
+  std::uint32_t prefill_step{0};
   std::uint32_t batch{2};
   std::uint32_t batch_drafts{2};
   std::uint32_t world{2};
@@ -75,7 +84,7 @@ struct Options {
   std::string bind;
   std::string peer;
   std::string token_file;
-  distributed::RdmaCommunicatorConfig config;
+  gufo::distributed::RdmaCommunicatorConfig config;
   std::string out;
   std::string compare;
   /// Fails on any token or logit byte that differs from --compare.
@@ -96,7 +105,7 @@ struct Record {
 /// One model call's TP scope, numbered the same on both ranks.
 class Scope {
 public:
-  Scope(const std::shared_ptr<distributed::TpCommunicator>& communicator,
+  Scope(const std::shared_ptr<gufo::distributed::TpCommunicator>& communicator,
         std::uint64_t* index)
       : communicator_(communicator.get()), index_(++*index) {
     std::string error;
@@ -120,7 +129,7 @@ public:
   Scope& operator=(const Scope&) = delete;
 
 private:
-  distributed::TpCommunicator* communicator_;
+  gufo::distributed::TpCommunicator* communicator_;
   std::uint64_t index_;
 };
 
@@ -246,9 +255,25 @@ bool Compare(const Record& run, const Record& reference, bool exact) {
   return next && (!exact || (same_logits && same_tokens));
 }
 
+/// Feeds `prompt`, whole or in --prefill-step calls.
+void Prefill(
+    q::Session& session, const Options& options,
+    const std::shared_ptr<gufo::distributed::TpCommunicator>& communicator,
+    std::uint64_t* scope, std::span<const std::int32_t> prompt) {
+  const std::size_t step =
+      options.prefill_step == 0 ? prompt.size() : options.prefill_step;
+  std::string error;
+  for (std::size_t end = 0; end < prompt.size();) {
+    end = std::min(prompt.size(), end + step);
+    const Scope call(communicator, scope);
+    if (!session.Sync(prompt.first(end), &error))
+      Die("prefill", error);
+  }
+}
+
 std::vector<std::int32_t> DecodeAlone(
     q::Session& session,
-    const std::shared_ptr<distributed::TpCommunicator>& communicator,
+    const std::shared_ptr<gufo::distributed::TpCommunicator>& communicator,
     std::uint64_t* scope, std::uint32_t count, bool mtp) {
   auto sampler = Greedy();
   std::vector<std::int32_t> tokens;
@@ -272,7 +297,7 @@ std::vector<std::int32_t> DecodeAlone(
 
 std::vector<std::vector<std::int32_t>> DecodeBatch(
     q::Model& model, const Options& options,
-    const std::shared_ptr<distributed::TpCommunicator>& communicator,
+    const std::shared_ptr<gufo::distributed::TpCommunicator>& communicator,
     std::uint64_t* scope, std::span<const std::int32_t> prompt) {
   if (options.batch < 2)
     return {};
@@ -289,11 +314,7 @@ std::vector<std::vector<std::int32_t>> DecodeBatch(
     // Members differ in length, so their rows are not interchangeable.
     std::vector<std::int32_t> tokens(prompt.begin(),
                                      prompt.end() - static_cast<long>(s));
-    {
-      const Scope call(communicator, scope);
-      if (!session->Sync(tokens, &error))
-        Die("batch prefill", error);
-    }
+    Prefill(*session, options, communicator, scope, tokens);
     sessions.push_back(std::move(session));
     samplers.push_back(Greedy());
   }
@@ -338,7 +359,7 @@ int Run(const Options& options) {
   if (hipSetDevice(options.config.hip_device) != hipSuccess)
     Die("hipSetDevice", "failed");
   std::unique_ptr<gufo::tests::qwen4exp::LinkBootstrap> bootstrap;
-  std::shared_ptr<distributed::TpCommunicator> communicator;
+  std::shared_ptr<gufo::distributed::TpCommunicator> communicator;
   std::string error;
   if (options.world == 2) {
     bootstrap = gufo::tests::qwen4exp::Pair(options.rank, options.bind,
@@ -348,7 +369,7 @@ int Run(const Options& options) {
     auto config = options.config;
     config.rank = options.rank;
     communicator =
-        distributed::CreateRdmaCommunicator(config, *bootstrap, &error);
+        gufo::distributed::CreateRdmaCommunicator(config, *bootstrap, &error);
     if (!communicator)
       Die("communicator", error);
     std::printf("rank %u %s\n", options.rank, communicator->Describe().c_str());
@@ -386,11 +407,7 @@ int Run(const Options& options) {
     Die("session", error);
   std::uint64_t scope = 0;
   Record record;
-  {
-    const Scope call(communicator, &scope);
-    if (!session->Sync(prompt, &error))
-      Die("prefill", error);
-  }
+  Prefill(*session, options, communicator, &scope, prompt);
   const auto prefilled = std::chrono::steady_clock::now();
   const auto logits = session->Logits();
   record.prefill.assign(logits.begin(), logits.end());
@@ -439,6 +456,8 @@ int main(int argc, char** argv) {
     } else if (arg == "--prompt-tokens" && has_value) {
       options.prompt_tokens =
           static_cast<std::uint32_t>(std::stoul(argv[++at]));
+    } else if (arg == "--prefill-step" && has_value) {
+      options.prefill_step = static_cast<std::uint32_t>(std::stoul(argv[++at]));
     } else if (arg == "--tokens" && has_value) {
       options.tokens = static_cast<std::uint32_t>(std::stoul(argv[++at]));
     } else if (arg == "--batch" && has_value) {
@@ -477,7 +496,8 @@ int main(int argc, char** argv) {
       std::fprintf(
           stderr,
           "usage: %s --model M [--mtp-model P] [--prompt TEXT] "
-          "[--context N] [--prompt-tokens N] [--tokens N] [--batch N] "
+          "[--context N] [--prompt-tokens N] [--prefill-step N] [--tokens N] "
+          "[--batch N] "
           "[--batch-drafts N] "
           "[--world 1|2] [--rank R (--bind ADDR:PORT | --peer HOST:PORT) "
           "--token-file T] "

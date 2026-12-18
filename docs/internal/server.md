@@ -208,13 +208,19 @@ pixel/encoded bytes, hits, misses and evictions.
 
 `--cache-ram-bytes 0` (the default) selects an automatic snapshot budget capped
 at 32 GiB and half the available host RAM after model/state allocation, respecting
-container limits. Available RAM is `MemAvailable` minus `CmaFree`: free CMA
-pages, such as the kernel's KHO scratch area on Ubuntu 26.04, only hold
-movable pages, not GPU allocations. 27B also checks HIP free memory. A
-positive value sets a byte cap that may exceed the automatic budget, up to
-`MemAvailable` minus the larger of `CmaFree` and a 4 GiB host reserve (within
-a container, its limit minus 4 GiB). The OS keeps its reserve in the free CMA
-pages, which the cache cannot pin, so the two are not subtracted together. The
+container limits. Available RAM is `MemAvailable` minus the memory it counts
+in CMA pages: `CmaFree` and the page cache the rest of the CMA area may hold
+(at most `Active(file)` plus `Inactive(file)`). CMA pages, such as the
+kernel's KHO scratch area on Ubuntu 26.04, only hold movable pages, not GPU
+allocations, and reclaiming their page cache frees only CMA pages. The area is
+`CmaTotal`, but KHO scratch is outside it, so the process takes the most
+`CmaFree` it has seen as the area's size: page cache that fills the scratch
+before Gufo sees it free still counts as available (`gufo-org/gufo#2096`).
+27B also checks HIP free memory. A positive value sets a byte cap that may
+exceed the automatic budget, up to `MemAvailable` minus the larger of those
+CMA pages and a 4 GiB host reserve (within a container, its limit minus
+4 GiB). The OS keeps its reserve in the CMA pages, which the cache cannot pin,
+so the two are not subtracted together. The
 startup line reports both as `automatic_bytes` and `max_bytes`.
 `--cache-ram-reserve-bytes N` replaces the 4 GiB reserve with `N` everywhere it
 applies: the explicit-cap ceiling, the shortfall that makes the cache release
@@ -542,10 +548,13 @@ and work through llama-swap's image routes. LoRA adapters registered with
 [LoRA adapters](../models/qwen-image-2.1.md#lora-adapters). Flat
 `negative_prompt`, `guidance_scale` and `strength` fields (and a base64 `image`
 start image on generations) select classifier-free guidance and image to image
-on both routes. Below full strength, the first image of an edit is the start
-image and further images stay references; a provider that does not declare the `guidance` or
-`image_to_image` capability refuses them with 400, and a request that does not
-fit into free device memory returns 503. See
+on both routes. A `mask` upload on edits (transparent pixels repaint) selects
+inpainting; it counts toward the uploads' bytes and pixels. Below full strength
+or with a mask, the first image of an edit is the start image and further
+images stay references; a provider that does not
+declare the `guidance`, `image_to_image` or `inpainting` capability refuses
+them with 400, and a request that does not fit into free device memory returns
+503. See
 [Settings](../models/qwen-image-2.1.md#settings).
 
 Qwen3-TTS serving is enabled with a dedicated model process. All three 12Hz
@@ -654,15 +663,19 @@ Qwen3-ASR serving uses its own model process:
 `POST /v1/audio/transcriptions` accepts OpenAI-compatible multipart fields
 `file`, `model`, `language`, `prompt`, `response_format`, `temperature`, and
 `max_tokens`, and `stream`. The native route is deterministic (`temperature=0`)
-and supports `json`, `text`, and `verbose_json`. `stream=true` with JSON emits
+and supports `json`, `text`, `verbose_json` and `diarized_json`. `stream=true` with JSON emits
 OpenAI transcript delta/done events. Long uploads are split within model
 capacity; `max_tokens` applies per chunk. A request without `max_tokens`
 (OpenAI clients omit it) gets the provider's `DefaultNewTokens()`, 256 by
 default, as do realtime transcription turns; `max_tokens` is bounded by the provider's `MaximumNewTokens()`, 512 by
 default. A provider whose default is zero or above its maximum fails to load.
-Timestamp
-(`timestamp_granularities[]`) and logprobs (`include[]`) requests are rejected;
-unknown fields are ignored.
+With `response_format=verbose_json`, pass `timestamp_granularities[]=word` or
+`timestamp_granularities[]=segment` to select one kind of timing. Repeat the
+field to request both. Omitting it keeps all available timings. The server
+only returns rows the provider supplies. It still checks all timestamps
+and reports incomplete alignment even when you select just one kind.
+Other response formats reject this option. Logprobs (`include[]`) are
+unsupported. Gufo ignores unknown fields.
 Serve decodes the `file` (WAV, FLAC, MP3, Ogg Vorbis or Opus, WebM Vorbis or
 Opus, M4A/MP4 AAC, ALAC or Opus, raw AAC; up to 8 channels, 192 kHz and the
 provider's `MaximumAudioSeconds()`, 30 minutes by default) and passes every provider
@@ -677,15 +690,32 @@ error event when streaming). Other failures return 500 `transcription_failed`.
 A longer `MaximumAudioSeconds()` doesn't raise the request body limit or the
 CLI's 256 MiB file limit.
 
-The default request body limit, 8 MiB, holds about 4 minutes of 16 kHz mono
-PCM16 WAV; a larger upload gets 413 `payload_too_large` before it is decoded.
-An hour of that WAV is about 115 MB and an hour of 128 kbit/s MP3 about 58 MB,
-so raise the limit with `--max-request-bytes` to serve long recordings, here to
-256 MiB:
+The default 128 MiB request body limit covers an hour of 16 kHz mono
+PCM16 WAV (about 115 MB) or 128 kbit/s MP3 (about 58 MB). An hour of
+24 kHz mono PCM16 WAV takes about 173 MB. Allow space for the multipart
+fields as well as the recording. Larger requests get 413
+`payload_too_large` before decoding. To raise the limit to 256 MiB, pass
+the server option before the modality.
 
 ```sh
-./result/bin/gufo serve asr --model <model-dir> --max-request-bytes 268435456
+./result/bin/gufo serve --max-request-bytes 268435456 asr --model <model-dir>
 ```
+
+Use `response_format=diarized_json` for speaker-labelled segments. Each
+`transcript.text.segment` has a string `id`, a `speaker`, `text` and `start`
+and `end` times in seconds. Overlaps are preserved. When the provider gives
+speaker activity separately from aligned words, each labelled word gets its
+own segment. Unlabelled speech stays in the full transcript. The response
+reports `speaker_count`, the distinct labels on the returned segments.
+This counts attributed speakers only. The `diarization_status` is `complete`
+when all reported speech rows have labels, `partial` for missing labels or
+unaligned words in the word fallback, and `unavailable` when no transcript
+text could be attributed. Silence with no rows has no status. A complete
+set of labels can still accompany an incomplete decoding. Provider
+`alignment_status` and `unaligned_words` are preserved when present.
+Usage measures audio duration in seconds.
+With `stream=true`, the server sends text deltas, then the validated segment
+events after decoding and finally `transcript.text.done` with the full result.
 
 `verbose_json`, the streamed `transcript.text.done` event and
 `gufo transcribe --format json` (schema `gufo.transcription.v1`, whatever the
@@ -835,8 +865,9 @@ processing defaults; `null` counts as omitted.
 | `lora` | Adapter list; see below |
 | `init_images` | `img2img` only, required: the first entry, as base64 or a base64 data URL; URLs are not fetched |
 | `denoising_strength` | `img2img` only: clamped to 0.01–1; omitted or negative is 0.75, as in sd.cpp and A1111. Ignored by `txt2img` |
-| `mask` | `img2img`: refused with 400 (no inpainting) |
-| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, other fields | Ignored |
+| `mask` | `img2img` only: inpainting mask of the init image, as base64 or a base64 data URL, at its size. White (by luma) repaints, the rest is kept; init image and mask share the 32-megapixel budget; 400 if no pixel is repainted or the model does not declare `inpainting` |
+| `inpainting_mask_invert` | `img2img` with `mask`: 1 repaints black instead, 0 (default) white |
+| `sampler_name`, `scheduler`, `clip_skip`, `enable_hr`, `hr_*`, `alwayson_scripts`, `mask_blur`, `inpainting_fill`, `inpaint_full_res`, other fields | Ignored |
 
 Without `width` and `height`, `img2img` uses the init image's size on the
 32-pixel grid, scaled down to the size limits; one given side keeps its aspect
@@ -882,8 +913,9 @@ preview: `state.job_count` counts generations running or waiting, so clients
 that wait for an idle server do not wait forever.
 
 Deliberate differences from stable-diffusion.cpp: no `sd_cpp_extra_args`,
-`<lora:...>` tags, `mask`, `extra_images`, highres fix, ADetailer, previews or
-interrupt; samplers, schedulers and `clip_skip` are ignored; an omitted
+`<lora:...>` tags, `extra_images`, highres fix, ADetailer, previews or
+interrupt; masks repaint latent blocks (see the model's settings) without
+`mask_blur`; samplers, schedulers and `clip_skip` are ignored; an omitted
 `cfg_scale` is the model's default instead of sd.cpp's engine-wide 7; URL init
 images are never fetched (A1111's `api_enable_requests` setting has no
 equivalent); `img2img` requires `init_images`; wrong field types answer 400
@@ -1586,12 +1618,23 @@ endpoints that require one; the Gufo server itself ignores credentials.
 
 ## TP=2 across two hosts
 
-`gufo serve llm` can split Qwen3.8-Flash-Next across two hosts: each host
-holds half of every split weight block, and the two ranks sum their partial
-results over an RDMA link after each mixer and MoE block. **Rank 0** serves
-HTTP and runs the scheduler and the cache; **rank 1** serves nothing, runs
-each model call rank 0 makes on its own half, and keeps its half of rank 0's
-checkpoints. Other models refuse `--tp-world-size 2` at load.
+`gufo serve llm` can split Qwen3.8-Flash-Next and DeepSeek V4.1 Flash across
+two hosts. **Rank 0** serves HTTP and runs the scheduler and the cache;
+**rank 1** serves nothing, runs each model call rank 0 makes on its own half,
+and keeps its half of rank 0's checkpoints. Other models refuse
+`--tp-world-size 2` at load.
+
+- Qwen3.8-Flash-Next: each host holds half of every split weight block, and
+  the two ranks sum their partial results over an RDMA link after each mixer
+  and MoE block.
+- DeepSeek V4.1 Flash: each host holds its half of the rows of every split
+  tensor, routed experts included, all resident in memory (about 93 GiB per
+  host for `UD-Q2_K_XL`; the Engram tables stay on disk). The ranks exchange
+  their halves of each split output over the link, so each one sees the full
+  result one host computes, and greedy output matches one host's. With
+  `--speculative dspark` the drafter loads on the rank with more memory left,
+  which logs `tp_drafter_placement`; the pair fails to start when it fits
+  neither. Image input (`--mmproj`) is refused.
 
 ```sh
 (umask 077; head -c 32 /dev/urandom > tp.token)
@@ -1614,6 +1657,75 @@ gufo serve llm --model flash-next-q4 --speculative mtp --mtp-model "$MTP" \
 | `--tp-token-file PATH` | The pair's shared secret, 32 to 4096 random bytes, in a file the serving user owns with mode 0600 or 0400 (a rank refuses another user's file or one with any group or other bit, so a mounted secret needs that owner and mode). Every connection proves it and tags its frames with keys derived from it; frames are not encrypted. |
 | `--tp-transport tcp\|rdma` | How the control and cache connections carry frames after pairing (default `tcp`). |
 | `--tp-rdma-device NAME`, `--tp-rdma-port N`, `--tp-gid-index N` | The RDMA device of the tensor exchanges (required), its port and GID; `gufo diagnose --section rdma` lists them. |
+
+### Link
+
+Each host needs an RDMA device on a link the two hosts share; check it as
+[two machines](../two-machines.md#hardware) shows.
+
+- **InfiniBand** cards with a direct cable need no further options.
+- **RoCE v2** needs the GID index of the address the hosts reach each other
+  on, usually its IPv4-mapped GID: pass it as `--tp-gid-index`.
+
+**USB4** cables between two Strix Halo hosts work without network cards
+through the out-of-tree thunderbolt-ibverbs driver, which exposes each
+cable's DMA rings as RoCE v2 devices. Use the
+[gufo-org/donnerkeule](https://github.com/gufo-org/donnerkeule) fork of
+[neuhaus/donnerkeule](https://github.com/neuhaus/donnerkeule). On top of it, the
+fork carries:
+
+- **Memory:** a credit filler that sends from one zeroed page. Before, each
+  filler needed up to 1 MiB of contiguous memory, and when that failed on a
+  host with nearly full memory, the driver stopped every rail until it was
+  reloaded.
+- **Tuning:** `dmabuf_poll_us`, `dmabuf_status_retry_us` and
+  `dmabuf_busy_retry_us`, writable at run time.
+- **Diagnostics:** each device's cable identity in `node_desc`, and the
+  `tbv_perf` tracepoint.
+
+The pair results in the model docs were measured with AMD's **USB4 H2H
+Enhancement** applied at boot, before the thunderbolt driver loads (the fork's
+[`tools/usb4-h2h`](https://github.com/gufo-org/donnerkeule/tree/main/tools/usb4-h2h)).
+It lifts a cap of about 10 Gb/s per DMA path. With two cables at Gen3, one
+way rises from about 39 to 61-66 Gb/s; Gufo's bulk exchanges reach the
+7.0-7.2 GB/s per direction quoted below. Pairs weren't measured without
+it. The driver's run-time parameters stay at their defaults
+(`dmabuf_poll_us` 0, `dmabuf_status_retry_us` 100, `dmabuf_busy_retry_us`
+1000): as of December 2026, other values left pair decode within 1-2%.
+
+> **Warning:** the H2H tool writes to the SMU through the BIOS mailbox. A
+> wrong message can hang the machine until a watchdog resets it. It needs an
+IPv4 address on a network device (a dummy one will do), and `thunderbolt_net`
+unloaded, since that driver takes the same rings:
+
+```sh
+sudo modprobe -r thunderbolt_net
+sudo ip link add tbv0 type dummy
+sudo ip addr add 10.77.0.1/24 dev tbv0 && sudo ip link set tbv0 up  # .2 on rank 1
+sudo modprobe thunderbolt_ibverbs roce_netdev=tbv0
+gufo diagnose --section rdma   # usb4_rdma0, ...; GID 1 is the IPv4-mapped one
+```
+
+Then pass `--tp-rdma-device usb4_rdma0 --tp-gid-index 1`. To keep the setup
+across reboots, put `blacklist thunderbolt_net` and the driver's options in
+`/etc/modprobe.d/`. Check `rx_speed` and `rx_lanes` under
+`/sys/bus/thunderbolt/devices/*/`: Strix Halo links often train at Gen2
+(2 × 10 Gb/s) from boot and at Gen3 (2 × 20 Gb/s) after a replug. Reload the
+driver on both hosts after a replug. An `rdma-persistent-naming` udev rule
+that renames the devices breaks their verbs nodes, so exclude `usb4_rdma*`
+from it.
+
+Registering memory pins it, so run each rank with an unlimited locked-memory
+limit: `--ulimit memlock=-1` in a container, `LimitMEMLOCK=infinity` in a
+systemd unit.
+
+As of December 2026, two Strix Halo hosts with two USB4 cables at Gen3 exchange
+a decode step's partial sum (10 KiB) in 24.5 µs and 16 MiB at 7.2 GB/s each
+way (median, `qwen4exp_tp_exchange_bench --rdma`). Decode and prefill rates
+over this link are in the model's
+[benchmarks](models/qwen3.8-flash-next/BENCHMARKS.md#two-hosts-over-rdma).
+
+### Pairing and shutdown
 
 The ranks pair before either loads, then compare in a handshake after loading:
 context length, prefill chunk, MTP, draft length, sessions, vision, YaRN, the
@@ -1908,7 +2020,11 @@ runner's `gufo.phase`, `gufo.completed` and `gufo.total`, its result metadata
 `/score` the score of a music job; both answer 409 `job_not_ready` until the
 job completes. Range requests are not supported. `DELETE {route}/{id}` cancels
 a queued or running job through the runner's cancellation check and removes
-its files; a running FFmpeg step finishes before they go. `Prefer: wait` (24
+its files; a running FFmpeg step finishes before they go. The `POST` header
+`X-Gufo-Job-ID`, 24 lowercase hex digits, chooses the digits of the job's ID
+(`audio_<digits>` on an audio route; 409 `job_exists` while the server holds
+that ID), so a client can follow or cancel a job whose `POST` it holds. Draw
+new digits for each job. `Prefer: wait` (24
 hours) or `wait=N` (seconds, at most 24 hours) holds the `POST` until the job
 ends and returns the content with `Preference-Applied: wait`, 400 when the job
 found its input invalid (`invalid_input`: an unreadable or oversized video, a
@@ -2119,6 +2235,16 @@ observes queue time once at admission by a session, including cache preparation
 (state wait and cache restore), which is the `queue_ms` value in the request
 log, and time to first token at the first generated token. Requests that end
 before admission or before a token are not observed.
+
+`gufo_decode_submission_rows` measures how full decode calls are. The runner
+pool records one row for each single-request call (`Advance`, including serial
+fallback, or a multi-token `DecodeStep`) and the number of submitted rows for
+each `AdvanceBatch` or `DecodeBatch` call. A multi-token row can accept several
+tokens. The histogram includes calls that fail. It excludes requests cancelled
+before submission and prefill. A plan may allow more rows, and the runner may
+split a batch internally. Divide the increase in `_sum` by
+the increase in `_count` over the same interval to get mean rows per call.
+
 When the scheduler finishes or cancels a request, whether or not the client
 reads the result, it adds the request's cached prompt tokens
 (`llamacpp:prompt_tokens_cached_total`), prefill and decode seconds

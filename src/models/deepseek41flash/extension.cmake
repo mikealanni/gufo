@@ -159,8 +159,12 @@ function(_deepseek41flash_test name labels)
   target_compile_definitions(${target} PRIVATE
     GUFO_DS41_CHAT_GOLDENS_1017="${fixtures}/encoding-1017.json"
     GUFO_DS41_CHAT_GOLDENS_1214="${fixtures}/encoding-1214.json"
+    GUFO_DS41_CONTROL_IDS="${fixtures}/encoding-1017-control-ids.json"
+    GUFO_DS41_CONTROL_IDS_1214="${fixtures}/encoding-1214-control-ids.json"
     GUFO_DS41_GGUF_TEMPLATE_1017="${fixtures}/gguf-template-1017.jinja"
     GUFO_DS41_GGUF_TEMPLATE_1214="${fixtures}/gguf-template-1214.jinja"
+    GUFO_DS41_OFFICIAL_TEMPLATE_1017="${fixtures}/deepseek-template-1017.jinja"
+    GUFO_DS41_OFFICIAL_TEMPLATE_1214="${fixtures}/deepseek-template-1214.jinja"
     GUFO_DS41_FIXTURES="${fixtures}"
     GUFO_DS41_MODELS_LOCK="${GUFO_EXTENSION_BUILD_ROOT}/models.lock.json")
   add_test(NAME deepseek41flash.${name} COMMAND ${target})
@@ -172,6 +176,10 @@ endfunction()
 _deepseek41flash_test(chat_template "cpu;tokenization"
   LINK_LIBRARIES gufo_deepseek41flash gufo_test_source_path)
 _deepseek41flash_test(text_contract "cpu;tools"
+  LINK_LIBRARIES gufo_deepseek41flash)
+_deepseek41flash_test(tp_plan "cpu;tp"
+  LINK_LIBRARIES gufo_deepseek41flash)
+_deepseek41flash_test(tp_dspark "cpu;tp"
   LINK_LIBRARIES gufo_deepseek41flash)
 
 # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
@@ -185,7 +193,8 @@ _deepseek41flash_test(weights_layout "cpu;gguf"
   LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip
     gufo_test_source_path)
 _deepseek41flash_test(tokenizer "cpu;tokenization"
-  LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
+  LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip
+                 gufo_test_source_path)
 _deepseek41flash_test(checkpoint_size "cpu;cache"
   LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store
@@ -193,6 +202,12 @@ foreach(name IN ITEMS attention candidate_mask draft_sampling expert_store
   _deepseek41flash_test(${name} "hip;gpu;rdna35;quality"
     LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 endforeach()
+# Needs a model: GUFO_DS41_MODEL, or the first argument.
+_deepseek41flash_test(text_lora "hip;gpu;rdna35;external-model"
+  LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
+if(TEST deepseek41flash.text_lora)
+  set_tests_properties(deepseek41flash.text_lora PROPERTIES RUN_SERIAL TRUE)
+endif()
 if(TARGET deepseek41flash_mmq_typed_test)
   target_link_libraries(deepseek41flash_mmq_typed_test PRIVATE
     gufo_deepseek41flash_mmq)

@@ -28,8 +28,31 @@ decisions that shape the current engine. `E<n>` numbers refer to that log.
 | Decode | E142's read-ahead extended to multi-row `Q8_0` GEMV (DSpark verification, joint decode); DSpark drafter stages use E141's fused HC expand and collapse-norm | Bit-identical. Against the branch before them (two sessions, ABBA): code decode +1.9%, 26K-token decode +1.0%, chat flat. Against the extension (prefill, decode, repetition, 53-request agent replay): identical replies and replay draft counts, timings equal within noise; gain inconclusive |
 | Prefill | A batch served by the Engram read-ahead skips hashing its tokens; the read-ahead hashes from the history's last two entries instead of a copy of it, serves a batch shorter than it covered, and pool workers claim four rows at a time | Bit-identical; host-side only, no measurable change on 1.5K-26K prompts |
 | Prefill | Routed FP16 matrix-core products take their operands as words (inline `v_wmma_f32_16x16x16_f16`): through the builtin's `half16`, each fragment word was copied by a `v_bfi_b32` (256 per kernel body without real-true16) | Same outputs (every format's errors unchanged); 2048 tokens: IQ1_S 19.72 → 18.61 ms gate+up, IQ2_XXS 20.34 → 19.70, IQ2_S 21.73 → 21.19, downs 1-5% faster |
+| Prefill | Matrix-core attention at six waves per SIMD (`amdgpu_waves_per_eu(6)`: 235 VGPRs instead of 253), so two blocks share a compute unit and hide each other's barrier phases. The hint first changed every output by about 1 ulp: fast math had left the softmax denominator's update order to the compiler, whose choice moved with the register budget. The kernel now writes the order the compiler had chosen, `fmaf(den, factor, last exchange) + partial` | Kernel at 32 heads, window 128, top-512, 20K history: 8,192 rows 18.0 → 14.5 ms, `QRope` with rotation 17.6 → 15.1, 2,048 rows 4.99 → 3.71; bit-identical on the plain, rope and `QRope` paths, 9-8,192 rows, 32 and 64 heads. `deepseek41flash.attention` prints the same errors. One host, 29,257-token prompt, alternated: 951 / 862 → 884 / 866 tok/s (that host streams experts; inconclusive). TP2 pair, second request per size, over the router-only build: 2,820 / 7,942 / 28,501 tokens 1,725 / 2,053 / 2,092 → 1,738 / 2,085 / 2,103 tok/s |
+| Prefill | Matrix-core indexer scores at ten waves per SIMD (`amdgpu_waves_per_eu(10)`: 144 VGPRs instead of 224, no scratch), two 16-wave blocks per WGP | 8,192 tokens over a 20K history 22.4 → 15.2 ms, over 120K 122.5 → 75.8, 2,048 tokens 4.94 → 3.36; masked form 22.1 → 15.2; bit-identical scores. Six waves: no change, seven 23.1, eight 16.4, twelve 18.2 ms. The same hint left the dense `Q8_0` kernels (37.5 TFLOPS) and the routed FP16 kernels (limited by shared memory) unchanged. TP2 pair over the attention build: 1,738 / 2,085 / 2,103 → 1,740 / 2,105 / 2,126 tok/s at 2,820 / 7,942 / 28,501 tokens. The router, attention and indexer changes together, against the build before them, warm requests alternated: 1,730-1,731 → 1,745-1,750 / 2,075-2,086 → 2,099-2,115 / 2,099 → 2,129-2,135 tok/s, AR decode unchanged (median 27.02 → 26.97 / 26.88) |
+| Prefill | `MXFP4` routed experts: FP16 high-byte decode, sub-block words picked by mask (a conditional pick spilled the shared sub-blocks to scratch) | 2048 tokens: gate+up 40.71 → 25.80 ms, down 19.75 → 12.69 ms; check errors unchanged |
+| Decode | `MXFP4` expert GEMV: single-token FMAs take FP16 weights (`v_fma_mix_f32`, three permutes per four codes instead of a byte conversion and three sign operations per weight); fused pairs and grouped decodes keep float weights, which measured faster there | Bit-identical to the float decode. 6 experts: up 177.3 → 176.0 us, down 168.4 → 166.1; grouped up n=2 712 → 704, n=16 5100 → 5076; pair unchanged (memory-bound at 212-239 GB/s of a measured 248) |
 | DSpark | Q2_S64 draft head: accumulator columns unrolled (a runtime column loop kept 20 accumulators in scratch) and columns past n repeat the last token instead of a per-column guard | Bit-identical at every width 2-20 (new test); 129280 x 5120: n=4 1.07 → 0.89 ms, n=8 1.45 → 1.16, n=16 2.12 → 1.65, n=20 4.22 → 1.87 |
 | Streaming | Expert reads are 1 MiB tasks cut at 4 KiB file offsets over 16 workers, not 32 MiB tasks over 8: a missed expert's piece was one worker's single-stream read (3 MB through dm-crypt: 4.2 ms whole, 2.0 ms as three parallel reads). Pinned bounce buffers 256 → 16 MiB | Same bytes (store tests pass). UD-IQ2_XXS, 32 GiB cache, two alternated pairs: tg128 7.40/7.29 → 8.71/8.78 tok/s, pp2048 225/226 → 233/242, host wait 97/99 → 82/81 ms per token; 96 GiB cache: seed read 33.5 → 28.0 s, tg256 16.71 → 17.44 |
+| Summed routed LoRA updates | Prefill adds a token's six expert updates to the shared output in one write | 252 → 90 ms per 8.5K-token prefill, rank 1; prefill cost −3.8% → −1.7% |
+| Decode | After a launch that streams at least 14 MiB, an empty kernel launched with `hipExtAnyOrderLaunch`: the next ordered kernel starts ~4 us sooner after a long one (6.5 us gap, 10.6 us after ms-long kernels, against 1.8 us normally). Smaller launches skip it, where the packet costs 0.2-1.8 us | Bit-identical (greedy output hash). `UD-Q2_K_XL` tg128 19.26/19.22/19.34 → 19.45/19.55/19.58 tok/s |
+| Prefill | A prompt batch predicts its next layer only after a layer read 1/64 of its route rows: with a cache holding nearly every expert, each layer's router pass (~1.6 ms at 2,048 rows) and its reads of unrouted experts cost more than the misses it hid | `UD-Q2_K_XL`, two alternated pairs: pp2048 1,253/1,296 → 1,356/1,355, pp8192 1,424/1,419 → 1,470/1,465 tok/s, 2.5 → 0.01 GiB prefetched; 92 GiB cache (92.6% hits either way): pp2048 354-360 → 360, pp8192 928-933 → 969-971 |
+| Decode | A streamed decode batch routes on its own stream beside the shared expert's gate/up (both read only the FFN input); the last layer's dropped rows and traces keep the null stream. A high-priority stream was slower (router 84-121 us) | Bit-identical, AR and DSpark. tg256 19.57-19.65 → 19.72-19.73 tok/s (three pairs); DSpark tg128 47.9 → 49.3. The router stream waits on the HC mix's start event instead of recording its own beside it: the shared expert starts 7.08 → 4.44 us after the collapse norm (median) |
+| Decode | `IQ2_XXS` expert gate/up blocks take one row tile instead of two (432 blocks over six experts instead of 216) | Bit-identical; tg256 19.69/19.72 → 19.79/19.79 |
+| Sampling | Plain sampled AR steps (temperature only, no logprobs, penalties or grammar) draw on the device with `ds41_v41_sample_row`, the verification draw, from the same uniforms; the logits stay on the device instead of a 517 KB download and a host softmax per token | Same seeded tokens (T=1, seed 7, tg256 sha `8c3bb876`). `UD-Q2_K_XL` tg256 at T=1: 19.64/19.78 → 20.08/20.16 tok/s |
+| Streaming | While decode-sized prepare calls arrive, the expert store reads one 4 KiB page directly every 10 ms (until 250 ms after the last): an idle drive leaves its active power state after ~30 ms, and a 50 ms decode step left every missed expert paying the wake-up (Flash-Next's n-gram table does the same) | Same outputs. `UD-Q2_K_XL` tg256, four alternated pairs: read wait 1.43/0.97/1.34/1.25 → 1.00/1.01/1.00/0.98 ms per token, 19.53/19.88/19.71/19.73 → 19.85/19.84/19.88/19.82 tok/s |
+| Decode | The fused MoE sum and collapse-norm loads its six routed rows before adding them, in the same order (a runtime row loop waited on each load) | Bit-identical; 12.7 → 8.4 us per call, tg +0.2% |
+| Decode | One token's `o_a` and `o_b`, and its shared expert's gate/up and down projection, each take one launch when both matrices have one type: 48 workgroups stay resident and claim row tiles from atomic counters, the second matrix's once every tile of the first is stored. Between two launches the memory idled while the first one's last workgroups finished and the second one's started. A chain takes no bridge kernel: behind it an empty kernel, or one that waits for the chain's last tile, changed nothing (339.2 against 339.4 us with three small kernels behind) | Bit-identical (new `mmq_typed` cases, greedy output hashes, AR and DSpark). `UD-Q2_K_XL` per layer: `Q8_0` `o_a`+`o_b` 348.7 → 339.4 us, `Q6_K` 271.5 → 262.4; shared expert unchanged in kernel time, one boundary fewer. Profiled token 50.93 → 50.26 ms |
+| Decode | The GEMV body adds its slice partials in a written order (`fp reassociate(off)`): fast math reordered the sum when the body was inlined into the chained kernel, which changed outputs by an ulp | All 276 kernel variants hash as before |
+| Engram | Pool workers claim one row of a decode step's 24 instead of four: a row the page cache lacks is one drive read, and four in a row on one worker outlasted the layer they hide behind | Layer 1 wait per token 390-540 → 35-75 us (85% → 15-30% of tokens waited); submitting costs 26 us more |
+| Decode | A step asks the OS for its tokens' embedding rows (`WILLNEED`) before dequantizing them: a row that left the page cache then arrives as one read instead of a fault per page with the GPU idle | Token start 240-480 → 58-250 us, depending on the page cache's state |
+
+With all four on `UD-Q2_K_XL` (192 GiB host, December 2026): six chat requests
+of 256 tokens over HTTP 19.07 → 19.65 tok/s on an alternated pair with a
+rested drive; a second pair, run while the drive throttled random reads, is
+inconclusive (16.67 → 18.47). `gufo bench` tg256 20.10 ± 0.21 → 20.24 ± 0.18,
+within its spread. DSpark 29.26/29.58 → 29.90/29.70 tok/s, within noise.
+Replies are identical throughout.
 
 ## Speculation
 
@@ -41,6 +64,7 @@ decisions that shape the current engine. `E<n>` numbers refer to that log.
 | Prompt lookup | Up to 15 copied tokens verified in one 16-row batch | Repeated-source rename 58.5 → 67.6 tok/s (E15) |
 | Concurrency | One joint verification and one drafter pass for concurrent sessions | Mixed text C8 44.7 → 57.8 tok/s (E27, E42) |
 | Sampling | Device draws for verification, top-p totals and grammar-masked selections | E12, E88, E131 |
+| DSpark | The 2-32-token router (a verification's rows) loads each lane's 20 row words before its first product, keeping the product order, and routes each token in its own `route_kernel` block: the fused kernel's last block routed the tokens one after another | Router alone, 40 distinct 384 × 5120 matrices, µs per layer at 2 / 4 / 8 / 32 tokens: 62.3 / 89.2 / 144.5 / 208.9 → 36.3 / 36.6 / 43.6 / 154.1, bit-identical logits, ids and weights (1 token stays on its own kernel, 24.4 µs). One host, DSpark, 12 prompts alternated: 15.12 / 15.17 → 15.17 / 15.15 tok/s, identical hashes; that host waits on streamed experts. TP2 pair with the prefill changes, two servers each, alternated: greedy median 44.42 / 43.13 → 44.43 / 43.71 tok/s, sampled median 46.15 / 46.29 → 46.46 / 47.33; the router runs on a side stream, so verification barely waits for it |
 
 ## Streaming
 
@@ -49,13 +73,195 @@ decisions that shape the current engine. `E<n>` numbers refer to that log.
 | Store | The expert cache, reads and prefetch moved into Gufo as its experimental expert store; the extension keeps the DeepSeek layout and policy | E124-E130 |
 | Eviction | Use counts decaying over 2,048 tokens, victim by age / 2^class | E105 |
 | Stages | 64-row demand stage, 96-row prefetch stage in alternating halves | E104, E119, E130 |
-| Prefetch | Next-layer prediction for prefill batches, and for decode and verification after a read stall | E31, E68 |
+| Prefetch | Next-layer prediction for prompt batches (decode and verification predicted after a read stall until it was removed, see Decode prefetch) | E31, E68 |
 | Split launches | Resident experts' gate+up and down during the read stall, bit-identical | E135 |
 | Sizing | The expert cache takes what the sessions and the prompt cache leave, above Gufo's host floor | E126, E128, E129 |
 | Second drive | Optional `.expert-tails` file splits each miss across two NVMe drives | One cold miss 1.32-1.47 → 0.87 ms (E61) |
+| Prefill | A streamed prompt needing more than one 2048-row pass runs 16,384-row wide passes (was 4,096 rows from 8,192 tokens): every pass re-read the uncached experts its rows route to. The pass keeps the cache checkpoints it covers (In-pass checkpoints) | Bit-identical 3K logits (one 3000-row pass against 2048 + 952). `UD-Q4_K_XL`, fresh server, real prompts: 4.5K system prompt 140 → 210 tok/s, 3.8K document 149 → 190, 7.4K code 172 → 302; expert reads 17-20 → 8-14 MiB/token |
+| Wide rows | A wide map backs only the rows the prompt needs, and a cache release keeps the better ranked of equally scored seeded experts (slot order dropped layers 38-39 whole) | Bit-identical 3K logits (one partially mapped 3000-row pass against 2048 + 952). `UD-Q4_K_XL` real prompts: 210 → 227, 190 → 204, 302 → 340 tok/s; release 9.1 → 1.9-3.2 GiB |
+| Readers | 32 expert read workers (was 16), as each waits on its upload | `UD-Q4_K_XL` real prompts 227 → 237, 204 → 212, 340 → 357 tok/s; tg512 8.41-8.51 → 8.48 (matched controls) |
+| In-pass checkpoints | A streamed pass keeps the cache checkpoints it covers without ending there (`PrefillThrough`): at an even position 140 or more rows before the prompt's end the state holds no decoder-layer rows and no open compressor group, so it is the encoder layers' window rings at that position, copied aside as the pass runs, and a prefix of the row arrays. The 2048 grid stays inside the pass, optional checkpoints nearer the end move back to such a position, and each prompt offers one 256 tokens before its end for an edited last message | Streamed `UD-IQ2_XXS`, 3.1K/7.5K/15.7K prompts, alternating pairs: cold 7.5/9.0/13.8 and 7.3/8.9/13.6 s → 7.3/8.8/13.6 and 7.3/8.8/13.6 s with the grid alone, 7.6/8.8/13.6 s with the end checkpoint; an edited last message 7.3-7.5/8.2/12.9 s (nothing reused) → 5.8/5.3/5.5 s from the grid → 4.3/3.0/3.7 s from the end checkpoint. `UD-Q4_K_XL` edits 15.2/17.4/23.0 → 8.7/6.5/7.4 s, cold 18.2/22.2 → 17.9/22.3 s. `cache-edits` passes on both streamed builds (it reused nothing before), as do `cache`, `cache-depth`, `long-context`, `system-injection`, `state-edges` and `conversation` |
+| Decode prefetch | Decode and verification batches (at most 16 rows) no longer prefetch the next layer's predicted experts after a miss; prompt batches still do | `UD-Q4_K_XL` real 4.6K-prompt code chat, identical text: DSpark 14.65 → 17.95 tok/s, plain decode 10.48 → 11.13; tg512 8.48 → 9.21. The prefetch used 21% of its reads and delayed demand reads; real prompts 228/208/353 → 229/203/352 tok/s |
+| Burst reads | A demand read phase of at most 128 MiB (seven experts) is cut into 512 KiB tasks instead of 1 MiB: the last commands of a burst leave the drive's queue emptying, and with 1 MiB tasks that tail was a quarter of one expert's read. 512 KiB is one drive command here (the kernel splits a 1 MiB read in two), so the drive sees as many commands as before. Larger phases, the seed and prefetch keep 1 MiB | `UD-Q4_K_XL`, routing trace of a 5.2K-prompt code chat, identical text: read stall for one missed expert 7.05 → 6.55 ms (median; the drive alone needs 5.0-5.3), two 12.3 → 11.7, three 17.7 → 17.0, four 22.8 → 22.3; decode reads 2.66 → 2.81 GiB/s. Fresh servers, four requests each: read wait per decode row 35.9, 36.9 → 34.1, 34.5 ms; prompts unchanged (225/251/175 against 229/251/173 tok/s) |
+| Last-layer rows | A prompt evaluation drops the last layer's routes of the rows before its logit rows, which nothing reads after that layer | Identical 1500-token greedy reply; real prompts 229/203/352 → 237/206/361 tok/s |
+| Engram rows | A 256 MiB set-associative cache of raw Engram rows (about 1.45M Q5_K rows, some eight long prompts' distinct rows) in host memory, allocated at load before the expert cache sizes itself; each row otherwise costs a 4 KiB page read | Identical 1500-token greedy reply; decode 11.05 tok/s either way; drive reads for Engram rows 16%, 22% and 41% fewer on three consecutive real prompts (1 GiB); DSpark 17.42 tok/s at 256 MiB, 17.49 at 1 GiB, 17.44 without, identical text |
+| Wide gate | A wide pass runs only when the narrow passes so far measured at least 12 MiB of expert reads per row over 256 rows, and their read wait saved over the rest of the prompt is more than twice the cost of mapping the wide rows (and re-reading what the map evicts), at the measured map and seed read rates. Otherwise the prompt stays on 2048-row passes and logs `event=wide_prefill_skip` | `UD-IQ2_XXS` reads 2.0-2.6 MiB/row and `UD-Q4_K_XL` 17-20; the CI's 128 GiB Strix Halo maps GTT at 0.6-0.8 GB/s, where a wide map of a 12K-token cold `UD-IQ2_XXS` prompt made it slower than main. With 62 GiB pinned and a 94 GiB cache (the CI's budget): 10.09-10.23 s against main's 10.12-10.32 s |
+| Narrow admission | The cache's admission threshold counts at most 2,048 of a pass's rows (`narrow_rows`), so a wide pass admits like a narrow one | A wide pass's threshold of `tokens/32` left the follow-up turn's experts unadmitted and raised its misses |
+| Phase wakeups | A demand read phase wakes only as many of the 32 workers as it has tasks, and ends once they finished and no prefetch task is in flight; the workers left asleep wake after it for the resumed prefetch | 32 workers that all woke for each phase queued on the pool's lock ahead of the launching thread: the follow-up turn after a 12K `UD-IQ2_XXS` prompt 663-668 → 711-767 ms against 16 workers. Now 639-761 against main's 662-758 (median 685-704 against 714-721). Leaving the woken workers asleep after the phase cost a cold 1500-token prompt 12% (less prefetched) |
+| DSpark bound | A drafted cycle's measured time bounds the learned plain-step cost from above: verifying drafts evaluates more rows than a plain step | A stale plain-step cost from the long prompt's slow steps kept drafts that verified nothing looking profitable: decode after a 12K `UD-IQ2_XXS` prompt 24.5-24.8 → 25.3-25.6 tok/s against main, identical greedy text |
+
+The `UD-Q4_K_XL` host's drive (one DRAM-less AirDisk 2TB, 40 MiB host memory
+buffer, PCIe 4.0 x4, dm-crypt) throttles itself. Random direct reads run at
+3.3-3.5 GiB/s, then drop to about 1.2 GiB/s for 65-75 s (and to about
+0.7 GiB/s when pushed on), whatever the command size: 512 KiB commands then
+take 20-27 ms instead of 5-6, with the queue full and the CPU idle. It is the
+drive, not Gufo or the file system: plain 32-thread `pread` loops reproduce it
+with no server running. What brings it on is the number of commands served
+and how warm the machine is, not the bytes:
+
+- 128 KiB reads at 24K commands/s: after 1.2M commands (50 s) just after a
+  server run, after about 1.7M (70 s) from a rested drive; fast again for only
+  about 20 s between episodes.
+- 4 KiB reads at 63K commands/s: after 0.64M commands (16 s, 2.4 GiB read).
+- 1 MiB reads (7K commands/s of 512 KiB at 3.5 GiB/s): none in 100 s, and no
+  seed of 162 GiB slowed on a rested drive.
+- A rested drive took 0.6M 4 KiB reads in 5 s or in 60 s, and 0.93M 128 KiB
+  reads in 75 s, without slowing.
+
+The drive reports 53-59 °C throughout, fast or slow, against a 90 °C limit; a
+byte-rate cap in two steps that lasts about a minute and comes sooner on a
+busy machine reads like the controller's thermal throttling, which needs root
+(`nvme smart-log`, thermal management counts) to confirm. A long prompt is
+about 125K expert commands and 180K Engram page reads in 20 s. Three
+five-request runs on fresh servers back to back went two clean and the third
+through one episode (a 5.2K-token prompt at 116 instead of 229 tok/s, and the
+reply after it). Compare prompt runs only when the log's read wait per token
+matches the control (about 3.0 ms for the 4.5K-token prompt).
+
+## TP=2 pair
+
+Measured December 15-16, 2026 on two Strix Halo hosts (128 GiB each) joined by
+USB4 RDMA, `UD-Q2_K_XL`, greedy, 12 prompts × 400 tokens unless noted;
+prefill at 2,817 / 7,934 / 28,499 tokens (3K / 8K / 32K). "One host" streams
+its experts, since 185.8 GiB does not fit. Every retained row kept greedy
+output identical to one host ([QUALITY.md](QUALITY.md#tp2-exactness)); the
+setup is in [ROCM.md](ROCM.md#tp2-pair).
+
+| Area | Retained | Evidence |
+| --- | --- | --- |
+| Split | Exact row split: each rank computes its rows of every split tensor and the ranks join their column blocks, so both hold one host's output bit for bit | No precision gate needed; hashes equal on every run |
+| Experts | Each rank keeps its rows of every routed expert resident, read once at load; no streaming under TP | Decode per prompt: one host 9.2-12.2, streamed TP 10-13, resident TP 17.7-19.2 tok/s (alternated, 6 prompts) |
+| Link | The communicator's device blocks in its host waits instead of spinning (`hipDeviceScheduleBlockingSync`): HIP's spinning host waits held off the per-CPU work that completes USB4 transfers | Pipelined ≤ 64 KiB exchanges, p99 1-8 ms → 80-350 µs; p50 unchanged at 17-40 µs |
+| Link | Every message up to 32 KiB travels at 32 KiB: the USB4 driver keeps its receive credit only for a send of the previous send's length, and a length change costs a release, a handshake round trip and a 1-2 ms sleep when the peer is busy | Decode 18-19 → 23.5-24.1 tok/s |
+| Prefill | Passes of 8,192 rows under TP (one host keeps its own widths) | 4,096-row passes 1,313 / 1,552 / 1,712 → 1,323 / 1,555 / 1,788 tok/s; costs ~3 GiB of host memory per rank |
+| Prefill | Each gather site splits its rows in two halves: half A's gather leaves while half B computes, and each half's FFN close starts when its sums arrive | Before: 1,084 / 1,377 / 1,512; attention + MoE halves 1,310 / 1,507 / 1,662; + the sd gather and HC pass in halves 1,313 / 1,552 / 1,712 tok/s. Rule found on the way: a started gather's own rows must stay intact until it finishes (the first attempt overwrote them and changed the output) |
+| Prefill | Routed FP16 tiles of 128 slots when the experts average 64 or more slots each (also on one host) | Kernel, `IQ2_XS`, 64 → 128 slots: 2,816 rows 39.2 → 40.3 ms, 4,096 55.3 → 51.6, 6,144 79.0 → 69.5, 8,192 101.7 → 93.6; pair 1,323 / 1,555 / 1,788 → 1,358 / 1,548 / 1,831 tok/s; one host unchanged within 1.9% |
+| DSpark | The drafter runs on the rank with more memory left and shares each block over the link; both ranks verify the same rows | 12 prompts 26.0-39.4, median 32.1 tok/s against plain TP ~24 |
+| Link | Within one model call, every message up to 1 MiB travels at the longest padded length the call has sent so far: a verification's 2+ rows push the shared and routed mid exchange past 32 KiB, and its length alternating with the 32 KiB exchanges twice per layer lost the driver's receive credit 80 times per forward | Verification by draft width (1-5) 55.2 / 74.0 / 79.6 / 86.5 / 94.1 → 51.9 / 59.4 / 65.7 / 72.6 / 79.2 ms. Alternated base / fix / base / fix: DSpark median 32.1 / 39.4 / 32.3 / 39.4 tok/s, per prompt +3.8 to +27.3%; plain decode and prefill within 3.3% (plain decode never exceeds 32 KiB) |
+| Prefill | The pair's RAM cache plans grid checkpoints only at pass ends and halves of 8,192-row passes (`grid_on_pass_ends`, as for Loom): the pair cannot capture inside a pass, so a grid checkpoint every ~2,048 tokens cut each 8,192-row pass in four and repeated its routed expert reads | December 17, three requests per size, alternated: 1,296-1,402 / 1,603-1,621 / 1,864-1,868 → 1,496-1,549 / 1,857-1,859 / 1,863-1,871 tok/s; with the cache off the old build already reached 1,553-1,600 / 1,872-1,925 |
+| Prefill | The routed mid gather in parts of the expert-sorted rows: `ds41_v41_routed_f16_range` runs the tiles holding a range of the plan's rows and stores the gate/up rows in plan order, so each part's gather leaves while the next part's gate/up runs, and the down projection runs per part as its rows arrive. Same tiles and products as one launch, so results are unchanged. The ranged, sorted kernel is its own template build: a first version that shared one build with the full-range launch prefilled the 12,024-token prompt 4-5% slower on one host (642-646 against 668-680 tok/s); with separate builds one host gave 663-688 against 666-669, alternated | 1,540 / 1,858 / 1,867 → 1,584-1,594 / 1,915-1,924 / 1,921-1,927 tok/s; rank 1's exchange waits at ~30K tokens 3.8 → 2.85 s |
+| Link | Each rank moves its process, at communicator setup, off the CPUs that take its verbs devices' interrupts (`effective_affinity_list` of the PCI function's `msi_irqs`) and their SMT siblings: a Gufo thread on such a CPU delayed the driver's completion work by a scheduler slice, a 1-3 ms stall | AR median 24.12 → 26.27, DSpark 39.24 → 41.43 tok/s (12 prompts each, identical hashes), prefill unchanged in 4 alternated servers; sends over 1 ms 1.4 → 0.5 per token, `tx_wr` p99 2.05 → 0.48 ms. The worker thread alone: 24.41, no gain. An outside `taskset` to the same CPUs: 25.13 |
+
+Rejected or not taken:
+
+- **Exchange-free floors** (exchanges skipped, output wrong, timing only):
+  decode 30.2-30.9 tok/s, prefill 1,606 / 1,708 / 1,758 tok/s. With every
+  wait and copy removed, a 3K prompt still takes ~1,650 tok/s of compute.
+  With the December 17 build (unsplit passes, pipelined mid gathers), prefill
+  without gathers of 256 rows or more: 1,642-1,726 / 2,110-2,123 /
+  1,923-1,930 tok/s against 1,585-1,609 / 1,905-1,960 / 1,920-1,924 with
+  them. The ~28.5K prompt is compute-bound on rank 0, whose host runs the
+  same kernels ~8% slower than rank 1's under sustained load: its firmware
+  holds the package near 86 W (rank 1's: 109 W median) under 36 s of
+  `gfx1151_peak`, so FP16 WMMA falls from 55.1 to 52.8-53.5 TFLOPS after
+  ~10 s and FP32 VALU runs 22.5-24.7 TFLOPS against 25.8-26.9, at 72 °C
+  against 87 °C. Burst rates and DRAM reads (241 GB/s) match (profiled:
+  rank 0 14.7 s of kernels and 2.6 s of waits, rank 1 13.8 s and 3.9 s).
+- **More overlap in prefill, all exact, none faster than the noise**
+  (alternated, ~7.9K / ~28.5K tokens): three or four row parts per gather
+  site instead of two (4 parts 1,903-1,919 against 1,913-1,981; 3 parts
+  1,920-1,998); the next layer's `q_a`/KV/norm/`q_b` for the first half's
+  rows while the second half's sd is in flight (1,896-1,943 / 1,929-1,936
+  against 1,903-1,956 / 1,916-1,930); the attention split by query rows
+  inside the output halves, so the second half's attention runs while the
+  first half's oa is in flight (1,909-1,925 / 1,883-1,908). The
+  attention-output section is link-bound (151 MB per 8,192 rows against
+  ~8 ms of `o_a` and `o_b`), and rank 0 is the critical path.
+- **Driver parameters** (`dmabuf_poll_us/status_retry_us/busy_retry_us`, both
+  hosts): 0/100/1000 (default), 25/20/100, 10/10/50 and 100/20/100 gave plain
+  decode within 2% before the CPU placement fix (24.3-24.8 tok/s) and within
+  1% after it (26.1-26.5). `tbv_perf` showed no retry-sleep tail. The
+  defaults stay.
+- **The per-token logits gather in 32 KiB chunks.** It is the only decode
+  exchange over 32 KiB, so each token released the driver's receive credit
+  twice (`credit_release` 1,600 → 0 per 800 tokens, control round trips
+  1.3 → 0.08 s), but plain decode did not move and DSpark lost 1-4% per
+  prompt: a verification's m logits rows became 8m exchanges.
+- **DSpark widths for sampled requests.** A sampled block's draws depend on
+  its width, so any width policy change alters seeded sampled output against
+  one host; not done.
+- **An uneven row split** to offset the slower rank 0 host: splits must stay
+  at kernel row granularity (256 rows for the shared expert and vocabulary,
+  whole heads), coarser than the ~8% difference, and tied to one pair's
+  power settings.
+- **K-split of `o_b` and the down projections** (each rank sums its K half,
+  one reduce instead of the oa and mid gathers): skipping those two gathers
+  measured 25.6-26.2 against 23.7-24.5 tok/s, so ~25.5 at best. It changes
+  the FP32 sum order and gives up identity with one host: not taken.
+- **20 KiB small-message padding** (decode's largest one-row message is
+  18,944 bytes): plain decode 23.7-24.6 against 23.9-24.9 tok/s at 32 KiB,
+  alternated, so not faster.
+- **A second RDMA device** with each large gather's later half on it:
+  prefill 1,157 / 1,362 / 1,514 against 1,084 / 1,377 / 1,512 tok/s, decode
+  24.2. The driver already stripes its rails over both cables.
+- **Weight prefetch during exchanges.** On a side stream: 20.4-20.9 against
+  23.7-24.4 tok/s, and the same with zero bytes, so the loss is the
+  cross-stream event per gather. Inside the wait kernel, in extra blocks:
+  23.8-24.6 tok/s, noise; the next GEMVs kept their times (weights are
+  coarse-grained managed memory, and the MALL gain of a microbenchmark,
+  231 → 825 GB/s up to 28 MB, did not carry over).
+- **Lane-parallel Sinkhorn in the small HC mix**: 12.2 → 8.1 µs at `-O3`,
+  but the release build's `-ffast-math` serial loop is already 7.2 µs, and the
+  lane version was slower and not bit-identical.
+- **CPU pinning and spin waits while the pair streamed experts**: separate
+  CPUs for the main and worker threads gave 20-22 against 10-12 tok/s, but a
+  whole-process pin dropped to 4.8 in another build. `HIP_BLOCK_SYNC`,
+  `ROC_ACTIVE_WAIT_TIMEOUT`, `SCHED_IDLE`, sleeping spins and blocking-sync
+  events did not fix the waits the device flag fixes. Moot with resident
+  experts.
+- **DSpark draft ahead of the next cycle**: a cycle's only rank-0-only work
+  is the drafter pass, 4.9-5.8 ms of ~76 ms; the host time between cycles is
+  ~0, so there is nothing to hide it behind. Sharing the block device to
+  device instead of through the host: both ranks need the tokens on the host
+  (embedding rows, Engram hashes and reads) before verifying.
 
 ## Rejected
 
+- Decode attempts, all bit-identical but not faster on `UD-Q2_K_XL`: the
+  single-token router loading all 20 row chunks before its FMAs (26.1 →
+  29.3 us); the fused HC expand, collapse and norm over 8 workgroups with a
+  last-block norm (8 → 14 us); expert GEMVs with 1 or 4 blocks loaded ahead
+  instead of 2 (only `IQ2_S` gate/up gained, 219 → 212 us); `IQ2_XXS`
+  activations held in registers; `IQ2_XXS/XS/S` weights assembled by
+  permutes from {0, 1, 2} codebook selectors and 0x00/0x80 sign bytes (≈4 →
+  ≈2.75 VALU operations per weight; cache-resident time −9%/+5%/+5%, streamed
+  176/203/225 against 175/189/219 us, so the kernels are not VALU-bound);
+  the routed gate/up launched unordered behind the shared expert's down
+  (inside the noise, and unsafe when the store uploads its tables first);
+  decode Engram rows copied by a kernel from pinned memory instead of a DMA
+  upload (8.6 → 6.2 us before the projection); the attention combine run by
+  each head group's last split block instead of its own launch (tg256
+  19.93/20.00 → 19.96/19.96, DSpark 49.9 → 49.5: one block combining 16
+  heads costs what the launch saved); top-k histograms adding a wave's lanes of
+  one bin in a single LDS atomic (top-k is 56 ms of a 25.3 s pp2048 at d32K
+  and did not move); 128-value activation stages for 64-slot routed tiles
+  (two barriers per weight block instead of four: IQ2_XXS gate/up −2%, IQ2_S
+  +10%, MXFP4 +6% per call, no net change).
+- The prefill routed FP16 GEMMs reach 27-29 TOPS for every gate/up format
+  under the same random routing (`ds41_f16_bench`): with ~32 slots per
+  expert at 2,048 tokens a 64-slot tile is half empty, so dequantization,
+  not the format, sets the rate.
+
+- Expert cache use half-life 4,096 tokens or use cap 8 (instead of 2,048
+  and 4): three 512-token DSpark replies ran at 7.46/11.44/11.25 and
+  7.45/11.39/11.44 tok/s against 7.45/11.42/11.34, with identical text and
+  96.7-96.8% route hits either way. Max class 8 (not 7): 7.42/11.39/11.62,
+  one run, within noise.
+- A checkpoint at a user turn within 64 tokens of a streamed prompt's end,
+  offered as a shared prefix, with that step's decoder replay starting 140
+  rows before it: cache-edits `last_user` and `rewind` edits took 991 and
+  537 ms instead of 8,863 and 6,940, but cold 3.6-3.8K-token prompts were
+  slower in all six alternating pairs (+0.1 to +4.3 s; 18,270/17,417/16,293
+  and 19,028/16,509/16,791 → 19,939/21,671/16,424 and 20,179/17,083/17,255
+  ms). The rows after the checkpoint leave the wide pass and miss the experts
+  it loaded, and greedy text changes. In-pass checkpoints (above) hold no
+  decoder rows and cost a cold prompt nothing. One within 140 rows of the
+  end would hold them: the decoder windows start at the replay start
+  (`window_floor`), so a capture at B needs its own replay segment from
+  B-140 beside the prompt's from end-140, with a window floor per segment;
+  one batch can run both and share the reads.
+  Batched evaluation already gives each decoder its own floor and window
+  ring (`each` in `v41_decode.cpp`), so the segment can be a second decoder.
 - Multi-token BF16 matmuls for verification: faster by 0.2-0.35 ms per cycle,
   but they change rounding (E66).
 - Every admitted miss read straight into its slot: replies took 1.2% longer
@@ -66,9 +272,125 @@ decisions that shape the current engine. `E<n>` numbers refer to that log.
   5-6% slower, as the routed experts already saturate DRAM (E140).
 - A router-free sweep of the next layer's uncached experts: it read 3.6× the
   demand volume.
+- MXFP4 expert GEMV rows staged through LDS by 16-byte region copies: bit
+  exact, but 158/202 GB/s (up/down) against 223, as only two waves can keep
+  the lane order. The real kernel already beats a read-only replica of its
+  own access pattern (213/222); only whole-row regions read faster (236/241 of
+  a measured 248 ceiling).
 - Streamed-cache eviction that keeps a miss in its own size class (32 or 128
   candidates, with or without a larger-class fallback when none can go):
   decode +28% on a 64 GiB cache, but prefill 35-47% slower after the first
   long prompt, as the classes never trade slots and route hits stay at 76%.
   128 candidates under the current rule: prefill 1-3% slower on a 32 GiB cache.
-- Direction and LoRA adapters (E97, E98) are not part of the core engine.
+- Next-layer prediction on every decode step for `UD-Q4_K_XL`, whose 277 GiB
+  of experts leave 60% cached: tg512 8.5 → 6.5 tok/s, as wrong predictions
+  raised reads from 42 to 64 MiB/token without raising route hits.
+- Larger expert stages for wide prefill (256-row prefetch with 128-row demand,
+  or 160-row prefetch): real prompts 210 → 192 and 203 tok/s.
+- 48 expert read workers (prompts 232, 206, 348 tok/s against 32's 237,
+  212, 357) and 2 MiB read tasks (tg512 8.19-8.29 against 8.41-8.51).
+- 128 Engram read workers for wide prefill: layer 14's wait went from 0.8 s
+  to 0, but the extra small reads slowed expert reads (prompts 222, 214, 335
+  tok/s against 237, 212, 357). The pass reads 75-105K distinct 4 KiB pages
+  per Engram layer, so removing duplicate rows would not save drive time.
+- 64 Engram read workers: prompts 228, 216, 354 tok/s against 32's 237,
+  206, 361; no net gain.
+- One grid checkpoint per streamed prompt (the deepest 2048 multiple), so an
+  edit of the last message reuses most of it: the extra pass split read
+  36-52% more bytes per token and slowed real prompts to 184, 145 and 267
+  tok/s (from 231, 204, 353). In-pass checkpoints keep that reuse without
+  the split.
+- Admitting the last 128 prompt rows' experts (instead of 16): identical
+  decode hit rate and speed (11.08 against 11.05 tok/s).
+- 128 KiB read tasks for small phases (eight times the commands): one missed
+  expert 5.8 ms against 512 KiB's 6.55 and decode reads 3.02 against
+  2.81 GiB/s, but decode then issues 10-19K commands/s instead of 3-4K and
+  the drive throttled (see Streaming) late in the second of two consecutive
+  runs, serving replies' reads at 0.7 GiB/s. 256 KiB (5.7 ms raw, against
+  6.2 and 5.15 for 512 and 128 KiB) doubles the commands. For phases of
+  sixteen experts up, no task size beat 1 MiB.
+- One wait per worker buffer for a small phase's uploads instead of one per
+  128 KiB task: one missed expert 5.89 against 5.83 ms; the uploads (0.09 ms
+  each, in parallel) are not what the stall waits for.
+- Reading a decode batch's admitted misses straight into their cache slots,
+  as large batches do, instead of the demand stage: one missed expert 5.64
+  and 5.81 ms against 5.83 and 5.77 in two alternating pairs.
+- No next-layer prediction for a long prompt's decoder replay (its last 137
+  rows): the same bytes read (62.8 against 62.5-63.1 GiB) and the same speed
+  (229.8 against 229.3 and 231.1 tok/s) on a 5.2K-token prompt.
+- Other eviction orders, replayed offline on a recorded routing trace of a
+  5.2K-prompt code chat (current rule 104 MiB read per decode row, Belady's
+  optimum 57): a TinyLFU admission filter, decayed LFU and hyperbolic
+  ordering all read as much or more.
+- Prefetching decode misses from the router alone: the next layer's
+  predicted top 6, one layer ahead, named 23% of the experts that then
+  missed, and 20% of what it named was needed.
+- Prompt batches under 1,024 rows predicting the next layer only after a
+  miss in the pass (as before decode prediction was removed), to recover
+  short cold prompts' prefill: streamed `UD-IQ2_XXS` 1214 on a 94 GiB cache,
+  12 short chat prompts after one another, prefill per prompt unchanged (for
+  example 1,348 and 1,758 ms against 1,331-1,333 and 1,757-1,758) and the
+  same 17.3 MiB read per token. Those prompts' prefill is 3-7% (40-90 ms)
+  slower than main because the cache holds less: decode no longer prefetches
+  (69 against 152 GiB prefetched over the run, 92.5% against 94.2% route
+  hits), while each of those requests decodes 1.2-2.7 s faster.
+- Routed LoRA updates summed per token in decode: 5.8 → 16.6 us per launch, as
+  one longer block replaces six concurrent ones. Prefill keeps the sum.
+- Routed experts' gate/up and down projection chained in one launch like the
+  dense pairs: bit-identical and 4-20 us faster standalone for six experts
+  (`IQ3_XXS` into `IQ3_S` 382 → 366 us), but in the model the two launches
+  already ran faster than standalone (`IQ3_XXS` pair 352 us against the
+  chain's 357) and the profiled token stayed at 50.26 ms. The chain holds
+  both formats' registers (199-222 VGPRs against 144), and `IQ2_S`/`IQ2_XS`
+  gate/up lost even standalone.
+- Other decode attempts on `UD-Q2_K_XL`, none faster: holding the routed down
+  projection behind the next layer (DSpark 29.75 → 29.42 tok/s); a host
+  cache of dequantized embedding rows (the page cache already serves repeats;
+  first touches are the cost); a resident embedding table (its 703 MB come
+  out of the expert cache); `O_DIRECT` Engram reads.
+- DSpark verification, profiled on `UD-Q2_K_XL` (16 rows 178-195 ms, 6 rows
+  112 ms, one token 50 ms): the routed experts are 54% of a 16-row pass and
+  read each distinct expert once, the dense matrices 25%, the drafter 6.4 ms
+  a cycle. A fifth of the GPU's time is idle, most of it waiting on missed
+  experts' reads (4-10 ms each). Attempts, none faster:
+  - The store's wait for a batch's routes spinning on an event instead of
+    `hipStreamSynchronize`: tg256 60.2/55.2 against 61.1/61.3 tok/s. The
+    30 us between the routes' copy and the expert plan are the store's
+    resolve (10 us) and the launches (14 us), not the wake-up.
+  - One grid of mix blocks for all of a batch's tokens, reading each mix row
+    once: bit-identical, but slower alone (16 tokens 35.2 → 40.6 us). The
+    per-token blocks already find the 2 MB of mix rows in cache; the mix's
+    145-318 us in a pass is its side stream waiting for wave slots, off the
+    critical path.
+  - The null stream waiting until the router stream reached a batch's router,
+    so the shared expert queues behind it: the router still took 155-213 us
+    beside the shared expert (44-100 us alone). It stays the critical path of
+    a verification layer, about 50 us of idle GPU per layer.
+  - One launch for a batch's router: the matvec in 128-thread blocks, whose
+    last blocks to finish route one token each. Bit-identical, and in the
+    profile the routes land before the shared expert ends (router 157 + 35 →
+    105 us, idle in a two-row pass 5.8 → 2.7 ms), but without the profiler
+    tg256 61.5/61.4 → 61.2 tok/s and chat 28.19 → 28.23: the gap was the
+    profiler's.
+  - Block verification (Sun et al. 2024) for sampled blocks: exact, also
+    with the confidence cut, as a block's length depends on its drafts alone.
+    The drafter proposes its top token as a point mass from 0.7, where the
+    rule equals the per-token one, so it applied to 17 of 463 cycles of a
+    temperature 1 chat and kept as many drafts in expectation (6.3 against
+    6.3). Sampling every position's q instead trades the point mass's
+    acceptance p(top) for 1 - TV(p, q), lower wherever the target is surer
+    than the drafter.
+- DSpark policy, traced on six chat prompts (`UD-Q2_K_XL`, 256 tokens each):
+  greedy 28.2 tok/s over 649 cycles, temperature 1 31.1 over 463 drafted
+  ones. A cycle is the 2.4 ms head, the 5.2 ms drafter and a verification of
+  49 ms (plain), 68, 80, 93, 103, 110 ms for one to five drafts, the rows'
+  routed experts at the memory's bandwidth. The learned confidence is
+  calibrated within 0.05 in every decile (0.55 predicted and observed, 0.97
+  against 0.99), and the sampled cut at 0.6 sits where another row stops
+  paying: a row is worth verifying while its chance of being reached and
+  accepted exceeds its 10-13 ms times the request's rate (0.3-0.4 here), and
+  the first row past the cut is accepted 19-51% of the time after a first
+  draft accepted 72%. Draft trees, several drafts per position and pipelined
+  drafting (surveyed: SpecTr, traversal verification, DDTree, PEARL) all
+  spend rows below that bar or a drafter pass that is 7% of a cycle.
+- Direction adapters (E97) are not part of the core engine.

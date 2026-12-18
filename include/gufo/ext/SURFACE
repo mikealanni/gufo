@@ -42,6 +42,7 @@ include/gufo/ext/experimental/steering_kernels.hpp
 include/gufo/ext/experimental/storage_medium.hpp
 include/gufo/ext/experimental/text_lora.hpp
 include/gufo/ext/experimental/text_tp.hpp
+include/gufo/ext/experimental/tp_communicator.hpp
 include/gufo/ext/experimental/weight_upload.hpp
 include/gufo/ext/families/qwen/control_tokens/control_tokens.hpp
 include/gufo/ext/families/qwen/draft_vocab/draft_vocab.hpp
@@ -58,6 +59,7 @@ include/gufo/ext/families/qwen/models/flash_next/stages.hpp
 include/gufo/ext/families/qwen/models/flash_next/traits.hpp
 include/gufo/ext/families/qwen/models/flash_next/weight_source.hpp
 include/gufo/ext/families/qwen/models/flash_next/weights.hpp
+include/gufo/ext/families/qwen/models/qwen4_35b_a3b/traits.hpp
 include/gufo/ext/families/qwen/npu/qwen3_decoder.hpp
 include/gufo/ext/families/qwen/npu/qwen3_prefill.hpp
 include/gufo/ext/families/qwen/qwen4exp_mmq/qwen4exp_mmq.h
@@ -172,6 +174,8 @@ src/formats/utf8/utf8.hpp
 src/models/qwen38_flash_next/kernels/rocm/model_ops.hpp
 src/models/qwen38_flash_next/runner.hpp
 src/models/qwen38_flash_next/traits.hpp
+src/models/qwen4_35b_a3b/kernels/rocm/model_ops.hpp
+src/models/qwen4_35b_a3b/traits.hpp
 src/platform/crypto/sha256.hpp
 src/platform/npu/bfp_gemm.hpp
 src/platform/npu/host_ops.hpp
@@ -202,8 +206,13 @@ src/runtime/cache/slot.hpp
 src/runtime/cache/stream.hpp
 src/runtime/cache/streaming.hpp
 src/runtime/cache/types.hpp
+src/runtime/constraint/constraint_error.hpp
 src/runtime/constraint/json_constraint.hpp
 src/runtime/constraint/json_schema_lexeme.hpp
+src/runtime/distributed/pair_communicator.hpp
+src/runtime/distributed/tp_all_reduce.hpp
+src/runtime/distributed/tp_communicator.hpp
+src/runtime/distributed/tp_exchange_kernels.hpp
 src/runtime/hip/admission_memory.hpp
 src/runtime/hip/admission_query.hpp
 src/runtime/hip/arch.hpp

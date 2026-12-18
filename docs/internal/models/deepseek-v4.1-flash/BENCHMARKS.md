@@ -86,6 +86,85 @@ completion equals its isolated single-user AR run.
 
 ![Multiple users, DSpark](artifacts/charts/multi-dspark.svg)
 
+## TP2 pair
+
+Measured December 16-17, 2026 on two Strix Halo `gfx1151` hosts with 128 GiB
+each, joined by two USB4 cables (one USB4 RDMA device, GID 1;
+[setup](ROCM.md#tp2-pair)), against one of them alone. Unsloth `UD-Q2_K_XL`
+(185.8 GiB, `Q5_K` Engram on disk), Lucebox's DSpark drafter, HTTP, greedy,
+thinking on, `--context 32768 --sessions 1`. The pair runs with
+`--cache-ram-bytes 4294967296` and keeps every expert resident; one host
+streams its experts through a 90 GiB expert cache (84 GiB with the drafter).
+Decode is 12 chat prompts × 400 tokens, one run each, and every reply is
+identical between the pair and one host. One host's rows are from December
+16 (2,817 / 7,934 / 28,499-token prompts, one cold prompt per size). The
+pair's rows are from December 17 with the driver's default parameters and
+rank 0's host's power limits raised to rank 1's (STAPM 120 W, slow PPT 140 W,
+fast PPT 160 W, set with `ryzenadj`; its firmware sets 85 / 85 / 120 W and the
+change does not survive a reboot). Prefill sends every request with its own
+leading text so nothing is reused (2,820 / 7,942 / 28,501 tokens),
+`max_tokens` 1; the range covers the warm requests of three servers (a
+server's first request is a cold outlier). Decode is one server, alternated
+with the previous build.
+
+| Workload | One host | TP2 pair | Gain |
+| --- | ---: | ---: | ---: |
+| Decode, AR, median (range) | 11.41 (9.22-13.21) tok/s | 26.97 (26.64-27.32) tok/s | 2.36× |
+| Decode, DSpark, median (range) | 12.51 (10.39-14.40) tok/s | 44.43 (35.27-54.89) tok/s | 3.55× |
+| Prefill, ~2.8K tokens | 205.8 tok/s | 1,740-1,750 tok/s | 8.5× |
+| Prefill, ~7.9K tokens | 298.6 tok/s | 2,051-2,115 tok/s | 7.0× |
+| Prefill, ~28.5K tokens | 566.0 tok/s | 2,126-2,135 tok/s | 3.8× |
+
+With rank 0's firmware power limits, the build before the router, attention
+and indexer changes in [EXPERIMENTS.md](EXPERIMENTS.md#tp2-pair) measured AR
+26.27 (25.75-26.59) and DSpark 41.43 (34.10-52.22) tok/s, prefill 1,585-1,609
+/ 1,905-1,960 / 1,920-1,924 tok/s; with the raised limits it measures AR
+27.02, DSpark 43.13-44.42 (medians of two servers) and prefill 1,730-1,731 /
+2,075-2,086 / 2,099 tok/s. The same pair before the other changes dated
+December 17, measured the same way with the firmware limits: AR 24.12, DSpark
+39.24 tok/s (medians), prefill 1,296-1,402 / 1,603-1,621 / 1,864-1,868 tok/s.
+With exchanges skipped (wrong output, timing only) that build prefilled
+1,642-1,726 / 2,110-2,123 / 1,923-1,930 tok/s: the 28.5K prompt is
+compute-bound on the slower rank.
+
+The pair's first AR reply (21.2 tok/s) runs while its kernels warm up; its
+median and range exclude it. One host's AR row is the branch leg of the
+alternated `main` / branch run. Prefill under sustained load runs a few
+percent below prefill after idle: the first ~7.9K request of a server reached
+1,952-1,960 tok/s against 1,905-1,915 for its repeat, and on December 16 a
+pair that had just served the 12 decode replies prefilled 3.6-4.8% lower than
+a fresh one; on December 17, plain decode right after the prefill set gave
+20.8-20.9 tok/s on two of four replies against 26.1 on a fresh pair. With its firmware power limits, rank 0's host runs the same kernels ~8%
+slower than rank 1's under sustained load, so rank 0 sets the pace: its
+firmware holds the package near 86 W where rank 1's (AMD PMF `performance`
+platform profile) draws 109 W ([EXPERIMENTS.md](EXPERIMENTS.md#tp2-pair));
+with the raised limits it draws 97-115 W under the same load. Every reply is
+compared by hash with one host's ([exactness](QUALITY.md#tp2-exactness)).
+
+## Text LoRA overhead
+
+As of December 16, 2026, on Strix Halo: the 1214 `UD-IQ2_XXS`, streamed, one
+session, autoregressive and greedy, without the prompt cache. The adapter has
+rank 1 on all 122 accepted projections. Each value is the mean of two to four
+server runs' medians, in balanced order, after warm-up requests.
+
+| Workload | No adapter | Adapter at scale 1 | Change |
+| --- | --- | --- | --- |
+| Prefill of a long document | 1,093.6 tokens/s | 1,075.4 tokens/s | −1.7% |
+| Decode after it | 19.19 tokens/s | 18.84 tokens/s | −1.8% |
+| Decode after a short prompt | 19.77 tokens/s | 19.45 tokens/s | −1.6% |
+
+With DSpark the drafter keeps its original weights, so an adapter can also
+change how many of its tokens are accepted. Six prompts (code, document
+summary, explanation, maths, story, chat) of up to 256 reply tokens, two
+rounds, at scale 1. One prompt's speed varied by up to 23% between rounds.
+
+| Adapter | Accepted | Tokens per round | Decode | Change |
+| --- | --- | --- | --- | --- |
+| None | 71.4% | 2.66 | 29.1 tokens/s | |
+| Rank 1, all projections | 70.3% | 2.58 | 28.8 tokens/s | −1.0% |
+| Rank 8, 14 layers | 69.6% | 2.56 | 28.3 tokens/s | −2.9% |
+
 ## Loading time
 
 One session, context capacity 262,144, DSpark. Cold model files (page cache

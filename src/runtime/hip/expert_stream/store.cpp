@@ -228,10 +228,26 @@ constexpr uint32_t kTraceVersion = 2;
 /* Read tasks are at most 1 MiB, cut at kDirectAlign file offsets: a missed
  * expert's piece spreads over the workers instead of one worker's
  * single-stream read (3 MB through dm-crypt: 4.2 ms as one read, 2.0 ms as
- * three), and sixteen 1 MiB streams reach the drive's random-read rate. */
+ * three). Each worker also waits on its upload, so 32 workers keep the
+ * drive's queue full: a 4.5K-token prefill ran 4% faster than with 16, 48
+ * were slower, and 2 MiB tasks slowed decode's misses. */
 constexpr uint64_t kReadBytes = 1ull << 20;
+/* A demand phase of at most kBurstBytes (seven 18 MiB experts) reads in
+ * kBurstReadBytes tasks instead. As a burst's last commands finish the
+ * drive has less and less queued, and with 1 MiB tasks that tail was a
+ * quarter of one expert's read: 7.05 ms against 6.55 ms (the drive alone
+ * needs 5.0-5.3 ms for 18 MiB at 3.4 GiB/s). 512 KiB is what one drive
+ * command carries here, so a phase issues no more commands than with 1 MiB
+ * tasks, which the kernel splits in two. Smaller tasks are faster still
+ * (128 KiB: 5.8 ms) but multiply the commands, and the drive throttles
+ * sooner the more commands it serves: 128 KiB tasks throttled a second
+ * consecutive run's replies to a third of their read speed. The gain fades
+ * with size (two experts 12.3 -> 11.7 ms, four none), so larger phases, the
+ * seed and prefetch keep 1 MiB and its fewer uploads. */
+constexpr uint64_t kBurstReadBytes = 512ull << 10;
+constexpr uint64_t kBurstBytes = 128ull << 20;
 constexpr uint64_t kDirectAlign = 4096;
-constexpr uint32_t kReadWorkers = 16;
+constexpr uint32_t kReadWorkers = 32;
 
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 /* Eviction candidates kept per size class: the kVictims lowest keep values
@@ -239,7 +255,7 @@ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
  * scan when the list runs dry or ages past kVictimsTicks prepares. Pops
  * skip slots freed, reoccupied or used since the build, so the lists need
  * no invalidation and the order among untouched slots is the scan's. */
-constexpr size_t kVictims = 32;
+constexpr size_t kVictims = 128;
 constexpr uint64_t kVictimsTicks = 512;
 constexpr uint32_t kNoLayer = std::numeric_limits<uint32_t>::max();
 
@@ -337,6 +353,7 @@ struct Prediction {
 };
 
 void PredictWork(Store::Impl* store);
+void WarmWork(Store::Impl* store);
 
 /* A background read job submitted between demand phases. Workers run its
  * tasks whenever no demand phase is active; the next prepare of the same
@@ -494,25 +511,32 @@ public:
   bool RunPhase(uint64_t next, const std::vector<ReadTask>& tasks,
                 bool (*overlap)(void*, const Overlap*), void* overlap_context,
                 const Overlap& info) {
+    /* A phase runs once per layer of every pass and decode step, so it wakes
+     * only as many workers as it has tasks: waking all 32 for a few reads
+     * queued them on the mutex ahead of the thread that launches the model's
+     * kernels, and cost a 400-row UD-IQ2_XXS prompt pass after a 12K-token
+     * prompt 5% against 16 workers (now level). It ends once its tasks
+     * finished and no prefetch task is in flight: a worker busy with one
+     * joins the phase when that task ends. */
     {
       std::lock_guard lock(mutex_);
       demand_ = &tasks;
       demand_next_ = 0;
-      parked_workers_ = 0;
+      demand_done_ = 0;
       phase_failed_.store(false);
       ++wake_;
-      start_.notify_all();
     }
+    for (size_t i = 0, n = std::min(tasks.size(), threads_.size()); i < n; ++i)
+      start_.notify_one();
     const bool overlap_ok = !overlap || overlap(overlap_context, &info);
     {
       const auto wait_start = std::chrono::steady_clock::now();
       std::unique_lock lock(mutex_);
-      done_.wait(lock, [this] { return parked_workers_ == threads_.size(); });
+      done_.wait(lock, [this] { return PhaseDone(); });
       last_wait_ns_ = std::chrono::duration_cast<std::chrono::nanoseconds>(
                           std::chrono::steady_clock::now() - wait_start)
                           .count();
       demand_ = nullptr;
-      parked_workers_ = 0;
       /* After the phase: a job submitted mid-phase runs next; otherwise the
        * parked next-window job resumes. Both target `next`; anything else
        * was overtaken by events and is not queued in the first place. */
@@ -530,8 +554,17 @@ public:
         ++wake_;
       }
     }
+    /* Also wakes the workers the phase left asleep, whose older wake count
+     * lets them join the resumed job: without them a cold 1500-token prompt
+     * prefetched less and ran 12% slower. */
     start_.notify_all();
     return overlap_ok && !phase_failed_.load();
+  }
+
+  /* Under mutex_ during a phase: its tasks finished, and no prefetch task
+   * runs. */
+  bool PhaseDone() const {
+    return demand_done_ == demand_->size() && pf_inflight_ == 0;
   }
 
   /* Time the last phase blocked on its reads after the overlapped work. */
@@ -688,13 +721,10 @@ private:
               task = &(*demand_)[demand_next_++];
               demand = true;
             } else {
-              /* Park once per phase: a worker that joined the phase from a
+              /* Leave the phase once: a worker that joined it from a
                * prefetch task still holds an older wake count and would
-               * otherwise wake for this phase again and park twice, which
-               * overshoots the count RunPhase waits for. */
+               * otherwise wake for this phase again. */
               seen = wake_;
-              if (++parked_workers_ == threads_.size())
-                done_.notify_one();
               break;
             }
           } else if (pf_run_ && !pf_stop_ && pf_next_ < pf_->tasks.size()) {
@@ -712,10 +742,15 @@ private:
           // phase, so their failure ends the evaluation like a demand read.
           if (!ok)
             phase_failed_.store(true);
+          ++demand_done_;
+          if (PhaseDone())
+            done_.notify_one();
         } else {
           --pf_inflight_;
           if (!ok && task->job_failed)
             task->job_failed->store(true);
+          if (demand_ && PhaseDone())
+            done_.notify_one();
           if (pf_stop_ && pf_inflight_ == 0)
             pf_idle_.notify_all();
         }
@@ -732,12 +767,12 @@ private:
   std::condition_variable start_, done_, pf_idle_;
   const std::vector<ReadTask>* demand_ = nullptr;
   size_t demand_next_ = 0;
+  size_t demand_done_ = 0;  // the phase's tasks finished
   std::atomic<bool> phase_failed_{false};
   std::shared_ptr<PrefetchJob> pf_, pending_, parked_;
   bool pf_run_ = false, pf_stop_ = false, resolving_ = false;
   size_t pf_next_ = 0;
   uint32_t pf_inflight_ = 0;
-  uint32_t parked_workers_ = 0;
   uint64_t last_wait_ns_ = 0;
   uint64_t wake_ = 0;
   bool stopping_ = false;
@@ -801,6 +836,18 @@ struct Store::Impl {
    * job when the event lands, so reads start during the layer the caller
    * is still computing instead of when its phase would. */
   std::thread predictor;
+  /* An idle SSD leaves its active power state: a 4 KiB direct read took
+   * 0.15 ms up to 24 ms after the previous one and 0.95 ms from 33 ms on
+   * (Flash-Next's n-gram table). A decode step is longer than that, so a
+   * missed expert paid the wake-up. While decode-sized prepare calls keep
+   * arriving, this thread reads one page every kWarmInterval, until
+   * kWarmWindow after the last one. */
+  std::thread warmer;
+  std::mutex warm_mutex;
+  std::condition_variable warm_cv;
+  bool warm_armed = false;
+  bool warm_stopping = false;
+  std::chrono::steady_clock::time_point warm_until{};
   std::mutex pred_mutex;
   std::condition_variable pred_cv, pred_done;
   std::vector<Prediction> pred_queue;
@@ -828,7 +875,9 @@ struct Store::Impl {
   std::array<const uint8_t**, kMaxPieces> table_host{};
   std::array<const uint8_t**, kMaxPieces> table{};
   uint64_t table_entries = 0;  // n_layer * n_expert
-  uint32_t table_stride = 0;   // Layout::table_experts, or n_expert
+  /* Each entry's position in Policy::ranking (unranked: past every ranked). */
+  std::vector<uint32_t> rank_of;
+  uint32_t table_stride = 0;  // Layout::table_experts, or n_expert
   /* The tables of the last Prepare, as Overlap::table and its result. */
   std::array<const void*, kMaxPieces> prepared{};
   int32_t* split = nullptr;
@@ -883,9 +932,21 @@ struct Store::Impl {
   struct VictimList {
     std::vector<Victim> entries;
     size_t next = 0;
-    uint64_t built = 0;  // tick of the build; 0 never built
+    uint64_t built = 0;       // tick of the build; 0 never built
+    bool class_bound = true;  // the rule it was built with
   };
   std::vector<VictimList> victims;  // per class, indexed like free_slots
+  /* Whether evictions keep to the own class (above). A prompt batch, of
+   * more than Policy::recent_rows tokens, may take larger classes' slots, so
+   * the cache follows a prompt's expert mix; decode keeps each class's
+   * slots, which a prompt's small-class experts would otherwise fill. The
+   * bound is decode scale rather than sweep_tokens: a long prompt's last
+   * pass is often shorter than sweep_tokens (21,101 tokens in 4,096-row
+   * passes end with 621), and evicting it like decode handed the prompt's
+   * slots back before the next prompt (the following prompts' prefill
+   * 4-6% slower on DeepSeek V4.1 Flash at a 92 GiB cache). Set per
+   * prepare. */
+  bool class_bound = true;
   std::array<uint8_t*, kReadWorkers> read_buffers{};
   std::unique_ptr<ReadPool> readers;
   uint64_t cache_limit = 0;
@@ -913,6 +974,13 @@ struct Store::Impl {
     pred_cv.notify_all();
     if (predictor.joinable())
       predictor.join();
+    {
+      std::lock_guard lock(warm_mutex);
+      warm_stopping = true;
+    }
+    warm_cv.notify_all();
+    if (warmer.joinable())
+      warmer.join();
     readers.reset();
     if (trace)
       (void)std::fclose(trace);
@@ -1052,7 +1120,15 @@ struct Store::Impl {
       if ((!range.base || NeedsSettle(range)) &&
           std::chrono::steady_clock::now() < settle_retry)
         return false;
+      const auto map_start = std::chrono::steady_clock::now();
       const MapResult mapped = MapClassPages(device, range, bytes, chunk);
+      if (mapped == MapResult::kMapped) {
+        stats.map_bytes += bytes;
+        stats.map_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - map_start)
+                .count());
+      }
       if (mapped == MapResult::kUnsettled) {
         // Not the heap: a later growth tries again, after a back-off.
         settle_backoff =
@@ -1101,33 +1177,57 @@ struct Store::Impl {
     return true;
   }
 
-  /* Refills the class's victim list with one pass over the slots: the
-   * kVictims lowest keep values among occupied slots of class `own` or
-   * larger, ascending. A batch's protected hits are handled at pop time
-   * (the protection differs per prepare). */
+  /* Refills the class's victim list: the kVictims lowest keep values among
+   * occupied slots of class `own`, ascending, or among larger classes when
+   * `own` has none, so a smaller class does not take a larger class's slots
+   * while its own can be reused. Without class_bound, among class `own`
+   * and larger at once. With class_bound, a smaller class's expert in the
+   * class's slots (a prompt's) competes on its keep value per byte of the
+   * slot: evicting all of those first made each decode hand back slots the
+   * next prompt read again (2-4K-token prompts after 128-token answers
+   * 8-9% slower on DeepSeek V4.1 Flash), and plain keep values kept most of
+   * them through decode (decode +2% instead of +7%). A batch's protected
+   * hits are handled at pop time (the protection differs per prepare). */
   void rebuild_victims(uint32_t own) {
     VictimList& list = victims[own];
+    list.class_bound = class_bound;
     list.entries.clear();
     list.next = 0;
     list.built = tick;
     const auto lower = [](const Victim& a, const Victim& b) {
       return a.score < b.score;  // max-heap of the kVictims smallest
     };
-    for (uint32_t i = 0; i < slots.size(); ++i) {
-      const Slot& s = slots[i];
-      if (s.layer == kNoSlot || s.size_class < own)
-        continue;
-      const Entry& e = entry(s.layer, s.expert);
-      const Victim v{keep(s.layer, s.expert), i, s.layer, s.expert, e.last};
-      if (list.entries.size() < kVictims) {
-        list.entries.push_back(v);
-        std::push_heap(list.entries.begin(), list.entries.end(), lower);
-      } else if (v.score < list.entries.front().score) {
-        std::pop_heap(list.entries.begin(), list.entries.end(), lower);
-        list.entries.back() = v;
-        std::push_heap(list.entries.begin(), list.entries.end(), lower);
+    const auto scan = [&](bool larger) {
+      for (uint32_t i = 0; i < slots.size(); ++i) {
+        const Slot& s = slots[i];
+        if (s.layer == kNoSlot ||
+            (larger ? s.size_class <= own : s.size_class != own))
+          continue;
+        const Entry& e = entry(s.layer, s.expert);
+        /* Decode weighs an expert held in a larger class's slot by the
+         * bytes it occupies: its keep value (minus its scaled age) grows by
+         * the slot's size over its own. */
+        const uint32_t held = layer_class[s.layer];
+        const double score =
+            keep(s.layer, s.expert) *
+            (class_bound && held < s.size_class
+                 ? static_cast<double>(class_bytes[s.size_class]) /
+                       static_cast<double>(class_bytes[held])
+                 : 1.0);
+        const Victim v{score, i, s.layer, s.expert, e.last};
+        if (list.entries.size() < kVictims) {
+          list.entries.push_back(v);
+          std::push_heap(list.entries.begin(), list.entries.end(), lower);
+        } else if (v.score < list.entries.front().score) {
+          std::pop_heap(list.entries.begin(), list.entries.end(), lower);
+          list.entries.back() = v;
+          std::push_heap(list.entries.begin(), list.entries.end(), lower);
+        }
       }
-    }
+    };
+    scan(false);
+    if (list.entries.empty() || !class_bound)
+      scan(true);
     std::sort(list.entries.begin(), list.entries.end(), lower);
   }
 
@@ -1167,6 +1267,7 @@ struct Store::Impl {
     for (;;) {
       VictimList& list = victims[own];
       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
+                       list.class_bound != class_bound ||
                        list.next >= list.entries.size())) {
         rebuild_victims(own);
         rebuilt = true;
@@ -1251,8 +1352,14 @@ struct Store::Impl {
       const auto score = [&](uint32_t i) {
         return keep(slots[i].layer, slots[i].expert);
       };
+      const auto rank = [&](uint32_t i) {
+        return rank_of[uint64_t{slots[i].layer} * n_expert + slots[i].expert];
+      };
+      /* Equal scores (every seeded expert before its first use) keep the
+       * better ranked: slot order would drop the last seeded layers whole. */
       std::stable_sort(all.begin(), all.end(), [&](uint32_t a, uint32_t b) {
-        return score(a) > score(b);
+        const double sa = score(a), sb = score(b);
+        return sa != sb ? sa > sb : rank(a) < rank(b);
       });
       std::vector<bool> keep(slots.size(), false);
       for (size_t k = 0; k < all.size() && k < kept_slots; ++k)
@@ -1402,6 +1509,11 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   store->entry_table =
       std::make_unique<Entry[]>(uint64_t{n_layer} * layout.experts);
   store->table_entries = uint64_t{n_layer} * layout.experts;
+  store->rank_of.assign(store->table_entries,
+                        static_cast<uint32_t>(policy.ranking.size()));
+  for (size_t i = 0; i < policy.ranking.size(); ++i)
+    store->rank_of[uint64_t{policy.ranking[i].layer} * layout.experts +
+                   policy.ranking[i].expert] = static_cast<uint32_t>(i);
   store->table_stride =
       layout.table_experts ? layout.table_experts : layout.experts;
   store->read_margin = layout.read_margin_bytes;
@@ -1525,6 +1637,7 @@ std::unique_ptr<Store> Store::Create(const Layout& layout,
   }
   try {
     store->predictor = std::thread(PredictWork, store);
+    store->warmer = std::thread(WarmWork, store);
   } catch (const std::exception&) {
     return nullptr;
   }
@@ -1695,7 +1808,8 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
 std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
                                              uint32_t layer);
 void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
-                       uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks);
+                       uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
+                       uint64_t unit);
 
 }  // namespace
 
@@ -1780,7 +1894,8 @@ static bool seed_cache(Store::Impl* store) {
       const uint32_t p = order[pi];
       for (const auto& [e, slot_id] : layer_list) {
         append_projection(store, l, p, e,
-                          store->slots[slot_id].data + within[p], tasks);
+                          store->slots[slot_id].data + within[p], tasks,
+                          kReadBytes);
         bytes += src[p].bytes;
       }
     }
@@ -1811,6 +1926,8 @@ static bool seed_cache(Store::Impl* store) {
         std::chrono::duration<double>(t_read - begin).count();
     const double map_s = std::chrono::duration<double>(t_map - begin).count();
     const double read_s = std::chrono::duration<double>(t_read - t_map).count();
+    store->stats.seed_read_bytes += bytes;
+    store->stats.seed_read_ns += static_cast<uint64_t>(read_s * 1e9);
     gufo::server::Logger::LogFormatted(
         gufo::server::LogLevel::kInfo, store->policy.log_tag.c_str(),
         "expert seed (%s): cached %u of %zu experts (%zu ranked) from %.2f GiB "
@@ -1849,10 +1966,10 @@ std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
 }
 
 /* The bytes of the next task of a span at `offset` with `left` bytes to
- * go: at most kReadBytes, ending on a kDirectAlign file offset unless it
+ * go: at most `unit`, ending on a kDirectAlign file offset unless it
  * ends the span, so neighbouring direct reads share no block. */
-uint64_t task_bytes(uint64_t offset, uint64_t left) {
-  const uint64_t cut = (offset + kReadBytes) / kDirectAlign * kDirectAlign;
+uint64_t task_bytes(uint64_t offset, uint64_t left, uint64_t unit) {
+  const uint64_t cut = (offset + unit) / kDirectAlign * kDirectAlign;
   return std::min(left, cut - offset);
 }
 
@@ -1860,9 +1977,9 @@ uint64_t task_bytes(uint64_t offset, uint64_t left) {
  * a worker reads a task whole into its pinned buffer. */
 void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
                   uint64_t offset, uint64_t bytes, uint8_t* dst,
-                  std::vector<ReadTask>& tasks) {
+                  std::vector<ReadTask>& tasks, uint64_t unit) {
   for (uint64_t done = 0; done < bytes;) {
-    const uint64_t n = task_bytes(offset + done, bytes - done);
+    const uint64_t n = task_bytes(offset + done, bytes - done, unit);
     tasks.push_back({file, direct, offset + done, n, dst + done});
     done += n;
   }
@@ -1873,18 +1990,19 @@ void append_reads(platform::PlatformFile file, platform::PlatformFile direct,
  * tail from the tails file, queued next to each other so the two drives read
  * together. */
 void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
-                       uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks) {
+                       uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
+                       uint64_t unit) {
   const Source& src = store->source[layer][p];
   const uint64_t offset = src.offset + (uint64_t)e * src.bytes;
   const TailSource& t = store->tail[layer][p];
   if (!platform::FileValid(store->tail_file) || !t.stride) {
-    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks);
+    append_reads(src.file, src.direct, offset, src.bytes, dst, tasks, unit);
     return;
   }
-  append_reads(src.file, src.direct, offset, t.cut, dst, tasks);
+  append_reads(src.file, src.direct, offset, t.cut, dst, tasks, unit);
   append_reads(store->tail_file, store->tail_direct,
                t.first + (uint64_t)e * t.stride, src.bytes - t.cut, dst + t.cut,
-               tasks);
+               tasks, unit);
 }
 
 /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
@@ -1899,6 +2017,14 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
   const auto& src = store->source[layer];
   const uint32_t n_pieces = store->n_pieces;
   const uint32_t n_expert = store->n_expert;
+  // A phase of a few experts reads in small tasks (kBurstReadBytes).
+  uint64_t phase_bytes = 0;
+  for (uint32_t e = 0; e < n_expert; ++e)
+    if (row_of[e] != kNoSlot || base_of[e])
+      for (uint32_t p = 0; p < n_pieces; ++p)
+        phase_bytes += src[p].bytes;
+  const uint64_t unit =
+      phase_bytes <= kBurstBytes ? kBurstReadBytes : kReadBytes;
   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
   std::array<uint64_t, kMaxPieces> within{};  // piece offsets in a slot
   for (uint32_t p = 1; p < n_pieces; ++p)
@@ -1915,18 +2041,19 @@ std::vector<ReadTask> build_read_tasks(const Store::Impl* store, uint32_t layer,
       uint8_t* dst =
           store->stage[0][p] + (uint64_t)row_of[first] * src[p].bytes;
       if (platform::FileValid(store->tail_file)) {
-        append_projection(store, layer, p, first, dst, tasks);
+        append_projection(store, layer, p, first, dst, tasks, unit);
         continue;
       }
       while (e < n_expert && row_of[e] != kNoSlot)
         ++e;
       append_reads(src[p].file, src[p].direct,
                    src[p].offset + (uint64_t)first * src[p].bytes,
-                   (e - first) * src[p].bytes, dst, tasks);
+                   (e - first) * src[p].bytes, dst, tasks, unit);
     }
     for (uint32_t e = 0; e < n_expert; ++e)
       if (base_of[e])
-        append_projection(store, layer, p, e, base_of[e] + within[p], tasks);
+        append_projection(store, layer, p, e, base_of[e] + within[p], tasks,
+                          unit);
   }
   return tasks;
 }
@@ -1971,7 +2098,8 @@ void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
     const uint32_t p = order[i];
     append_projection(
         store, layer, p, e,
-        store->stage[1][p] + (uint64_t)row * store->stage_stride[p], tasks);
+        store->stage[1][p] + (uint64_t)row * store->stage_stride[p], tasks,
+        kReadBytes);
   }
 }
 
@@ -2028,6 +2156,52 @@ std::shared_ptr<PrefetchJob> build_prefetch_job(
     task.job_failed = &job->failed;
   }
   return job;
+}
+
+constexpr auto kWarmInterval = std::chrono::milliseconds(10);
+constexpr auto kWarmWindow = std::chrono::milliseconds(250);
+
+void WarmWork(Store::Impl* store) {
+  /* The first expert piece with a direct handle: a buffered read of a
+   * cached page would not reach the drive. */
+  platform::PlatformFile file = platform::kInvalidFile;
+  uint64_t offset = 0;
+  for (const auto& layer : store->source) {
+    for (const Source& src : layer)
+      if (platform::FileValid(src.direct)) {
+        file = src.direct;
+        offset = src.offset / kDirectAlign * kDirectAlign;
+        break;
+      }
+    if (platform::FileValid(file))
+      break;
+  }
+  if (!platform::FileValid(file))
+    return;
+  std::vector<uint8_t> buffer(2 * kDirectAlign);
+  uint8_t* page = buffer.data() +
+                  (kDirectAlign -
+                   reinterpret_cast<uintptr_t>(buffer.data()) % kDirectAlign) %
+                      kDirectAlign;
+  std::unique_lock lock(store->warm_mutex);
+  for (;;) {
+    store->warm_cv.wait(
+        lock, [&] { return store->warm_stopping || store->warm_armed; });
+    while (!store->warm_stopping && store->warm_armed) {
+      if (store->warm_cv.wait_for(lock, kWarmInterval,
+                                  [&] { return store->warm_stopping; }))
+        break;
+      if (std::chrono::steady_clock::now() >= store->warm_until) {
+        store->warm_armed = false;
+        break;
+      }
+      lock.unlock();
+      (void)read_at(file, page, kDirectAlign, offset);
+      lock.lock();
+    }
+    if (store->warm_stopping)
+      return;
+  }
 }
 
 void PredictWork(Store::Impl* store) {
@@ -2135,6 +2309,14 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     store->trace_started = true;
   }
   const size_t n_routes = static_cast<size_t>(n_tokens) * top_k;
+  if (n_tokens <= policy.recent_rows) {
+    std::lock_guard lock(store->warm_mutex);
+    store->warm_until = start + kWarmWindow;
+    if (!store->warm_armed) {
+      store->warm_armed = true;
+      store->warm_cv.notify_one();
+    }
+  }
   std::vector<int32_t> ids(n_routes);
   if (routes_ready) {
     if (!store->routes_stream &&
@@ -2217,8 +2399,11 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       ++recent[id];
   }
   ++store->tick;
-  if (layer == 0)
+  if (layer == 0) {
     store->stats.tokens += n_tokens;
+    if (n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows)
+      store->stats.narrow_tokens += n_tokens;
+  }
   const uint64_t now = store->clock[layer];
   std::vector<uint8_t>& missing = store->missing;
   std::vector<uint8_t>& admit = store->admit;
@@ -2242,8 +2427,9 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
     entry.last = store->tick;
     // A large prefill scans most experts. Admit its final rows and unusually
     // frequent experts, rather than displacing the decode working set.
-    admit[e] = n_tokens <= policy.recent_rows || recent[e] ||
-               counts[e] >= std::max(4u, n_tokens / 32);
+    admit[e] =
+        n_tokens <= policy.recent_rows || recent[e] ||
+        counts[e] >= std::max(4u, std::min(n_tokens, policy.narrow_rows) / 32);
   }
   /* Resolve the background job before planning the phase: the table and the
    * demand reads both need its compact row assignment. */
@@ -2267,6 +2453,7 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
   std::shared_ptr<PrefetchJob> adopted;
   uint64_t dropped = 0;
   uint64_t trace_demand = 0, trace_adopted = 0, trace_read_wait = 0;
+  store->class_bound = n_tokens <= policy.recent_rows;
   const bool phase = misses || !store->readers->Idle();
   if (phase)
     adopted = store->readers->Resolve(
@@ -2458,6 +2645,12 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       return abandon();
     }
     store->stats.read_wait_ns += store->readers->last_wait_ns();
+    const bool narrow =
+        n_tokens > policy.recent_rows && n_tokens <= policy.narrow_rows;
+    if (narrow) {
+      store->stats.narrow_read_wait_ns += store->readers->last_wait_ns();
+      store->stats.narrow_bytes_read += demand_bytes;
+    }
     store->stats.bytes_read += demand_bytes;
     trace_read_wait = store->readers->last_wait_ns();
     trace_demand = demand_bytes;
@@ -2466,6 +2659,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
       trace_adopted = bytes;
       store->stats.bytes_read += bytes;
       store->stats.prefetch_bytes += bytes;
+      if (narrow)
+        store->stats.narrow_bytes_read += bytes;
     }
   } else if (overlap && !overlap(overlap_context, &info)) {
     return abandon();

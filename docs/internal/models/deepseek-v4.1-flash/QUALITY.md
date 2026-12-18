@@ -86,7 +86,84 @@ Measured on ISTA-DASLab's `IQ1_M` build during development.
   exactly, and the head logits agree to cosine 0.9995-0.9998.
 - **Kernels.** `deepseek41flash.attention` checks the attention kernels
   against FP64 (≤ 7e-7 relative); `hc_state_pass` and `mmq_typed` check the
-  fused HC, router and `Q8_0` kernels bit for bit against their unfused forms.
+  fused HC, router and `Q8_0` kernels bit for bit against their unfused forms;
+  the router at 1, 2, 3, 4, 5, 8, 13, 16 and 32 tokens. With the preloaded
+  multi-token router, one host's greedy DSpark set (12 prompts) and its
+  sampled set (seeded, logprobs, 8K and 20K histories, 15 requests) keep the
+  previous build's hashes, as they do with prefill attention at six waves per
+  SIMD and the indexer scores at ten.
+  On the TP2 pair the three changes together keep the 12 AR and DSpark
+  replies and all 15 sampled hashes, equal to one host's, in each of two
+  servers per build.
+
+## TP2 exactness
+
+A [TP2 pair](ROCM.md#tp2-pair) is exact by construction: each rank computes
+whole output rows with the kernels and sum order one host uses, and the ranks
+copy each other's rows instead of adding partial sums, so every activation is
+bit-identical to one host's. Nothing in the pair goes through the precision
+gate. Measured December 15-16, 2026 with `UD-Q2_K_XL`, greedy:
+
+- **Decode.** The 12-prompt × 400-token greedy set gives the same output
+  hashes on the pair as on one host (first four `8f6ab7ea`, `d3d55094`,
+  `7ae3b50e`, `ba35da2a`), plain and with DSpark, on every run.
+- **Long prompts.** Prompts of 5,474 and 12,030 tokens, prefilled in 8,192-row
+  passes with overlapped gathers, then decoded: `c394482ad56b064b` and
+  `a4aa617fe4a1be01`, equal to one host's.
+- **One host.** The 128-slot routed tiles also run on one host. Against `main`,
+  alternated main / branch / main / branch with a 90 GiB expert cache, both long
+  prompts and all 12 greedy prompts gave identical hashes on every leg.
+- **Tests.** `distributed_tp_queue_gather_test` runs both ranks in one process
+  over a loopback and checks queued multi-block gathers and two started
+  gathers in flight byte for byte; `mmq_typed` checks the routed kernel at both
+  tile widths against its reference.
+
+**Sampled DSpark.** Only the rank holding the drafter has a sampled block's
+proposal distributions, so that rank verifies the block exactly as one host
+does: it drafts with the request's sampler, accepts or corrects each row
+against the target row (p/q acceptance, residual draw) and draws the token
+after the accepted prefix, consuming the same draws in the same order. It
+then sends the other rank the outcome (`ds41_tp_outcome` in
+`runtime/tp_dspark.h`: accepted rows, the next token, the draft-argmax count
+and the RNG state, 32 bytes), and that rank records the same tokens, with
+logprobs from its own identical target rows, and takes the RNG state. A
+sampled block's share (`ds41_tp_block`) also carries the RNG state after
+drafting, so a cycle that verifies no drafts draws its token on both ranks
+alike. A failure on the drafting rank travels in the outcome with its
+message; a constraint's runtime failure is raised as such on both ranks.
+Greedy blocks keep their 24-byte share and send no outcome.
+
+Measured December 16, 2026: nine
+seeded sampled requests (four prompts × temperatures 0.6-1.0 with top-p 0.95
+or top-k 40, one prompt with two more seeds, one with logprobs), two seeded
+long prompts (8,192 and 20,000 tokens, top-p 0.95) and four greedy prompts
+gave identical text, logprobs and draft counts (rounds, drafted, accepted) on
+one host and on the pair, on every run: three pair runs with the drafter on
+rank 0 and one with it on rank 1, where rank 0 adopts and serves the tokens.
+Greedy hashes equal `main` on the pair and on one host.
+
+**Prefill and link changes, December 17, 2026.** The grid checkpoints kept to
+pass ends, the routed mid gather in parts of the expert-sorted rows and the
+rank processes kept off the link's interrupt CPUs change no arithmetic: the
+ranged routed launches run the same tiles with the same products as one
+launch, and one host calls the unranged entry point. On the pair with all
+three, the 12 greedy prompts (plain and DSpark) give the one-host hashes
+`d2d57e22`, `f15c5e48`, `c01e052b`, `e86c6721`, ... `530ddcb4`, the 5,475- and
+12,024-token long prompts give `51781aeb4997adb6` and `6d1aad1e485c9362`, and
+the 15-request sampled DSpark set above gives one host's hashes (`92d23bb6`
+... `91f9e23c`) on every run. Each intermediate build gave the same long
+hashes. `mmq_typed` checks the routed kernel's full launch against its
+reference, and that the ranged, sorted launches in three parts (pair and
+single projection) equal the full launch bit for bit. One host, alternated
+with `main` (four legs of both long prompts and the 12 greedy prompts, then
+six legs of the long prompts): identical hashes on every leg.
+
+Before this, a sampled DSpark request on the pair verified greedy blocks, so
+its tokens followed the drafter's learned widths and changed from run to run
+with the same seed; and every such request failed at its end (HTTP 500, *TP
+ranks ran different model calls*): when a cycle evaluated its pending token
+before a one-token step, the runner left its position one short, which a
+greedy request's own selection on rank 1 hid. The runner now counts it.
 
 ## Chat template
 
@@ -109,6 +186,19 @@ the model wrote them. Everywhere else request text stays text.
 The formatter follows the artifact's template hash: a 1214 GGUF reads those
 markers as control tokens, and every other GGUF keeps today's tokens. On the
 real vocabulary, 1017 mode gives the same token IDs as before for all 22 cases.
+
+The pinned template hashes (`kPinnedTemplates`) are Unsloth's 1214 template,
+the 1017 template the formatter was first pinned to, and DeepSeek's own
+`chat_template.jinja` of each release (`deepseek-template-RELEASE.jinja`),
+which a GGUF converted straight from the official repository carries (#2090).
+`chat_goldens.py --template T --out encoding-RELEASE.json` renders a
+release's cases with a template through Jinja2 and a thinking prompt at every
+API reasoning effort; a template is pinned only when every prompt matches and
+every effort gets the formatter's budget. Unsloth's 1214 template and both
+official templates pass; the first 1017 template is not among the fixtures.
+Unsloth's 1017 template matches all 15 cases but fails the
+efforts (`medium` renders 62, `minimal` and `xhigh` raise), so it stays
+unpinned and renders as 1017 with a warning.
 
 ## Vision
 

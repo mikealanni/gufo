@@ -179,23 +179,38 @@ public:
     // A disk tier stores checkpoint images, which need elastic state.
     embed_options.elastic = checkpoint_images;
     char error[2048] = {};
-    if (loom_text_embed_open_ex(&embed_options, &embed_, error,
-                                sizeof(error))) {
-      if (embed_options.logits) {
-        // A package whose state cannot return rows still serves, as before.
-        std::fprintf(stderr,
-                     "loom: logits unavailable (%s); sampling stays on the "
-                     "device\n",
-                     error);
-        embed_options.logits = 0;
-        error[0] = 0;
-        if (loom_text_embed_open_ex(&embed_options, &embed_, error,
-                                    sizeof(error)))
-          throw std::runtime_error(std::string("loom: ") + error);
-      } else {
-        throw std::runtime_error(std::string("loom: ") + error);
-      }
+    const auto open = [&] {
+      error[0] = 0;
+      return loom_text_embed_open_ex(&embed_options, &embed_, error,
+                                     sizeof(error));
+    };
+    int status = open();
+    // Loom's compiler can reject a package's kernels at a small span count
+    // that a wider one compiles (Qwen4 35B-A3B at 3 or 4 sessions: TARGET/034
+    // in head_q6_k_wmma_m32). One epoch never holds more spans than rows, so
+    // more capacity only pads the per-span regions: retry once with a
+    // multiple of 8.
+    const std::uint32_t rows = embed_options.base.rows;
+    const std::uint32_t wider = (rows + 7) / 8 * 8;
+    if (status != 0 && wider > rows &&
+        std::string_view(error).find("TARGET/") != std::string_view::npos) {
+      Warn(std::string("the package's kernels do not compile for ") +
+           std::to_string(rows) + " sessions (" + error +
+           "); opening with room for " + std::to_string(wider));
+      embed_options.span_capacity = wider;
+      status = open();
     }
+    if (status != 0 && embed_options.logits) {
+      // A package whose state cannot return rows still serves, as before.
+      std::fprintf(stderr,
+                   "loom: logits unavailable (%s); sampling stays on the "
+                   "device\n",
+                   error);
+      embed_options.logits = 0;
+      status = open();
+    }
+    if (status != 0)
+      throw std::runtime_error(std::string("loom: ") + error);
     loom_text_embed_info(embed_, &info_);
     // Loom drafts with the package's drafter: speculation without one would
     // decode autoregressively, so it is refused rather than ignored.
@@ -215,11 +230,12 @@ public:
                    "drafter\n");
     loom_text_embed_logits_info(embed_, &logits_);
     chat_config_ = LoadChatConfig(path);
+    extra_stops_ = LoadExtraStops(path);
     fingerprint_ = PackageFingerprint(path, preset);
   }
   ~LoomModel() {
-    for (auto& [id, checkpoint] : checkpoints_)
-      loom_text_embed_checkpoint_release(embed_, checkpoint);
+    for (auto& [id, retained] : checkpoints_)
+      loom_text_embed_checkpoint_release(embed_, retained.checkpoint);
     loom_text_embed_close(embed_);
   }
   LoomModel(const LoomModel&) = delete;
@@ -233,6 +249,14 @@ public:
   // when it has one.
   [[nodiscard]] const std::optional<json::Value>& chat_config() const {
     return chat_config_;
+  }
+  // Tokens beside the package's stop token that end a response
+  // (llm_config.json "extra_eos_ids", as llama.cpp's end-of-generation
+  // tokens): Loom's sampler stops only at the stop token, so Gufo ends the
+  // response at these itself. Gemma 4 writes <|tool_response> after its
+  // calls, then <eos>.
+  [[nodiscard]] bool ExtraStop(std::int32_t id) const {
+    return std::ranges::find(extra_stops_, id) != extra_stops_.end();
   }
   // The logits capability of this load (enabled: rows can be read).
   [[nodiscard]] const loom_text_embed_logits_info_t& logits() const {
@@ -281,25 +305,32 @@ public:
   // Checkpoint handles named by cache payloads.
   std::uint64_t Keep(loom_text_embed_checkpoint_t* checkpoint) {
     const auto id = next_checkpoint_++;
-    checkpoints_.emplace(id, checkpoint);
+    checkpoints_.emplace(id, Retained{checkpoint, ++use_clock_});
     return id;
   }
-  loom_text_embed_checkpoint_t* Find(std::uint64_t id) const {
+  // A checkpoint a restore is about to use: it becomes the most recently
+  // used.
+  loom_text_embed_checkpoint_t* Use(std::uint64_t id) {
     const auto found = checkpoints_.find(id);
-    return found == checkpoints_.end() ? nullptr : found->second;
+    if (found == checkpoints_.end())
+      return nullptr;
+    found->second.used = ++use_clock_;
+    return found->second.checkpoint;
   }
-  // Releases the oldest retained checkpoint (its cache entry then misses);
-  // false when none is left. Used when the device pool cannot back a row.
-  bool ReleaseOldest() {
+  // Releases the least recently used retained checkpoint, captured or
+  // restored last longest ago (its cache entry then misses); false when none
+  // is left. Used when the device pool cannot back a row. A prefix every
+  // request restores, such as a shared system prompt, stays.
+  bool ReleaseLeastRecent() {
     std::lock_guard lock(mutex_);
     if (checkpoints_.empty())
       return false;
-    auto oldest = checkpoints_.begin();
+    auto least = checkpoints_.begin();
     for (auto it = checkpoints_.begin(); it != checkpoints_.end(); ++it)
-      if (it->first < oldest->first)
-        oldest = it;
-    loom_text_embed_checkpoint_release(embed_, oldest->second);
-    checkpoints_.erase(oldest);
+      if (it->second.used < least->second.used)
+        least = it;
+    loom_text_embed_checkpoint_release(embed_, least->second.checkpoint);
+    checkpoints_.erase(least);
     return true;
   }
   void Release(std::uint64_t id) {
@@ -307,7 +338,7 @@ public:
     const auto found = checkpoints_.find(id);
     if (found == checkpoints_.end())
       return;
-    loom_text_embed_checkpoint_release(embed_, found->second);
+    loom_text_embed_checkpoint_release(embed_, found->second.checkpoint);
     checkpoints_.erase(found);
   }
 
@@ -318,9 +349,16 @@ private:
   std::uint32_t draft_depth_{0};
   loom_text_embed_logits_info_t logits_{};
   std::optional<json::Value> chat_config_;
+  std::vector<std::int32_t> extra_stops_;
   mutable std::recursive_mutex mutex_;
-  std::unordered_map<std::uint64_t, loom_text_embed_checkpoint_t*> checkpoints_;
+  struct Retained {
+    loom_text_embed_checkpoint_t* checkpoint;
+    // use_clock_ when it was captured or last restored.
+    std::uint64_t used;
+  };
+  std::unordered_map<std::uint64_t, Retained> checkpoints_;
   std::uint64_t next_checkpoint_{1};
+  std::uint64_t use_clock_{0};
   std::string fingerprint_;
   mutable std::atomic<bool> failed_{false};
 
@@ -354,6 +392,29 @@ private:
     } catch (const std::exception&) {
     }
     return std::nullopt;
+  }
+
+  // llm_config.json's "extra_eos_ids"; none without the file.
+  static std::vector<std::int32_t> LoadExtraStops(const std::string& path) {
+    std::vector<std::int32_t> ids;
+    const auto manifest = ManifestPath(path);
+    if (!manifest)
+      return ids;
+    std::ifstream in(manifest->parent_path() / "llm_config.json",
+                     std::ios::binary);
+    if (!in)
+      return ids;
+    const std::string text((std::istreambuf_iterator<char>(in)), {});
+    try {
+      const auto config = json::parse(text);
+      if (const auto* extra = config.find("extra_eos_ids");
+          extra != nullptr && extra->is_array())
+        for (const auto& id : extra->items())
+          if (id.is_number())
+            ids.push_back(static_cast<std::int32_t>(id.as_size(0)));
+    } catch (const std::exception&) {
+    }
+    return ids;
   }
 
   // The card declares "llm.logits" (the package carries the readback).
@@ -431,6 +492,8 @@ public:
   // The request declares tools with tool_choice auto and no response format:
   // its grammar is lazy, free until the call marker has been written.
   bool lazy_tools{false};
+  // The rendered prompt, where a request's copy drafts come from.
+  std::vector<std::int32_t> tokens;
   // The request may call tools, and Gufo's parsers read this package's
   // native calls: they stream raw from their marker (LoomRunner::raw_calls_).
   bool stream_calls{false};

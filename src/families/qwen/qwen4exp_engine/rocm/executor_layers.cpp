@@ -1367,8 +1367,7 @@ bool Executor::DefaultLinearAttention(const DeviceLayer& l,
       half_output ? reinterpret_cast<__half*>(s_.gdn_out) : nullptr;
   // Shift successive rows off the 12 KiB pitch while retaining every half.
   // The existing F32 scratch has room for these slightly padded F16 rows.
-  // Only the shapes the padded GEMM takes (DenseF16PaddedStride): a TP=2
-  // rank's half-width projection keeps contiguous rows.
+  // Only the shapes the padded GEMM takes (DenseF16PaddedStride).
   const auto half_stride =
       half_output && !lora ? static_cast<std::uint32_t>(DenseF16PaddedStride(
                                  n_tokens, l.ssm_out.rows, l.ssm_out.cols))
@@ -1484,15 +1483,82 @@ bool Executor::DefaultAttention(
   const std::uint32_t kv_row = heads.AttentionKvDim();
   const std::uint32_t index_capacity =
       IndexerCapacity(c, options_.max_batch, max_context);
+  // A sparse decode pass runs its whole indexer in one launch (see
+  // IndexerDecodeFusedKernel); other passes take the separate launches.
+  const auto small = [](const DeviceTensor& w) {
+    return w.format_state == nullptr &&
+           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
+            w.type == GgmlType::kBF16);
+  };
+  // Rows projected beforehand (projections_ready: the MTP head's steps and
+  // catch-up, batched passes) take it too: up to eight rows, DenseBatch is
+  // Dense, whose rows the fused projection reproduces.
+  const bool fused_indexer =
+      sparse && s.index_k != nullptr && n_tokens <= kVecBatch &&
+      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
+      l.indexer_k.type == l.indexer_q.type &&
+      l.indexer_k.rows == c.indexer_head_dim &&
+      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
+      l.indexer_k.cols == l.indexer_q.cols;
+  const auto launch_indexer = [&](hipStream_t stream) {
+    return IndexerDecodeFused({.wk = l.indexer_k.data,
+                               .wq = l.indexer_q.data,
+                               .type = SmallType(l.indexer_k.type),
+                               .x = x,
+                               .k = l.indexer_k.cols,
+                               .ik = s_.ik,
+                               .iq = s_.iq,
+                               .ring = s.index_k,
+                               .q_gamma = l.indexer_q_norm.f32(),
+                               .k_gamma = l.indexer_k_norm.f32(),
+                               .blocks = s.block_k,
+                               .first_block = first_block,
+                               .start_pos = pos,
+                               .n_tokens = n_tokens,
+                               .heads = c.indexer_heads,
+                               .dim = c.indexer_head_dim,
+                               .ratio = c.compress_ratio,
+                               .rotary_dim = c.rotary_dim,
+                               .theta = c.rope_theta,
+                               .eps = c.rms_eps,
+                               .capacity = index_capacity,
+                               .pool_blocks = pool_grid,
+                               .rope = s.rope,
+                               .yarn = yarn_,
+                               .state = indexer_fused_state_},
+                              stream);
+  };
+  // The fused indexer reads only the layer input and writes only indexer
+  // state (s_.ik, s_.iq, the raw key ring and the pooled blocks), none of
+  // which the attention projections touch. It is a short latency-bound
+  // launch, so where the decode overlap pays (decode_overlap_) it runs on
+  // the side stream beside the projections, joined before the selection.
+  // Rows projected beforehand have nothing for it to overlap.
+  bool indexed = false;
+  bool indexer_side = false;
+  if (fused_indexer && decode_overlap_ && !projections_ready) {
+    if (!Check(hipEventRecord(side_start_, stream_), "indexer fork",
+               error_msg) ||
+        !Check(hipStreamWaitEvent(side_stream_, side_start_, 0),
+               "indexer fork wait", error_msg))
+      return false;
+    indexed = launch_indexer(side_stream_);
+    if (!Check(hipEventRecord(side_done_, side_stream_), "indexer join",
+               error_msg)) {
+      (void)hipStreamSynchronize(side_stream_);
+      return false;
+    }
+    indexer_side = true;
+  }
   bool prepared = false;
   if (!l.attn_qkv.empty()) {
     const bool fused_projection =
         !projections_ready && WideProjections(n_tokens) &&
         n_tokens <= options_.max_batch && DenseF16Route(l.attn_qkv, n_tokens) &&
-        l.attn_qkv.rows == (2 * heads.attn + 4) * 256 &&
+        l.attn_qkv.rows == 2 * (heads.attn + heads.attn_kv) * 256 &&
         l.attn_qkv.cols == c.hidden_size && c.MatchGeometry().has_value() &&
-        heads.attn_kv == 2 && heads.attn_dim == 256 && c.rotary_dim == 64 &&
-        !HasMixerInputLora(l);
+        (heads.attn_kv == 2 || heads.attn_kv == 1) && heads.attn_dim == 256 &&
+        c.rotary_dim == 64 && !HasMixerInputLora(l);
     if (fused_projection) {
       PrepareHalfInput(x, n_tokens, l.attn_qkv.cols);
       prepared = AttentionF16Gemm(
@@ -1500,7 +1566,7 @@ bool Executor::DefaultAttention(
           static_cast<const __half*>(s_.x_half), l.attn_q_norm.f32(),
           l.attn_k_norm.f32(), s_.q, s_.attn_gate, s.k_cache, s.v_cache,
           n_tokens, pos, c.rope_theta, c.rms_eps, heads.attn, c.hidden_size,
-          stream_, s.rope, yarn_);
+          stream_, s.rope, yarn_, heads.attn_kv);
       if (!prepared) {
         AssignError(error_msg, "fused attention projection failed");
         return false;
@@ -1563,46 +1629,14 @@ bool Executor::DefaultAttention(
     StoreKv(s_.v, s.v_cache, n_tokens, kv_row, pos, stream_);
   }
 
-  // A sparse decode pass runs its whole indexer in one launch (see
-  // IndexerDecodeFusedKernel); other passes take the separate launches.
-  const auto small = [](const DeviceTensor& w) {
-    return w.format_state == nullptr &&
-           (w.type == GgmlType::kF32 || w.type == GgmlType::kF16 ||
-            w.type == GgmlType::kBF16);
-  };
-  const bool indexed =
-      sparse && s.index_k != nullptr && !projections_ready &&
-      !MatrixRows(n_tokens) && small(l.indexer_k) && small(l.indexer_q) &&
-      l.indexer_k.type == l.indexer_q.type &&
-      l.indexer_k.rows == c.indexer_head_dim &&
-      l.indexer_q.rows == c.indexer_heads * c.indexer_head_dim &&
-      l.indexer_k.cols == l.indexer_q.cols &&
-      IndexerDecodeFused({.wk = l.indexer_k.data,
-                          .wq = l.indexer_q.data,
-                          .type = SmallType(l.indexer_k.type),
-                          .x = x,
-                          .k = l.indexer_k.cols,
-                          .ik = s_.ik,
-                          .iq = s_.iq,
-                          .ring = s.index_k,
-                          .q_gamma = l.indexer_q_norm.f32(),
-                          .k_gamma = l.indexer_k_norm.f32(),
-                          .blocks = s.block_k,
-                          .first_block = first_block,
-                          .start_pos = pos,
-                          .n_tokens = n_tokens,
-                          .heads = c.indexer_heads,
-                          .dim = c.indexer_head_dim,
-                          .ratio = c.compress_ratio,
-                          .rotary_dim = c.rotary_dim,
-                          .theta = c.rope_theta,
-                          .eps = c.rms_eps,
-                          .capacity = index_capacity,
-                          .pool_blocks = pool_grid,
-                          .rope = s.rope,
-                          .yarn = yarn_,
-                          .state = indexer_fused_state_},
-                         stream_);
+  if (fused_indexer && !indexer_side)
+    indexed = launch_indexer(stream_);
+  if (indexer_side && !Check(hipStreamWaitEvent(stream_, side_done_, 0),
+                             "indexer join wait", error_msg)) {
+    if (!capturing_)
+      (void)hipStreamSynchronize(side_stream_);
+    return false;
+  }
   // Raw keys survive only until pooling. The ring holds the initial
   // pre-budget backlog and a batch, independently for trunk and predictor.
   if (s.index_k != nullptr && !indexed) {
@@ -2085,7 +2119,8 @@ bool Executor::AllReduce(float* data, std::uint32_t rows,
     return true;
   const std::size_t bytes =
       std::size_t{rows} * config().hidden_size * sizeof(float);
-  if (!options_.all_reduce(data, bytes, stream_, error_msg)) {
+  const auto& sum = pair_sums_ ? options_.start_reduce : options_.all_reduce;
+  if (!sum(data, bytes, stream_, error_msg)) {
     if (error_msg != nullptr && error_msg->empty())
       *error_msg = "TP all-reduce failed";
     return false;

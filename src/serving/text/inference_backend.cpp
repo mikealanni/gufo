@@ -778,6 +778,7 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
           .disk_cache_bytes = DiskCacheEnabled(disk_cache_config)
                                   ? disk_cache_config.capacity_bytes
                                   : 0,
+          .decode_rows = hooks->TpDecodeRows(),
       };
       std::string control_error;
       if (!pair->control->Handshake(control_config, &control_error,
@@ -785,6 +786,8 @@ bool InferenceBackend::load(std::shared_ptr<ext::TextModelRunner> runner,
         SetError(error, "TP handshake failed: " + control_error);
         return false;
       }
+      if (const auto rows = pair->control->decode_rows(); rows != 0)
+        hooks->LimitTpDecodeRows(rows);
       new_state->control = pair->control;
       new_state->tp_requests = std::make_shared<Impl::State::TpRequests>();
       new_state->tp_max_requests =
@@ -950,8 +953,10 @@ bool InferenceBackend::load(const std::string& model_path, std::string* error,
       SetError(error, "TP=2 does not serve LoRA adapters yet");
       return false;
     }
+    // Either drafter (MTP, or a draft model such as DSpark) bounds the
+    // pair's cycles; both ranks must agree on it.
     impl_->tp_max_draft_tokens =
-        options.speculative.backend == ext::TextSpeculativeBackend::kMtp
+        options.speculative.backend != ext::TextSpeculativeBackend::kDisabled
             ? options.speculative.max_draft_tokens
             : 0;
     impl_->tp_yarn = enable_yarn;

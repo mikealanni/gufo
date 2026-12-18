@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/sampling.hpp>
 #include <gufo/ext/session_mode.hpp>
+#include <gufo/ext/text.hpp>
 #include <memory>
 #include <span>
 #include <string>
@@ -13,6 +15,10 @@
 
 #include "chat_template.hpp"
 #include "runtime/model.h"
+
+namespace gufo::hip {
+class DeviceLoraModel;
+}  // namespace gufo::hip
 
 namespace gufo::models::deepseek_v41_flash {
 
@@ -30,6 +36,8 @@ struct ModelOptions {
 
   /// Optional DSpark support model. Empty leaves speculative decoding off.
   std::string dspark_model_path;
+  /// Runs the model as one rank of a TP2 pair (ds41_engine_options::tp).
+  std::shared_ptr<gufo::distributed::TpCommunicator> tp;
 };
 
 class ContinuationAdapter;
@@ -50,6 +58,9 @@ struct SessionDsparkBatchItem {
   const ds41_dspark_sampler* sampler = nullptr;
   /// Request generation leaves EOS unconsumed; fixed-length benchmarks do not.
   bool stop_at_eos = false;
+  /// With it, an adapted target's nonfinite logits fail only this item: set to
+  /// true, with nothing emitted and the session invalid.
+  bool* nonfinite = nullptr;
 };
 
 /// GPU operations, including session creation/destruction, share scratch
@@ -116,14 +127,25 @@ public:
   /// Routes image positions with the MoE gates' image bias, for image
   /// prompts; enable it before creating sessions.
   [[nodiscard]] bool EnableImageRouting(std::string* error_msg = nullptr);
+  /// The TP2 pair's transport, or null on one GPU.
+  [[nodiscard]] const std::shared_ptr<gufo::distributed::TpCommunicator>&
+  TpCommunicator() const noexcept {
+    return options_.tp;
+  }
+  /// Reads a GGUF LoRA for the attention output, shared and routed expert
+  /// down and Engram projections, and uploads its factors. Throws for a file
+  /// this model does not take.
+  [[nodiscard]] ext::TextLoraRegistration RegisterLora(const std::string& path);
 
 private:
   Model(ds41_engine* engine, ModelOptions options);
 
   ds41_engine* engine_ = nullptr;
   ModelOptions options_;
+  std::unique_ptr<hip::DeviceLoraModel> lora_model_;
 
   friend class Session;
+  friend struct LoraTestAccess;
 };
 
 class Session final {
@@ -153,6 +175,10 @@ public:
   [[nodiscard]] int SelectNext(float temperature, std::uint64_t* rng_state,
                                int top_k = 0, float top_p = 1.0F,
                                float min_p = 0.0F) const;
+  /// The next token drawn on the device, when `sampler` selects by plain
+  /// softmax sampling without logprobs: the token its host draw would give,
+  /// from the same RNG state. -1 leaves the sampler unchanged for a host draw.
+  [[nodiscard]] int DeviceSample(sampling::SamplerState& sampler) const;
   [[nodiscard]] bool Evaluate(int token, std::string* error_msg = nullptr);
   /// True when this session has a DSpark drafter attached.
   [[nodiscard]] bool DsparkEnabled() const;
@@ -204,15 +230,26 @@ public:
   void SetCancellationCheck(CancellationCheck is_cancelled);
   void Invalidate() noexcept;
 
+  /// Selects the target's LoRA updates (null: none); the drafter keeps its
+  /// weights. Returns whether the selection changed: the evaluated state then
+  /// belongs to the old one and must be reset.
+  [[nodiscard]] bool InstallLora(
+      std::shared_ptr<const ext::TextLoraSelection> selection);
+  [[nodiscard]] bool Adapted() const;
+  /// Whether the last evaluation failed on an adapted target's nonfinite
+  /// logits.
+  [[nodiscard]] bool NonfiniteLogits() const;
+
   [[nodiscard]] int Position() const;
   [[nodiscard]] int ContextSize() const;
   [[nodiscard]] std::uint32_t PrefillCapacity() const;
-  /// Wide prefill rows (ds41_decoder_map_wide): the bytes a map takes (0:
-  /// none), whether a prompt with `remaining` uncached tokens runs wider
-  /// passes once they are mapped, and mapping and releasing them.
-  [[nodiscard]] std::uint64_t WideScratchBytes() const;
+  /// Wide prefill rows (ds41_decoder_map_wide): the bytes a map for a
+  /// prompt of `remaining` uncached tokens takes (0: none), whether such a
+  /// prompt runs wider passes once they are mapped, and mapping and
+  /// releasing them.
+  [[nodiscard]] std::uint64_t WideScratchBytes(std::uint64_t remaining) const;
   [[nodiscard]] bool WantsWidePrefill(std::uint64_t remaining) const;
-  [[nodiscard]] bool MapWideScratch();
+  [[nodiscard]] bool MapWideScratch(std::uint64_t remaining);
   void ReleaseWideScratch();
   [[nodiscard]] std::uint64_t PayloadBytes() const;
 
@@ -225,6 +262,7 @@ private:
 
   friend class Model;
   friend class ContinuationAdapter;
+  friend struct LoraTestAccess;
 };
 
 class SessionSnapshot final {

@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdlib>
+#include <gufo/ext/experimental/device_lora.hpp>
+#include <gufo/ext/experimental/text_lora.hpp>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 #include "runtime/model_data_internal.h"
+#include "runtime/native_internal.h"
 
 namespace gufo::models::deepseek_v41_flash {
 namespace {
@@ -32,7 +35,9 @@ std::vector<int> TakeTokens(ds41_tokens* tokens) {
 }  // namespace
 
 Model::Model(ds41_engine* engine, ModelOptions options)
-    : engine_(engine), options_(std::move(options)) {}
+    : engine_(engine),
+      options_(std::move(options)),
+      lora_model_(std::make_unique<hip::DeviceLoraModel>()) {}
 
 Model::~Model() {
   if (engine_ != nullptr) {
@@ -71,6 +76,7 @@ std::shared_ptr<Model> Model::Load(const std::string& model_path,
   engine_options.prefill_batch = options.prefill_batch;
   engine_options.stream_experts = options.stream_experts;
   engine_options.expert_cache_bytes = options.expert_cache_bytes;
+  engine_options.tp = options.tp;
   engine_options.dspark_model_path = options.dspark_model_path.empty()
                                          ? nullptr
                                          : options.dspark_model_path.c_str();
@@ -178,6 +184,7 @@ bool Model::DsparkStepBatch(std::span<const SessionDsparkBatchItem> items,
         .n_emitted = &produced[index],
         .sampler = item.sampler,
         .stop_at_eos = item.stop_at_eos,
+        .nonfinite = item.nonfinite,
     };
   }
 
@@ -302,6 +309,9 @@ bool Model::HasDspark() const {
 }
 
 std::uint32_t Model::PrefillBatch() const noexcept {
+  // A TP2 rank runs the widest passes (its decoder's capacity).
+  if (options_.tp != nullptr)
+    return DS41_TP_PREFILL_BATCH;
   return options_.prefill_batch != 0 ? options_.prefill_batch
                                      : DS41_DEFAULT_PREFILL_BATCH;
 }
@@ -328,6 +338,35 @@ bool Model::EnableImageRouting(std::string* error_msg) {
     return false;
   }
   return true;
+}
+
+ext::TextLoraRegistration Model::RegisterLora(const std::string& path) {
+  // Serving refuses TP2 adapters too; a rank holds slices of these
+  // projections and its FFN down paths skip the updates.
+  if (options_.tp)
+    throw std::invalid_argument(path +
+                                ": text LoRA is not supported under TP2");
+  const ds41_weights& weights = *engine_->weights;
+  std::vector<lora::TextSite> sites;
+  for (std::uint32_t il = 0; il < DS41_N_LAYER; ++il) {
+    const ds41_layer_weights& layer = weights.layer[il];
+    const auto declare = [&](ds41_lora_site site, const ds41_tensor* w,
+                             std::uint64_t experts) {
+      if (w == nullptr)
+        return;
+      sites.push_back(
+          {std::string(w->name.ptr, w->name.len),
+           il * DS41_N_LORA_SITES + static_cast<std::uint32_t>(site),
+           experts > 1 ? lora::TextLayout::ExpertStack
+                       : lora::TextLayout::Dense,
+           w->dim[0], w->dim[1], experts});
+    };
+    declare(DS41_LORA_ATTN_OUTPUT_B, layer.attn_output_b, 1);
+    declare(DS41_LORA_FFN_DOWN_SHEXP, layer.ffn_down_shexp, 1);
+    declare(DS41_LORA_FFN_DOWN_EXPS, layer.ffn_down_exps, weights.n_expert);
+    declare(DS41_LORA_ENGRAM_KV, layer.engram_kv, 1);
+  }
+  return hip::RegisterDeviceLora(*lora_model_, path, "deepseek41", sites);
 }
 
 Session::Session(std::shared_ptr<Model> model, ds41_session* session)
@@ -388,6 +427,20 @@ void Session::Invalidate() noexcept {
   ds41_session_invalidate(session_);
 }
 
+bool Session::InstallLora(
+    std::shared_ptr<const ext::TextLoraSelection> selection) {
+  return ds41_decoder_install_lora(ds41_session_decoder(session_),
+                                   *model_->lora_model_, std::move(selection));
+}
+
+bool Session::Adapted() const {
+  return ds41_decoder_lora(ds41_session_decoder(session_)) != nullptr;
+}
+
+bool Session::NonfiniteLogits() const {
+  return ds41_decoder_lora_nonfinite(ds41_session_decoder(session_));
+}
+
 int Session::SelectNext(float temperature, std::uint64_t* rng_state, int top_k,
                         float top_p, float min_p) const {
   if (temperature <= 0.0F) {
@@ -398,6 +451,27 @@ int Session::SelectNext(float temperature, std::uint64_t* rng_state, int top_k,
   }
   return ds41_session_sample(session_, temperature, top_k, top_p, min_p,
                              rng_state);
+}
+
+int Session::DeviceSample(sampling::SamplerState& sampler) const {
+  const auto& config = sampler.config();
+  if (!(config.temperature > 0.F) || config.top_k != 0 || config.top_p != 1.F ||
+      config.min_p > 0.F || config.logprobs || config.penalties_enabled() ||
+      sampler.SaveDrawState().pending || sampler.NeedsConstraintMask())
+    return -1;
+  const std::uint64_t start = sampler.rng_state();
+  const double u = sampler.Uniform();
+  const std::uint64_t one = sampler.rng_state();
+  const double u2 = sampler.Uniform();
+  int token = -1, uniforms = 0;
+  if (ds41_session_device_sample(session_, config.temperature, u, u2, &token,
+                                 &uniforms) != 0) {
+    sampler.SetRngState(start);
+    return -1;
+  }
+  if (uniforms == 1)
+    sampler.SetRngState(one);
+  return token;
 }
 
 bool Session::Evaluate(int token, std::string* error_msg) {
@@ -550,8 +624,8 @@ std::uint32_t Session::PrefillCapacity() const {
   return ds41_session_prefill_capacity(session_);
 }
 
-std::uint64_t Session::WideScratchBytes() const {
-  return ds41_decoder_wide_bytes(ds41_session_decoder(session_));
+std::uint64_t Session::WideScratchBytes(std::uint64_t remaining) const {
+  return ds41_decoder_wide_bytes(ds41_session_decoder(session_), remaining);
 }
 
 bool Session::WantsWidePrefill(std::uint64_t remaining) const {
@@ -560,8 +634,8 @@ bool Session::WantsWidePrefill(std::uint64_t remaining) const {
          ds41_decoder_batch_capacity(decoder);
 }
 
-bool Session::MapWideScratch() {
-  return ds41_decoder_map_wide(ds41_session_decoder(session_)) == 0;
+bool Session::MapWideScratch(std::uint64_t remaining) {
+  return ds41_decoder_map_wide(ds41_session_decoder(session_), remaining) == 0;
 }
 
 void Session::ReleaseWideScratch() {

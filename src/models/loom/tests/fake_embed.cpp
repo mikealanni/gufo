@@ -75,8 +75,12 @@ int Fail(loom_text_embed_t* e, const char* text) {
 }
 std::string Render(const std::string& body) {
   const auto& st = fake::state();
+  if (body.find("Q7shared9") != std::string::npos)
+    return "BODY:" + body;  // every message shapes the rendering
   if (body.find("Q7reasoning9") != std::string::npos)
     return "<|a|>Q7reasoning9" + st.reasoning_close + "Q7answer9";
+  if (body.find("Q7copy9") != std::string::npos)
+    return "<doc>" + st.copy_text + "</doc>";
   if (body.find("qprobe") != std::string::npos)
     return "<tools>qprobe</tools>" + st.tool_call_text;
   return "PROMPT:" + body.substr(0, 8);
@@ -85,9 +89,19 @@ std::string Render(const std::string& body) {
 
 extern "C" {
 int loom_text_embed_open_ex(const loom_text_embed_options_ex_t* o,
-                            loom_text_embed_t** out, char*, size_t) {
+                            loom_text_embed_t** out, char* error,
+                            size_t error_size) {
+  const std::uint32_t rows = o->base.rows ? o->base.rows : 4;
+  const std::uint32_t spans = std::max(rows, o->span_capacity);
+  fake::state().opened_spans = spans;
+  if (spans < fake::state().reject_spans_below) {
+    std::snprintf(error, error_size,
+                  "compilation.c:70: INVALID_ARGUMENT; head.loom:1:1: "
+                  "TARGET/034: target rejected 'cfg.cond_br'");
+    return 2;
+  }
   auto* e = new loom_text_embed_t;
-  e->rows.resize(o->base.rows ? o->base.rows : 4);
+  e->rows.resize(rows);
   e->logits = o->logits != 0 && fake::state().declares_logits;
   *out = e;
   return 0;
@@ -161,7 +175,7 @@ int loom_text_embed_row_prefill_request(loom_text_embed_t*, uint32_t,
 int loom_text_embed_output_feed(loom_text_embed_request_t* r, const char* text,
                                 size_t n, int final, char* out, size_t capacity,
                                 size_t* out_size) {
-  static constexpr std::string_view kMarker = "<tool_call>";
+  const std::string_view kMarker = fake::state().call_marker;
   if (!fake::state().withhold_calls) {
     *out_size = std::min(n, capacity);
     std::memcpy(out, text, *out_size);
@@ -362,22 +376,43 @@ int loom_text_embed_decode_batch_tokens(loom_text_embed_t* e,
 // A drafter that never gets a draft accepted: each row consumes its pending
 // token and emits only the next selection, as one recorded epoch.
 int loom_text_embed_verify_batch(loom_text_embed_t* e, const uint32_t* rows,
-                                 size_t count, const uint32_t*, int32_t* tokens,
-                                 uint32_t* counts, uint32_t* consumed) {
+                                 size_t count, const uint32_t* limits,
+                                 int32_t* tokens, uint32_t* counts,
+                                 uint32_t* consumed) {
+  return loom_text_embed_verify_batch_drafts(e, rows, count, limits, nullptr,
+                                             nullptr, tokens, counts, consumed);
+}
+// The fake drafter proposes nothing the model keeps; copied proposals are
+// verified greedily against the scripted model, as on device.
+int loom_text_embed_verify_batch_drafts(
+    loom_text_embed_t* e, const uint32_t* rows, size_t count,
+    const uint32_t* limits, const int32_t* drafts, const uint32_t* draft_counts,
+    int32_t* tokens, uint32_t* counts, uint32_t* consumed) {
   if (fake::state().draft_depth == 0)
     return Fail(e, "no drafting");
   fake::Epoch epoch;
   for (size_t i = 0; i < count; ++i) {
     auto& r = e->rows[rows[i]];
-    const int token = r.pending;
-    r.position += 1;
-    Select(e, rows[i], token);
-    tokens[16 * i] = r.pending;
-    counts[i] = 1;
-    consumed[i] = 1;
-    epoch.rows.push_back(rows[i]);
-    epoch.tokens.push_back(token);
-    epoch.exported.push_back(r.valid);
+    const uint32_t proposed =
+        draft_counts && limits[i]
+            ? std::min(
+                  {draft_counts[i], fake::state().draft_depth, limits[i] - 1})
+            : 0;
+    uint32_t n = 0;
+    for (;;) {
+      const int token = r.pending;
+      r.position += 1;
+      Select(e, rows[i], token);
+      epoch.rows.push_back(rows[i]);
+      epoch.tokens.push_back(token);
+      epoch.exported.push_back(r.valid);
+      tokens[16 * i + n] = r.pending;
+      ++n;
+      if (n > proposed || r.pending != drafts[16 * i + n - 1])
+        break;
+    }
+    counts[i] = n;
+    consumed[i] = n;
   }
   fake::state().epochs.push_back(epoch);
   return 0;
@@ -421,7 +456,9 @@ int loom_text_embed_row_restore(loom_text_embed_t*, uint32_t,
   return 1;
 }
 void loom_text_embed_checkpoint_release(loom_text_embed_t*,
-                                        loom_text_embed_checkpoint_t*) {}
+                                        loom_text_embed_checkpoint_t* c) {
+  fake::state().released.push_back(c);
+}
 void loom_text_embed_image_layout(loom_text_embed_t*,
                                   loom_text_embed_image_layout_t* l) {
   std::memset(l, 0, sizeof(*l));
