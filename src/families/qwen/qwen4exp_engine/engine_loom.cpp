@@ -408,7 +408,7 @@ bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const std::size_t prefix =
       loom_whole ? prompt.size()
-                 : prompt.size() - (MtpEnabled() ? kLoomDraftTail : 1);
+                 : prompt.size() - kLoomDraftTail;
   const std::size_t resident =
       LoomSidecar::Get().ResidentPrefix(prompt.first(prefix));
   return resident != 0 && prefix >= resident + kLoomContinueTail;
@@ -475,9 +475,7 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
                           std::size_t& common, bool* loom_tail) {
   *loom_tail = false;
   constexpr std::size_t kLoomDraftTail = 64;
-  constexpr std::size_t kLoomPlainTail = 1;
-  const std::size_t kLoomMinTail =
-      MtpEnabled() ? kLoomDraftTail : kLoomPlainTail;
+  const std::size_t kLoomMinTail = kLoomDraftTail;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const bool loom_continue = common > 0 && LoomContinues(prompt);
   constexpr std::size_t kLoomColdPrompt = 1500;
