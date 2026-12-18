@@ -229,8 +229,7 @@ std::shared_ptr<Model> Model::Load(
     if (!partition)
       return nullptr;
   }
-  SetLoomDraft(!options.mtp_model_path.empty() ||
-               !options.dflash_model_path.empty());
+  SetLoomDraft(!options.mtp_model_path.empty());
   if (LoomShareEnabled()) {
     WarmLoomSidecar();
     ShareLoomWeights();
