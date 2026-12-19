@@ -183,8 +183,9 @@ struct Binder {
     const std::string p = "blk." + std::to_string(il) + ".";
     const std::uint64_t hidden = c.hidden_size;
     const std::uint64_t hc_dim = c.HcDim();
-    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ5_K, GgmlType::kQ6_K,
-                        GgmlType::kBF16, GgmlType::kF16,  GgmlType::kF32};
+    const auto dense = {GgmlType::kQ8_0, GgmlType::kQ4_K, GgmlType::kQ5_K,
+                        GgmlType::kQ6_K, GgmlType::kBF16, GgmlType::kF16,
+                        GgmlType::kF32};
     // BF16 routed experts (UD-Q8_K_XL ships them in its MTP block) are
     // re-encoded as Q8_0 at upload, in any layer.
     const auto experts = {GgmlType::kQ4_K, GgmlType::kQ5_K, GgmlType::kQ6_K,

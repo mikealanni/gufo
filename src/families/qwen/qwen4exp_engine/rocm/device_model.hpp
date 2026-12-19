@@ -67,6 +67,10 @@ struct DeviceTensor {
   /// `data` is Loom's 4-row-grouped Q8_0 layout, bound from its weight image;
   /// readers rewrite it to GGUF rows first (Executor::Untiled).
   bool tiled4{false};
+  /// The projection's GGUF Q6_K rows, kept beside the Q8_0 re-encoding in
+  /// `data` for one to eight token rows (Executor::Dense); null otherwise.
+  const void* raw_q6k{nullptr};
+  const void* raw_q4k{nullptr};
 
   [[nodiscard]] bool empty() const noexcept { return data == nullptr; }
   [[nodiscard]] const float* f32() const noexcept {

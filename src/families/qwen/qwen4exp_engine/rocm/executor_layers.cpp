@@ -21,6 +21,18 @@ bool Executor::Dense(const DeviceTensor& w, const Q8Input& q, float* out,
       AssignError(error_msg, "quantized input width mismatch");
       return false;
     }
+    if (w.raw_q6k != nullptr && q.n <= kVecBatch &&
+        qwen4exp_mmq_q6_K_dense_vec_preq(
+            w.raw_q6k, q.data, out, static_cast<int>(w.rows),
+            static_cast<int>(q.n), static_cast<int>(w.cols), stream_) == 0) {
+      return true;
+    }
+    if (w.raw_q4k != nullptr && q.n <= kVecBatch &&
+        qwen4exp_mmq_q4_K_dense_vec_preq(
+            w.raw_q4k, q.data, out, static_cast<int>(w.rows),
+            static_cast<int>(q.n), static_cast<int>(w.cols), stream_) == 0) {
+      return true;
+    }
     if (qwen4exp_mmq_q8_0_dense_vec_preq(
             w.data, nullptr, q.data, out, static_cast<int>(w.rows),
             static_cast<int>(q.n), static_cast<int>(w.cols), stream_) != 0) {
@@ -2274,6 +2286,10 @@ bool Executor::DefaultMoeFfn(const DeviceLayer& l,
   return MoeExperts(l, x, out, n_tokens, error_msg) && JoinSide(error_msg);
 }
 
+namespace {
+constexpr std::size_t kQ6KBlockBytes = 210;
+}  // namespace
+
 namespace executor_detail {
 
 /// Bytes of a weight in its stored layout (0 for an unhandled type).
@@ -2305,13 +2321,20 @@ void Executor::Prefetch(std::uint32_t n_tokens, const DeviceTensor* a,
       continue;
     // Decode widths read a projection's 12.25-bit copy (SmallGemmC12).
     const bool c12 = w->c12 != nullptr;
+    const bool q6k = w->raw_q6k != nullptr;
+    const bool q4k = w->raw_q4k != nullptr;
     const std::size_t total =
-        c12 ? std::size_t{w->rows} * w->cols / 32 * kC12BlockBytes
-            : WeightBytes(*w);
+        c12   ? std::size_t{w->rows} * w->cols / 32 * kC12BlockBytes
+        : q6k ? std::size_t{w->rows} * w->cols / 256 * kQ6KBlockBytes
+        : q4k ? std::size_t{w->rows} * w->cols / 256 * 144
+              : WeightBytes(*w);
     bytes = std::min(bytes, total) / 16 * 16;
     if (bytes == 0)
       continue;
-    ranges.data[ranges.count] = c12 ? w->c12 : w->data;
+    ranges.data[ranges.count] = c12   ? w->c12
+                                : q6k ? w->raw_q6k
+                                : q4k ? w->raw_q4k
+                                      : w->data;
     ranges.bytes[ranges.count++] = bytes;
   }
   if (ranges.count == 0)
@@ -2333,13 +2356,20 @@ void Executor::PrefetchStep() const {
     if (w == nullptr || w->empty() || ranges.count == PrefetchRanges::kMax)
       return;
     const bool c12 = w->c12 != nullptr;
+    const bool q6k = w->raw_q6k != nullptr;
+    const bool q4k = w->raw_q4k != nullptr;
     const std::size_t total =
-        c12 ? std::size_t{w->rows} * w->cols / 32 * kC12BlockBytes
-            : WeightBytes(*w);
+        c12   ? std::size_t{w->rows} * w->cols / 32 * kC12BlockBytes
+        : q6k ? std::size_t{w->rows} * w->cols / 256 * kQ6KBlockBytes
+        : q4k ? std::size_t{w->rows} * w->cols / 256 * 144
+              : WeightBytes(*w);
     bytes = std::min(bytes, total) / 16 * 16;
     if (bytes == 0)
       return;
-    ranges.data[ranges.count] = c12 ? w->c12 : w->data;
+    ranges.data[ranges.count] = c12   ? w->c12
+                                : q6k ? w->raw_q6k
+                                : q4k ? w->raw_q4k
+                                      : w->data;
     ranges.bytes[ranges.count++] = bytes;
   };
   add(&l.hc_attn.down, kStepPrefetchMixerBytes);

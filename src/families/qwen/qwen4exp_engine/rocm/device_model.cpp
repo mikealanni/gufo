@@ -283,6 +283,20 @@ struct Uploader {
       }
       return CopyAsQ8_0(t, /*bf16=*/true);
     }
+    if (t.type == core::GgmlType::kQ6_K && t.experts == 1 &&
+        t.cols % 256 == 0 && std::getenv("GUFO_NO_Q6K_MIXERS") == nullptr) {
+      const DeviceTensor raw = Copy(t);
+      DeviceTensor d = CopyAsQ8_0(t);
+      d.raw_q6k = raw.data;
+      return d;
+    }
+    if (t.type == core::GgmlType::kQ4_K && t.experts == 1 &&
+        t.cols % 256 == 0) {
+      const DeviceTensor raw = Copy(t);
+      DeviceTensor d = CopyAsQ8_0(t);
+      d.raw_q4k = raw.data;
+      return d;
+    }
     if ((t.type == core::GgmlType::kQ6_K || t.type == core::GgmlType::kQ5_K) &&
         t.experts == 1)
       return CopyAsQ8_0(t);
@@ -711,6 +725,8 @@ struct Uploader {
         }
         if (t.type == core::GgmlType::kQ5_K) {
           quant::DequantizeQ5_K(in, values.data(), t.cols);
+        } else if (t.type == core::GgmlType::kQ4_K) {
+          quant::DequantizeQ4_K(in, values.data(), t.cols);
         } else if (t.type == core::GgmlType::kBF16) {
           WidenBF16(reinterpret_cast<const std::uint16_t*>(in), values.data(),
                     t.cols);
@@ -760,7 +776,7 @@ struct Uploader {
       return {};
     }
     if (t.type != core::GgmlType::kIQ4_NL && t.type != core::GgmlType::kQ6_K &&
-        t.type != core::GgmlType::kQ5_K &&
+        t.type != core::GgmlType::kQ5_K && t.type != core::GgmlType::kQ4_K &&
         !(bf16 && t.type == core::GgmlType::kBF16 && t.cols % 32 == 0)) {
       return Copy(t);
     }
@@ -1051,6 +1067,7 @@ struct Uploader {
         }
       }
     }
+    void* raw_stack = nullptr;
     std::size_t rows = 0;
     std::size_t size = 0;
     const core::GgmlType type = (*parts.begin())->type;
@@ -1087,7 +1104,31 @@ struct Uploader {
       allocations.push_back(ptr);
       bytes += size + kTailMargin;
       std::size_t offset = 0;
+      std::size_t raw_offset = 0;
+      if (type == core::GgmlType::kQ6_K &&
+          std::getenv("GUFO_NO_Q6K_MIXERS") == nullptr) {
+        std::size_t raw_size = 0;
+        bool whole = true;
+        for (const TensorRef* t : parts) {
+          raw_size += t->SizeBytes();
+          whole = whole && t->cols % 256 == 0;
+        }
+        if (whole &&
+            Allocate(&raw_stack, raw_size + kTailMargin) == hipSuccess) {
+          allocations.push_back(raw_stack);
+          bytes += raw_size + kTailMargin;
+        } else {
+          raw_stack = nullptr;
+        }
+      }
       for (const TensorRef* t : parts) {
+        if (raw_stack != nullptr &&
+            !Source(*t, t->SizeBytes(),
+                    static_cast<std::uint8_t*>(raw_stack) + raw_offset)) {
+          Fail("upload failed for " + std::string(t->name));
+          return d;
+        }
+        raw_offset += t->SizeBytes();
         if (k_stack) {
           std::vector<std::uint8_t> host(t->rows * (t->cols / 32) * 34);
           EncodeRowsAsQ8(*t, host.data());
@@ -1123,9 +1164,12 @@ struct Uploader {
         offset += t->SizeBytes();
       }
     }
-    return FinishStack(ptr, size, type,
-                       (type == core::GgmlType::kQ8_0 && !expand_q8) || k_stack,
-                       (*parts.begin())->cols, rows);
+    DeviceTensor stacked =
+        FinishStack(ptr, size, type,
+                    (type == core::GgmlType::kQ8_0 && !expand_q8) || k_stack,
+                    (*parts.begin())->cols, rows);
+    stacked.raw_q6k = raw_stack;
+    return stacked;
   }
 
   /// The tail of a stack whose `rows` rows of `cols` were copied to `ptr`

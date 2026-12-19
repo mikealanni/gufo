@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+import argparse
+import multiprocessing as mp
+import os
+import struct
+import time
+
+import gguf
+import numpy as np
+
+Q4_K_TYPE = 12
+Q8_0_TYPE = 8
+ALIGN = 32
+TRUNK_NAMES = ("attn_qkv_gate", "ssm_out", "attn_q.", "attn_output", "attn_k.", "attn_v.")
+COPY_CHUNK = 1 << 28
+Q4_K_BLOCK_BYTES = 144
+Q8_0_BLOCK_BYTES = 34
+QK_K = 256
+SUB_BLOCKS = 8
+SUB_WIDTH = 32
+SCALE_LEVELS = 63.0
+CODE_LEVELS = 15
+SEARCH_STEPS = 20
+SEARCH_MIN = -1.0
+SEARCH_DELTA = 0.1
+ENCODE_ROWS = 1024
+POOL_SIZE = 28
+
+
+def search_sub_blocks(sb, w):
+    mn = np.minimum(sb.min(-1), 0.0)
+    mx = sb.max(-1)
+    span = mx - mn
+    flat = span <= 0
+    span_safe = np.where(flat, 1.0, span)
+    sum_w = w.sum(-1)
+    sum_x = (w * sb).sum(-1)
+
+    def evaluate(iscale):
+        codes = np.clip(np.rint(iscale[:, None] * (sb - mn[:, None])), 0, CODE_LEVELS)
+        sl = (w * codes).sum(-1)
+        sl2 = (w * codes * codes).sum(-1)
+        sxl = (w * codes * sb).sum(-1)
+        det = sum_w * sl2 - sl * sl
+        ok = det > 0
+        det_safe = np.where(ok, det, 1.0)
+        scale = np.where(ok, (sum_w * sxl - sum_x * sl) / det_safe, 0.0)
+        offset = np.where(ok, (sl2 * sum_x - sl * sxl) / det_safe, 0.0)
+        positive = offset > 0
+        scale = np.where(positive, sxl / np.where(sl2 > 0, sl2, 1.0), scale)
+        offset = np.where(positive, 0.0, offset)
+        err = (w * (scale[:, None] * codes + offset[:, None] - sb) ** 2).sum(-1)
+        return scale, offset, err, ok
+
+    iscale0 = CODE_LEVELS / span_safe
+    codes0 = np.clip(np.rint(iscale0[:, None] * (sb - mn[:, None])), 0, CODE_LEVELS)
+    best_scale = 1.0 / iscale0
+    best_offset = mn.copy()
+    best_err = (w * (best_scale[:, None] * codes0 + mn[:, None] - sb) ** 2).sum(-1)
+    for k in range(SEARCH_STEPS + 1):
+        iscale = (SEARCH_MIN + SEARCH_DELTA * k + CODE_LEVELS) / span_safe
+        scale, offset, err, ok = evaluate(iscale)
+        better = ok & (err < best_err)
+        best_err = np.where(better, err, best_err)
+        best_scale = np.where(better, scale, best_scale)
+        best_offset = np.where(better, offset, best_offset)
+    best_scale = np.where(flat, 0.0, best_scale)
+    best_offset = np.where(flat, mn, best_offset)
+    return best_scale, -best_offset
+
+
+def quantize_q4_k(x):
+    nb = x.shape[0]
+    sb = x.reshape(nb, SUB_BLOCKS, SUB_WIDTH)
+    rms = np.sqrt((x * x).mean(-1))
+    w = (rms[:, None, None] + np.abs(sb)).reshape(nb * SUB_BLOCKS, SUB_WIDTH).astype(np.float64)
+    scale, minimum = search_sub_blocks(sb.reshape(nb * SUB_BLOCKS, SUB_WIDTH).astype(np.float64), w)
+    scale = scale.reshape(nb, SUB_BLOCKS)
+    minimum = minimum.reshape(nb, SUB_BLOCKS)
+    d16 = (scale.max(-1) / SCALE_LEVELS).astype(np.float16)
+    dmin16 = (minimum.max(-1) / SCALE_LEVELS).astype(np.float16)
+    d = d16.astype(np.float32)
+    dmin = dmin16.astype(np.float32)
+    inv_d = np.where(d != 0, 1.0 / np.where(d == 0, 1, d), 0.0)
+    inv_dmin = np.where(dmin != 0, 1.0 / np.where(dmin == 0, 1, dmin), 0.0)
+    sc = np.clip(np.rint(scale * inv_d[:, None]), 0, 63).astype(np.int32)
+    mm = np.clip(np.rint(minimum * inv_dmin[:, None]), 0, 63).astype(np.int32)
+    step = d[:, None] * sc
+    shift = dmin[:, None] * mm
+    inv_step = np.where(step != 0, 1.0 / np.where(step == 0, 1, step), 0.0)
+    codes = np.clip(np.rint((sb + shift[..., None]) * inv_step[..., None]), 0, CODE_LEVELS).astype(np.uint8)
+    scales = np.zeros((nb, 12), np.uint8)
+    for j in range(SUB_BLOCKS):
+        if j < 4:
+            scales[:, j] = sc[:, j]
+            scales[:, j + 4] = mm[:, j]
+        else:
+            scales[:, j + 4] = (sc[:, j] & 15) | ((mm[:, j] & 15) << 4)
+            scales[:, j - 4] |= ((sc[:, j] >> 4) << 6).astype(np.uint8)
+            scales[:, j] |= ((mm[:, j] >> 4) << 6).astype(np.uint8)
+    qs = np.empty((nb, 4, SUB_WIDTH), np.uint8)
+    for k in range(4):
+        qs[:, k] = codes[:, 2 * k] | (codes[:, 2 * k + 1] << 4)
+    out = np.empty((nb, Q4_K_BLOCK_BYTES), np.uint8)
+    out[:, 0:2] = d16.reshape(nb, 1).view(np.uint8)
+    out[:, 2:4] = dmin16.reshape(nb, 1).view(np.uint8)
+    out[:, 4:16] = scales
+    out[:, 16:] = qs.reshape(nb, 128)
+    return out
+
+
+def dequantize_q8_0(buf, rows, cols):
+    blocks = buf.reshape(rows, cols // SUB_WIDTH, Q8_0_BLOCK_BYTES)
+    d = blocks[..., :2].copy().view(np.float16).astype(np.float32)
+    return (blocks[..., 2:].view(np.int8).astype(np.float32) * d).reshape(rows, cols)
+
+
+def write_at(path, offset, data):
+    fd = os.open(path, os.O_WRONLY)
+    os.pwrite(fd, data.tobytes(), offset)
+    os.close(fd)
+
+
+def run_task(task):
+    kind, src, out, src_offset, size_or_rows, cols, dst = task
+    if kind == "requant":
+        fd = os.open(src, os.O_RDONLY)
+        raw = np.frombuffer(os.pread(fd, size_or_rows * cols // SUB_WIDTH * Q8_0_BLOCK_BYTES, src_offset), np.uint8)
+        os.close(fd)
+        x = dequantize_q8_0(raw, size_or_rows, cols).reshape(-1, QK_K)
+        packed = np.concatenate([quantize_q4_k(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
+        write_at(out, dst, packed)
+        return 1
+    fi = os.open(src, os.O_RDONLY)
+    fo = os.open(out, os.O_WRONLY)
+    pos = 0
+    while pos < size_or_rows:
+        n = min(COPY_CHUNK, size_or_rows - pos)
+        os.pwrite(fo, os.pread(fi, n, src_offset + pos), dst + pos)
+        pos += n
+    os.close(fi)
+    os.close(fo)
+    return 1
+
+
+def is_trunk(tensor, shape):
+    return (
+        int(tensor.tensor_type) == Q8_0_TYPE
+        and len(shape) == 2
+        and shape[0] % QK_K == 0
+        and any(name in tensor.name for name in TRUNK_NAMES)
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Re-encode the Q8_0 attention, GDN and output projections of a Qwen4-35B-A3B shard as Q4_K."
+    )
+    parser.add_argument("--shard1", required=True)
+    parser.add_argument("--out-dir", required=True)
+    args = parser.parse_args()
+    src1 = args.shard1
+    src2 = os.path.realpath(src1.replace("00001-of-00002", "00002-of-00002"))
+    os.makedirs(args.out_dir, exist_ok=True)
+    out1 = os.path.join(args.out_dir, os.path.basename(src1))
+    out2 = os.path.join(args.out_dir, os.path.basename(src2) if os.path.islink(src2) else os.path.basename(src1).replace("00001-of-00002", "00002-of-00002"))
+    reader = gguf.GGUFReader(src1)
+    kv_end = reader.tensors[0].field.offset
+    infos = []
+    tasks = []
+    offset = 0
+    for t in reader.tensors:
+        shape = [int(x) for x in t.shape]
+        trunk = is_trunk(t, shape)
+        size = int(np.prod(shape)) // QK_K * Q4_K_BLOCK_BYTES if trunk else int(t.n_bytes)
+        offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+        infos.append((t.name, shape, Q4_K_TYPE if trunk else int(t.tensor_type), offset))
+        if trunk:
+            tasks.append(["requant", src1, out1, int(t.data_offset), shape[1], shape[0], offset])
+        else:
+            tasks.append(["copy", src1, out1, int(t.data_offset), size, 0, offset])
+        offset += size
+    total = (offset + ALIGN - 1) // ALIGN * ALIGN
+    header = open(src1, "rb").read(kv_end)
+    table = bytearray()
+    for name, shape, typ, off in infos:
+        nb = name.encode()
+        table += struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(shape))
+        table += b"".join(struct.pack("<Q", s) for s in shape)
+        table += struct.pack("<I", typ) + struct.pack("<Q", off)
+    head = header + bytes(table)
+    data_start = (len(head) + ALIGN - 1) // ALIGN * ALIGN
+    for t in tasks:
+        t[6] += data_start
+    with open(out1, "wb") as f:
+        f.write(head)
+        f.truncate(data_start + total)
+    if os.path.lexists(out2):
+        os.remove(out2)
+    os.symlink(src2, out2)
+    start = time.time()
+    with mp.Pool(POOL_SIZE) as pool:
+        for _ in pool.imap_unordered(run_task, [tuple(t) for t in tasks], chunksize=1):
+            pass
+    print(f"wrote {out1} in {time.time() - start:.0f}s")
+
+
+if __name__ == "__main__":
+    main()
