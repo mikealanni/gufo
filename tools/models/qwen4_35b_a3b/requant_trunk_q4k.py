@@ -143,12 +143,12 @@ def run_task(task):
     return 1
 
 
-def is_trunk(tensor, shape):
+def is_trunk(tensor, shape, names=TRUNK_NAMES):
     return (
         int(tensor.tensor_type) == Q8_0_TYPE
         and len(shape) == 2
         and shape[0] % QK_K == 0
-        and any(name in tensor.name for name in TRUNK_NAMES)
+        and any(name in tensor.name for name in names)
     )
 
 
@@ -158,7 +158,9 @@ def main():
     )
     parser.add_argument("--shard1", required=True)
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--names", default=",".join(TRUNK_NAMES))
     args = parser.parse_args()
+    names = tuple(args.names.split(","))
     src1 = args.shard1
     src2 = os.path.realpath(src1.replace("00001-of-00002", "00002-of-00002"))
     os.makedirs(args.out_dir, exist_ok=True)
@@ -171,7 +173,7 @@ def main():
     offset = 0
     for t in reader.tensors:
         shape = [int(x) for x in t.shape]
-        trunk = is_trunk(t, shape)
+        trunk = is_trunk(t, shape, names)
         size = int(np.prod(shape)) // QK_K * Q4_K_BLOCK_BYTES if trunk else int(t.n_bytes)
         offset = (offset + ALIGN - 1) // ALIGN * ALIGN
         infos.append((t.name, shape, Q4_K_TYPE if trunk else int(t.tensor_type), offset))

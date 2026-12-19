@@ -399,7 +399,7 @@ void Session::ReleaseLoomImage() {
 }
 
 bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
-  constexpr std::size_t kLoomDraftTail = 1024;
+  constexpr std::size_t kLoomDraftTail = 256;
   if (!LoomSidecar::Get().Enabled() || tokens_.empty() ||
       prompt.size() < tokens_.size() + kLoomContinueTail ||
       prompt.size() > LoomSidecar::Get().WholePromptTokens() ||
@@ -474,7 +474,7 @@ bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
 bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
                           std::size_t& common, bool* loom_tail) {
   *loom_tail = false;
-  constexpr std::size_t kLoomDraftTail = 1024;
+  constexpr std::size_t kLoomDraftTail = 256;
   const std::size_t kLoomMinTail = kLoomDraftTail;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const bool loom_continue = common > 0 && LoomContinues(prompt);
