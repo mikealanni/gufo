@@ -9,6 +9,8 @@ import gguf
 import numpy as np
 
 Q4_K_TYPE = 12
+Q6_K_TYPE = 14
+Q6_K_BLOCK_BYTES = 210
 Q8_0_TYPE = 8
 ALIGN = 32
 TRUNK_NAMES = ("attn_qkv_gate", "ssm_out", "attn_q.", "attn_output", "attn_k.", "attn_v.")
@@ -109,6 +111,35 @@ def quantize_q4_k(x):
     return out
 
 
+def quantize_q6_k(x):
+    nb=x.shape[0];sb=x.reshape(nb,16,16)
+    amax_i=np.abs(sb).argmax(-1);mx=np.take_along_axis(sb,amax_i[...,None],-1)[...,0]
+    best=None
+    for k in np.linspace(-30.5,-33.5,13):
+        iscale=np.where(mx!=0,k/np.where(mx==0,1,mx),0.0).astype(np.float32)
+        q=np.clip(np.rint(sb*iscale[...,None]),-32,31)
+        sc=np.where(iscale!=0,1.0/np.where(iscale==0,1,iscale),0.0)
+        err=((sb-q*sc[...,None])**2).sum(-1)
+        if best is None: best=[err,sc]
+        else:
+            m=err<best[0];best[0]=np.where(m,err,best[0]);best[1]=np.where(m,sc,best[1])
+    sc=best[1]
+    mxs=np.abs(sc).argmax(-1);smax=np.take_along_axis(sc,mxs[:,None],-1)[:,0]
+    d=smax/127.0;d16=d.astype(np.float16);df=d16.astype(np.float32)
+    isc=np.where(df!=0,1.0/np.where(df==0,1,df),0.0)
+    sci=np.clip(np.rint(sc*isc[:,None]),-128,127).astype(np.int8)
+    ds=df[:,None]*sci.astype(np.float32)
+    inv=np.where(ds!=0,1.0/np.where(ds==0,1,ds),0.0)
+    L=np.clip(np.rint(sb*inv[...,None]),-32,31).astype(np.int32)+32
+    L=L.reshape(nb,2,4,32)  # half, quarter, l
+    ql=np.empty((nb,2,64),np.uint8);qh=np.empty((nb,2,32),np.uint8)
+    ql[:,:,:32]=(L[:,:,0]&15)|((L[:,:,2]&15)<<4);ql[:,:,32:]=(L[:,:,1]&15)|((L[:,:,3]&15)<<4)
+    qh[:]=(L[:,:,0]>>4)|((L[:,:,1]>>4)<<2)|((L[:,:,2]>>4)<<4)|((L[:,:,3]>>4)<<6)
+    out=np.empty((nb,210),np.uint8);out[:,:128]=ql.reshape(nb,128);out[:,128:192]=qh.reshape(nb,64)
+    out[:,192:208]=sci.view(np.uint8);out[:,208:]=d16.reshape(nb,1).view(np.uint8)
+    return out
+
+
 def dequantize_q8_0(buf, rows, cols):
     blocks = buf.reshape(rows, cols // SUB_WIDTH, Q8_0_BLOCK_BYTES)
     d = blocks[..., :2].copy().view(np.float16).astype(np.float32)
@@ -122,13 +153,14 @@ def write_at(path, offset, data):
 
 
 def run_task(task):
-    kind, src, out, src_offset, size_or_rows, cols, dst = task
+    kind, src, out, src_offset, size_or_rows, cols, dst, dst_type = task
     if kind == "requant":
         fd = os.open(src, os.O_RDONLY)
         raw = np.frombuffer(os.pread(fd, size_or_rows * cols // SUB_WIDTH * Q8_0_BLOCK_BYTES, src_offset), np.uint8)
         os.close(fd)
         x = dequantize_q8_0(raw, size_or_rows, cols).reshape(-1, QK_K)
-        packed = np.concatenate([quantize_q4_k(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
+        quantize = quantize_q6_k if dst_type == Q6_K_TYPE else quantize_q4_k
+        packed = np.concatenate([quantize(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
         write_at(out, dst, packed)
         return 1
     fi = os.open(src, os.O_RDONLY)
@@ -158,9 +190,12 @@ def main():
     )
     parser.add_argument("--shard1", required=True)
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--type", choices=("q4k", "q6k"), default="q4k")
     parser.add_argument("--names", default=",".join(TRUNK_NAMES))
     args = parser.parse_args()
     names = tuple(args.names.split(","))
+    dst_type = Q6_K_TYPE if args.type == "q6k" else Q4_K_TYPE
+    block_bytes = Q6_K_BLOCK_BYTES if args.type == "q6k" else Q4_K_BLOCK_BYTES
     src1 = args.shard1
     src2 = os.path.realpath(src1.replace("00001-of-00002", "00002-of-00002"))
     os.makedirs(args.out_dir, exist_ok=True)
@@ -174,13 +209,13 @@ def main():
     for t in reader.tensors:
         shape = [int(x) for x in t.shape]
         trunk = is_trunk(t, shape, names)
-        size = int(np.prod(shape)) // QK_K * Q4_K_BLOCK_BYTES if trunk else int(t.n_bytes)
+        size = int(np.prod(shape)) // QK_K * block_bytes if trunk else int(t.n_bytes)
         offset = (offset + ALIGN - 1) // ALIGN * ALIGN
-        infos.append((t.name, shape, Q4_K_TYPE if trunk else int(t.tensor_type), offset))
+        infos.append((t.name, shape, dst_type if trunk else int(t.tensor_type), offset))
         if trunk:
-            tasks.append(["requant", src1, out1, int(t.data_offset), shape[1], shape[0], offset])
+            tasks.append(["requant", src1, out1, int(t.data_offset), shape[1], shape[0], offset, dst_type])
         else:
-            tasks.append(["copy", src1, out1, int(t.data_offset), size, 0, offset])
+            tasks.append(["copy", src1, out1, int(t.data_offset), size, 0, offset, 0])
         offset += size
     total = (offset + ALIGN - 1) // ALIGN * ALIGN
     header = open(src1, "rb").read(kv_end)
