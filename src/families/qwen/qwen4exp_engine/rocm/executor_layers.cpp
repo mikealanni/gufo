@@ -736,15 +736,21 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
           c.rms_eps,
           1.0F / static_cast<float>(c.hc_count)};
       if (mix_next_ != nullptr && !mix_next_->empty()) {
-        // The rows the next projection reads (its 12.25-bit copy).
+        // The rows the next projection reads (its c12/raw Q6_K/raw Q4_K copy).
         const bool c12 = mix_next_->c12 != nullptr;
-        mix.next = c12 ? mix_next_->c12 : mix_next_->data;
-        mix.next_bytes =
-            std::min(kMixNextBytes, c12 ? std::size_t{mix_next_->rows} *
-                                              mix_next_->cols / 32 *
-                                              kC12BlockBytes
-                                        : WeightBytes(*mix_next_)) /
-            16 * 16;
+        const bool q6k = mix_next_->raw_q6k != nullptr;
+        const bool q4k = mix_next_->raw_q4k != nullptr;
+        const std::size_t total =
+            c12   ? std::size_t{mix_next_->rows} * mix_next_->cols / 32 *
+                        kC12BlockBytes
+            : q6k ? std::size_t{mix_next_->rows} * mix_next_->cols / 256 * 210
+            : q4k ? std::size_t{mix_next_->rows} * mix_next_->cols / 256 * 144
+                  : WeightBytes(*mix_next_);
+        mix.next = c12   ? mix_next_->c12
+                   : q6k ? mix_next_->raw_q6k
+                   : q4k ? mix_next_->raw_q4k
+                         : mix_next_->data;
+        mix.next_bytes = std::min(kMixNextBytes, total) / 16 * 16;
       }
       mix.steer = p.steer;
       if (p.moe) {
