@@ -331,8 +331,8 @@ std::optional<ModelWeights> ModelWeights::Bind(const core::GgufReader& reader,
   w.config = *config;
   w.hadamard_folded = HasHadamardMetadata(reader);
   const Config& c = w.config;
-  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ6_K, GgmlType::kBF16,
-                      GgmlType::kF16, GgmlType::kF32};
+  const auto dense = {GgmlType::kQ8_0, GgmlType::kQ4_K, GgmlType::kQ6_K,
+                      GgmlType::kBF16, GgmlType::kF16, GgmlType::kF32};
 
   {
     // The vocabulary is the embedding row count; no metadata key carries it.

@@ -146,6 +146,27 @@ def dequantize_q8_0(buf, rows, cols):
     return (blocks[..., 2:].view(np.int8).astype(np.float32) * d).reshape(rows, cols)
 
 
+def dequantize_q6_k(buf, rows, cols):
+    nb = rows * (cols // QK_K)
+    raw = buf.reshape(nb, Q6_K_BLOCK_BYTES)
+    ql = raw[:, :128].reshape(nb, 2, 64)
+    qh = raw[:, 128:192].reshape(nb, 2, 32)
+    sc = raw[:, 192:208].copy().view(np.int8).astype(np.float32).reshape(nb, 2, 8)
+    d = raw[:, 208:210].copy().view(np.float16).astype(np.float32).reshape(nb, 1, 1)
+    q1 = ((ql[:, :, :32] & 0x0F) | (((qh >> 0) & 3) << 4)).astype(np.int32) - 32
+    q2 = ((ql[:, :, 32:] & 0x0F) | (((qh >> 2) & 3) << 4)).astype(np.int32) - 32
+    q3 = ((ql[:, :, :32] >> 4) | (((qh >> 4) & 3) << 4)).astype(np.int32) - 32
+    q4 = ((ql[:, :, 32:] >> 4) | (((qh >> 6) & 3) << 4)).astype(np.int32) - 32
+    # Match ggml block_q6_K layout: two 128-element halves, each 4 quarters of 32
+    is_ = np.arange(32) // 16
+    out = np.empty((nb, 2, 4, 32), dtype=np.float32)
+    out[:, :, 0, :] = d * sc[:, :, is_ + 0] * q1
+    out[:, :, 1, :] = d * sc[:, :, is_ + 2] * q2
+    out[:, :, 2, :] = d * sc[:, :, is_ + 4] * q3
+    out[:, :, 3, :] = d * sc[:, :, is_ + 6] * q4
+    return out.reshape(rows, cols)
+
+
 def write_at(path, offset, data):
     fd = os.open(path, os.O_WRONLY)
     os.pwrite(fd, data.tobytes(), offset)
@@ -161,6 +182,14 @@ def run_task(task):
         x = dequantize_q8_0(raw, size_or_rows, cols).reshape(-1, QK_K)
         quantize = quantize_q6_k if dst_type == Q6_K_TYPE else quantize_q4_k
         packed = np.concatenate([quantize(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
+        write_at(out, dst, packed)
+        return 1
+    if kind == "requant_q6k":
+        fd = os.open(src, os.O_RDONLY)
+        raw = np.frombuffer(os.pread(fd, size_or_rows * cols // QK_K * Q6_K_BLOCK_BYTES, src_offset), np.uint8)
+        os.close(fd)
+        x = dequantize_q6_k(raw, size_or_rows, cols).reshape(-1, QK_K)
+        packed = np.concatenate([quantize_q4_k(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
         write_at(out, dst, packed)
         return 1
     fi = os.open(src, os.O_RDONLY)
@@ -192,6 +221,7 @@ def main():
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--type", choices=("q4k", "q6k"), default="q4k")
     parser.add_argument("--names", default=",".join(TRUNK_NAMES))
+    parser.add_argument("--head-q4k", action="store_true", help="Requantize Q6_K output.weight to Q4_K.")
     args = parser.parse_args()
     names = tuple(args.names.split(","))
     dst_type = Q6_K_TYPE if args.type == "q6k" else Q4_K_TYPE
@@ -209,6 +239,26 @@ def main():
     for t in reader.tensors:
         shape = [int(x) for x in t.shape]
         trunk = is_trunk(t, shape, names)
+        head4k = (
+            args.head_q4k
+            and t.name == "output.weight"
+            and int(t.tensor_type) == Q6_K_TYPE
+            and len(shape) == 2
+            and shape[0] % QK_K == 0
+        )
+        if head4k:
+            size = int(np.prod(shape)) // QK_K * Q4_K_BLOCK_BYTES
+            offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+            infos.append((t.name, shape, Q4_K_TYPE, offset))
+            rows, cols = shape[1], shape[0]
+            in_row_bytes = cols // QK_K * Q6_K_BLOCK_BYTES
+            out_row_bytes = cols // QK_K * Q4_K_BLOCK_BYTES
+            chunk_rows = 8192
+            for r0 in range(0, rows, chunk_rows):
+                nr = min(chunk_rows, rows - r0)
+                tasks.append(["requant_q6k", src1, out1, int(t.data_offset) + r0 * in_row_bytes, nr, cols, offset + r0 * out_row_bytes, Q4_K_TYPE])
+            offset += size
+            continue
         size = int(np.prod(shape)) // QK_K * block_bytes if trunk else int(t.n_bytes)
         offset = (offset + ALIGN - 1) // ALIGN * ALIGN
         infos.append((t.name, shape, dst_type if trunk else int(t.tensor_type), offset))
