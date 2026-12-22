@@ -300,3 +300,16 @@ The runs used built-in MTP and the gufo-org Q4_K_M DFlash2 drafter on UD-Q4_K_XL
 | AntiSlop whole | 208.4 (−0.1%) | 598.3 (+1.7%) | 1180.9 (+2.5%) | 17.93 (+0.62) | 9.74 (−0.02) | 82/90 (91.1%) | 7.09 (+0.11) | 100/102 (98.0%) |
 
 Paired in each leg, whole minus stripped Elia was +3.3% and +3.1% of prefill at 4,096 tokens, +0.84 and +0.87 ms/token in AR, +0.23 in MTP in both legs and +0.23 and +0.17 in DFlash2. For AntiSlop it was +2.1% and +1.7%, +0.38 and +0.49, −0.10 and −0.03, and +0.05 and +0.09. Each selection returned the same choices, top-5 logprobs included, in both legs and all three modes. AntiSlop kept stock's greedy tokens on this prompt and changed the top-5 logprobs.
+
+## Q5_K expert staging, December 22, 2026
+
+On gfx1151 with UD-Q4_K_XL and Q4_K_M DFlash2, compared with `3ebc7ddb5`,
+gate/up went from 202.78–203.00 to 207.76–208.24 GB/s and down from
+200.29–200.71 to 202.08–202.11 GB/s across three control and two candidate
+profiles. Effective bandwidth counts each distinct expert's weights once
+per layer divided by kernel time over the final 18 passes of PP2048/TG48
+(720 layers, 12.72 distinct experts per layer).
+
+PP2048/TG128 with four repetitions per run measured 73.87 ± 2.59 and
+73.76 ± 3.20 tok/s for the controls bracketing 74.60 ± 1.13 tok/s for
+the candidate. The overall speedup remains inconclusive.

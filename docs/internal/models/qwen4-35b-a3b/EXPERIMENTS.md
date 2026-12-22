@@ -1,9 +1,10 @@
 # Qwen4 35B-A3B experiments
 
-As of December 18, 2026.
+As of December 22, 2026.
 
 | Change | Outcome |
 | --- | --- |
+| Q5_K expert staging, December 22 | Retained on the experiment branch for gate/up and single-token down. Staging Q4_K gate/up reduced effective bandwidth from 207.9 to 202.9 GB/s, so Q4_K keeps its original path. |
 | Sampled block verification finds q's support by binary search, December 18 | **Retained.** With `top_k` 0 every verified row is the full vocabulary, and the residual mass and residual draw scanned up to 64 proposal ids per vocabulary entry. MTP at temperature 0.7, top-k 0 (11-prompt corpus, A/B/B/A): C1 69.9/71.4 → 85.3/87.5 tok/s, C4 101.6/103.8 → 132.1/132.1; DFlash2 C4 +7%. Seeded outputs byte-identical. Top-k 1–64 rows were already compact: unchanged. |
 | Greedy copies of numbered prompt lines from a view without the line numbers, December 18 | **Retained.** Read tools number lines (`cat -n`, `00001\| `, `1→`), so an answer rewriting the file rejoined its copy only after 12 tokens of each line. The view retokenizes the numbered blocks without the numbers; before any neural draft it only resumes a copy. 150-line rewrite: MTP 184 → 412–416 tok/s, DFlash2 162–167 → 398–410 (the unnumbered source reaches 417–423); diffs of numbered text −0.5% MTP, +2% DFlash2; corpus greedy and seeded outputs unchanged. One-time cost: 1.2 ms per 70K prompt tokens, 15 ms for 70K numbered tokens. |
 | Line rejoin: a new output line resumes the last copy at its first token found in the next source line (suffix-drafting style), December 18 | Rejected: fires, but MTP already copies such lines at about 6.5 tokens per forward; the rewrite stayed at 186 tok/s. The gain needs multi-line wide copies (the view above). |

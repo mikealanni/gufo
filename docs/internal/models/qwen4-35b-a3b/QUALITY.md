@@ -240,3 +240,11 @@ but matched-token decode differs from prefill by mean KL 0.10 on Q8 and
 0.12 on Q4, so a history whose replies were decoded drifts from its cold
 replay on every qwen4exp quant. With `No explanation.` added, the case keeps
 `RED` by 3.2 nats warm and cold.
+
+## Q5_K expert staging, December 22, 2026
+
+The 1–8 row comparison against `3ebc7ddb5` matched all 29,491,200 output
+bytes across Q4_K and Q5_K gate/up and Q5_K and Q6_K down. All 1,040 routed
+down cases passed. All 12 PP2048/TG128 runs matched the output hash
+`179c75b2fc580c79f28b546139ea98eebffeef066fc5cfed4e5c18882c1dd9b1`
+and accepted 47 of 89 drafts.

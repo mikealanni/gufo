@@ -132,6 +132,65 @@ const int kRoutes[] = {-1,
                        (1 << 12) | (8 << 8) | (2 << 4)};
 
 int TestQ8Gated();
+// Splitting the eight selected experts into two groups of four exercises
+// the direct weight path against the staged one with identical input rows.
+int TestGateTiles() {
+  constexpr int hidden = 2048, ff = 512, experts = 16, used = 8;
+  int failures = 0;
+  for (int type : {kQ4K, kQ5K}) {
+    auto* gate = Upload(MakeExperts(type, experts, 91, ff, hidden));
+    auto* up = Upload(MakeExperts(type, experts, 191, ff, hidden));
+    std::uint32_t seed = 703;
+    std::vector<float> x(hidden * 8);
+    for (auto& v : x)
+      v = Uniform(&seed, 1.f);
+    auto* input = Upload(x);
+    for (int tokens : {1, 2, 3, 4, 5, 6, 7, 8}) {
+      std::vector<std::int32_t> ids(used * tokens);
+      for (int t = 0; t < tokens; ++t)
+        for (int j = 0; j < used; ++j)
+          ids[t * used + j] =
+              j == 7 && t % 2 ? -1 : (j < 3 ? j : (t * 5 + j) % experts);
+      auto project = [&](const std::vector<std::int32_t>& routes, int count) {
+        auto* device_ids = Upload(routes);
+        std::vector<float> result(routes.size() * ff, float(count));
+        float* device_out = Upload(result);
+        if (qwen4exp_mmq_moe_gated_vec(type, gate, up, input, device_ids,
+                                       device_out, ff, hidden, tokens, experts,
+                                       count, nullptr) != 0)
+          throw std::runtime_error("gate tile launch failed");
+        CheckHip(
+            hipMemcpy(result.data(), device_out, result.size() * sizeof(float),
+                      hipMemcpyDeviceToHost),
+            "gate download");
+        CheckHip(hipFree(device_ids), "free ids");
+        CheckHip(hipFree(device_out), "free output");
+        return result;
+      };
+      const auto got = project(ids, used);
+      for (int half : {0, 4}) {
+        std::vector<std::int32_t> subset;
+        for (int t = 0; t < tokens; ++t) {
+          const auto first = ids.begin() + t * used + half;
+          subset.insert(subset.end(), first, first + 4);
+        }
+        const auto want = project(subset, 4);
+        for (int t = 0; t < tokens; ++t)
+          if (std::memcmp(got.data() + (t * used + half) * ff,
+                          want.data() + t * 4 * ff,
+                          4 * ff * sizeof(float)) != 0) {
+            std::cerr << "gate mismatch type " << type << " tokens " << tokens
+                      << " row " << t << "\n";
+            ++failures;
+          }
+      }
+    }
+    CheckHip(hipFree(input), "free input");
+    CheckHip(hipFree(gate), "free gate");
+    CheckHip(hipFree(up), "free up");
+  }
+  return failures;
+}
 int Test() {
   constexpr int kExperts = 24;
   int failures = 0;
@@ -503,7 +562,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench")
       return Bench(argc > 2 ? std::atoi(argv[2]) : 200,
                    argc > 3 ? std::atoi(argv[3]) : 0);
-    const int failures = TestQ8Gated();
+    const int failures = TestQ8Gated() + TestGateTiles();
     return Test() != 0 || failures != 0 ? 1 : 0;
   } catch (const std::exception& e) {
     std::cerr << "error: " << e.what() << "\n";
