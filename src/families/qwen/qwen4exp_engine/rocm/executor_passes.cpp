@@ -2007,13 +2007,9 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
         reinterpret_cast<PenaltyArgmaxCandidate*>(s_.mtp_scratch_ids),
         s_.mtp_argmax, rows, vocab, stream_);
   } else {
-    gufo::hip::LaunchBatchedGPUArgmax(
-        VerificationLogits(), s_.mtp_ids, rows, vocab,
-        {reinterpret_cast<float*>(s_.mtp_scratch_ids),
-         MtpCandidateWorkspaceSize(vocab)},
-        stream_);
-    GatherArgmaxCandidates(VerificationLogits(), s_.mtp_ids, s_.mtp_argmax,
-                           static_cast<std::uint32_t>(rows), vocab, stream_);
+    GreedyWinners(VerificationLogits(),
+                  reinterpret_cast<ArgmaxCandidate*>(s_.mtp_scratch_ids),
+                  s_.mtp_argmax, rows, vocab, stream_);
   }
   const bool copied = Check(
       hipMemcpyAsync(predictions.data(), s_.mtp_argmax,
@@ -2033,13 +2029,9 @@ bool Executor::VerifyArgmaxTail(std::uint32_t rows, bool speculative) const {
   // The same two launches GreedyMtpPredictions runs on its unpenalized
   // route, recorded into this pass's graph so the decision needs no launch
   // and no second synchronization.
-  gufo::hip::LaunchBatchedGPUArgmax(
-      s_.logits, s_.mtp_ids, rows, vocab,
-      {reinterpret_cast<float*>(s_.mtp_scratch_ids),
-       MtpCandidateWorkspaceSize(vocab)},
-      stream_);
-  GatherArgmaxCandidates(s_.logits, s_.mtp_ids, verify_argmax_dev_, rows, vocab,
-                         stream_);
+  GreedyWinners(s_.logits,
+                reinterpret_cast<ArgmaxCandidate*>(s_.mtp_scratch_ids),
+                verify_argmax_dev_, rows, vocab, stream_);
   return true;
 }
 

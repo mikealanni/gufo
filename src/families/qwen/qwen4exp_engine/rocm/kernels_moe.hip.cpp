@@ -265,6 +265,35 @@ __device__ ArgmaxCandidate ArgmaxBlock(ArgmaxCandidate best,
   return best;
 }
 
+template<bool finish>
+__global__ void GreedyWinnerKernel(const float* logits,
+                                   ArgmaxCandidate* scratch,
+                                   ArgmaxCandidate* out, unsigned vocab) {
+  __shared__ ArgmaxCandidate shared[kThreads / 32];
+  const unsigned row = blockIdx.y;
+  auto* partial = scratch + row * kArgmaxParts;
+  ArgmaxCandidate best{-INFINITY, INT32_MAX};
+  if constexpr (finish) {
+    if (threadIdx.x < kArgmaxParts)
+      best = partial[threadIdx.x];
+  } else {
+    const auto* src = logits + std::size_t{row} * vocab;
+    for (unsigned i = blockIdx.x * kThreads + threadIdx.x; i < vocab;
+         i += kThreads * kArgmaxParts) {
+      const float x = src[i];
+      if (isfinite(x))
+        best = BetterCandidate(best, {x, static_cast<int>(i)});
+    }
+  }
+  best = ArgmaxBlock(best, shared);
+  if (threadIdx.x == 0) {
+    if constexpr (finish)
+      out[row] = best.index == INT32_MAX ? ArgmaxCandidate{NAN, -1} : best;
+    else
+      partial[blockIdx.x] = best;
+  }
+}
+
 __global__ void ArgmaxPartialKernel(const float* logits,
                                     ArgmaxCandidate* partial,
                                     std::uint32_t vocab) {
@@ -1214,6 +1243,15 @@ void RemapDraftIds(std::uint32_t* ids, std::uint32_t n, std::uint32_t prefix,
                    hipStream_t stream) {
   hipLaunchKernelGGL(RemapDraftIdsKernel, dim3(Blocks(n)), dim3(kThreads), 0,
                      stream, ids, n, prefix, table, table_rows);
+}
+
+void GreedyWinners(const float* logits, ArgmaxCandidate* scratch,
+                   ArgmaxCandidate* out, unsigned rows, unsigned vocab,
+                   hipStream_t stream) {
+  GreedyWinnerKernel<false><<<dim3(kArgmaxParts, rows), kThreads, 0, stream>>>(
+      logits, scratch, out, vocab);
+  GreedyWinnerKernel<true>
+      <<<dim3(1, rows), kThreads, 0, stream>>>(logits, scratch, out, vocab);
 }
 
 void GatherArgmaxCandidates(const float* logits, const std::uint32_t* ids,

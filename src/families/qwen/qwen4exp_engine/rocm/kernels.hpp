@@ -1052,6 +1052,12 @@ void Argmax(const float* logits, ArgmaxCandidate* scratch, std::int32_t* out,
 void ArgmaxConfidence(const float* logits, std::int32_t* row,
                       std::uint32_t vocab, hipStream_t stream);
 
+/// Return the largest finite logit and its lowest token ID per row.
+/// Scratch holds rows * kArgmaxParts candidates. Invalid rows return {NAN, -1}.
+void GreedyWinners(const float* logits, ArgmaxCandidate* scratch,
+                   ArgmaxCandidate* out, unsigned rows, unsigned vocab,
+                   hipStream_t stream);
+
 /// Gather selected IDs and their original logits from independent rows.
 /// The caller checks finite values only for the verification prefix it visits.
 // Sorted sparse histories, one per verification row. Penalty arithmetic is
