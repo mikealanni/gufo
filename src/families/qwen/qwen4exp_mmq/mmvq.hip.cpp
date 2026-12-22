@@ -2458,6 +2458,12 @@ void mul_mat_vec_moe_dispatch(const void* weights, ggml_type type,
       break;
     case GGML_TYPE_Q5_K:
       if (down_view) {
+        if (k == 512 && tokens == 8 && rows == 2048) {
+          launch_moe<GGML_TYPE_Q5_K, 2>(weights, input, ids, output, k, rows,
+                                        tokens, experts_used, input_stride,
+                                        stream, dst_slots);
+          break;
+        }
         launch_moe<GGML_TYPE_Q5_K, 4>(weights, input, ids, output, k, rows,
                                       tokens, experts_used, input_stride,
                                       stream, dst_slots);
