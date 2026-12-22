@@ -1,8 +1,8 @@
 #include <cstdio>
 
-#include "src/models/qwen4exp_legacy/kernels.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/executor_internal.hpp"
+#include "src/models/qwen4exp_legacy/kernels.hpp"
 
 namespace gufo::models::qwen4exp::rocm {
 
@@ -119,6 +119,17 @@ bool Executor::GatedDense(const DeviceLayer& l, const float* x, float* out,
       q8t_cols_ = up.rows;
       return true;
     }
+  }
+  // The shared expert's down projection reads these rows: in decode widths
+  // the fused SwiGLU also writes them as Q8_1, so the down's quantization
+  // hits ReadyQ8 instead of launching its own pass over the same rows.
+  if (out == s_.shexp_up && down != nullptr && s_.shexp_q8_1 != nullptr &&
+      down->type == GgmlType::kQ8_0 && down->cols == up.rows &&
+      !MatrixRows(n_tokens) && UnpaddedQ8(up.rows)) {
+    const std::size_t count = static_cast<std::size_t>(n_tokens) * up.rows;
+    SwigluQ8Plain(out, s_.shexp_gate, count, s_.shexp_q8_1, stream_);
+    shexp_q8_ready_ = {out, s_.shexp_q8_1, n_tokens, up.rows};
+    return true;
   }
   Swiglu(out, s_.shexp_gate, static_cast<std::size_t>(n_tokens) * up.rows,
          stream_);
@@ -251,6 +262,18 @@ bool Executor::Dense(const DeviceTensor& w, const float* x, float* out,
   if (w.type == GgmlType::kQ8_0) {
     if (!MatrixRows(n_tokens)) {
       Q8Input q;
+      // TEMPORARY measurement build (not for commit): ReadyQ8 miss reason.
+      if (capturing_ && qwen4exp_prof_on() && qwen4exp_prof_miss_take(64))
+        std::fprintf(stderr,
+                     "QMISS2 w=%p rows=%u cols=%u x=%p n=%u "
+                     "xn={src=%p n=%u k=%u} mixed={src=%p n=%u k=%u}\n",
+                     static_cast<const void*>(w.data),
+                     static_cast<unsigned>(w.rows),
+                     static_cast<unsigned>(w.cols), static_cast<const void*>(x),
+                     n_tokens, static_cast<const void*>(xn_q8_ready_.src),
+                     xn_q8_ready_.n, xn_q8_ready_.k,
+                     static_cast<const void*>(mixed_q8_ready_.src),
+                     mixed_q8_ready_.n, mixed_q8_ready_.k);
       return Quantize(x, n_tokens, w.cols, &q, error_msg) &&
              Dense(w, q, out, error_msg);
     }
@@ -345,6 +368,8 @@ void Executor::RoutedHints(const DeviceTensor& w,
 
 bool Executor::WaitCounts(std::uint32_t n_tokens,
                           std::string* error_msg) const {
+  if (capturing_ && qwen4exp_prof_on())
+    qwen4exp_prof_add_r();
   return !ExpertMatrixRows(n_tokens) ||
          Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg);
 }
@@ -364,6 +389,8 @@ bool Executor::RouteHints(std::uint32_t n_tokens,
   if (!ExpertMatrixRows(n_tokens)) {
     return true;
   }
+  if (capturing_ && qwen4exp_prof_on())
+    qwen4exp_prof_add_r();
   if (!Check(hipEventSynchronize(counts_ready_), "expert counts", error_msg)) {
     return false;
   }
@@ -471,15 +498,15 @@ bool Executor::Experts(const DeviceTensor& w, const float* x,
         break;
       case GgmlType::kIQ3_S:
         rc = qwen4exp_mmq_iq3_s_moe_raw(w.data, x, ids, out, M, K, T, E, U,
-                                       stream_);
+                                        stream_);
         break;
       case GgmlType::kIQ4_NL:
         rc = qwen4exp_mmq_iq4_nl_moe_raw(w.data, x, ids, out, M, K, T, E, U,
-                                       stream_);
+                                         stream_);
         break;
       case GgmlType::kIQ4_XS:
         rc = qwen4exp_mmq_iq4_xs_moe_raw(w.data, x, ids, out, M, K, T, E, U,
-                                       stream_);
+                                         stream_);
         break;
       default:
         break;
@@ -505,11 +532,10 @@ bool Executor::GatedExperts(const DeviceTensor& a, const DeviceTensor& b,
            stream_);
     return true;
   }
-  const bool same_shape = a.type == b.type && a.rows == b.rows &&
-                          a.cols == b.cols && a.experts == b.experts &&
-                          a.type != GgmlType::kIQ3_S &&
-                          a.type != GgmlType::kIQ4_XS &&
-                          a.type != GgmlType::kIQ4_NL;
+  const bool same_shape =
+      a.type == b.type && a.rows == b.rows && a.cols == b.cols &&
+      a.experts == b.experts && a.type != GgmlType::kIQ3_S &&
+      a.type != GgmlType::kIQ4_XS && a.type != GgmlType::kIQ4_NL;
   if (!MatrixRows(n_tokens) && n_used <= 32 && same_shape &&
       (a.type == GgmlType::kQ4_K || a.type == GgmlType::kQ5_K ||
        a.type == GgmlType::kQ6_K || a.type == GgmlType::kQ8_0)) {
@@ -741,8 +767,8 @@ bool Executor::HcMix(const DeviceMixer& m, const float* res, bool normed,
         const bool q6k = mix_next_->raw_q6k != nullptr;
         const bool q4k = mix_next_->raw_q4k != nullptr;
         const std::size_t total =
-            c12   ? std::size_t{mix_next_->rows} * mix_next_->cols / 32 *
-                        kC12BlockBytes
+            c12 ? std::size_t{mix_next_->rows} * mix_next_->cols / 32 *
+                      kC12BlockBytes
             : q6k ? std::size_t{mix_next_->rows} * mix_next_->cols / 256 * 210
             : q4k ? std::size_t{mix_next_->rows} * mix_next_->cols / 256 * 144
                   : WeightBytes(*mix_next_);
@@ -2497,20 +2523,20 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     auto* up_half = reinterpret_cast<__half*>(s_.up_e);
     const WeightType gate_type =
         IsIqType(l.ffn_gate_exps.type)
-            ? static_cast<WeightType>(static_cast<std::uint32_t>(l.ffn_gate_exps.type))
-        : l.ffn_gate_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+            ? static_cast<WeightType>(
+                  static_cast<std::uint32_t>(l.ffn_gate_exps.type))
+        : l.ffn_gate_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
         : l.ffn_gate_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
                                                   : WeightType::kQ4_K;
     const bool iq_experts = IsIqType(l.ffn_gate_exps.type);
     const bool gated_ok =
-        iq_experts
-            ? legacy::RoutedGatedF16Gemm(
-                  l.ffn_gate_exps.data, l.ffn_up_exps.data,
-                  static_cast<legacy::WeightType>(
-                      static_cast<std::uint32_t>(gate_type)),
-                  x_half, s_.routed_tiles, routed_wide_tiles_, 128,
-                  s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half,
-                  expert_ff, c.hidden_size, stream_, 1.0F, false)
+        iq_experts ? legacy::RoutedGatedF16Gemm(
+                         l.ffn_gate_exps.data, l.ffn_up_exps.data,
+                         static_cast<legacy::WeightType>(
+                             static_cast<std::uint32_t>(gate_type)),
+                         x_half, s_.routed_tiles, routed_wide_tiles_, 128,
+                         s_.routed_bounds, s_.rows_token, s_.rows_slot, up_half,
+                         expert_ff, c.hidden_size, stream_, 1.0F, false)
         : routed_wide_tiles_ != 0
             ? RoutedGatedF16Gemm(l.ffn_gate_exps.data, l.ffn_up_exps.data,
                                  gate_type, x_half, s_.routed_tiles,
@@ -2533,8 +2559,9 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
     }
     const WeightType down_type =
         IsIqType(l.ffn_down_exps.type)
-            ? static_cast<WeightType>(static_cast<std::uint32_t>(l.ffn_down_exps.type))
-        : l.ffn_down_exps.type == GgmlType::kQ8_0   ? WeightType::kQ8_0
+            ? static_cast<WeightType>(
+                  static_cast<std::uint32_t>(l.ffn_down_exps.type))
+        : l.ffn_down_exps.type == GgmlType::kQ8_0 ? WeightType::kQ8_0
         : l.ffn_down_exps.type == GgmlType::kQ5_K ? WeightType::kQ5_K
         : l.ffn_down_exps.type == GgmlType::kQ6_K ? WeightType::kQ6_K
                                                   : WeightType::kQ5_1;
@@ -2554,16 +2581,17 @@ bool Executor::MoeExperts(const DeviceLayer& l, const float* x, float* out,
                   s_.routed_bounds, s_.rows_slot, s_.rows_slot, nullptr,
                   nullptr, reinterpret_cast<__half*>(s_.down_e), c.hidden_size,
                   expert_ff, stream_)
-            : !RoutedF16Gemm(
-            l.ffn_down_exps.data, down_type, up_half,
-            q6k_down ? s_.routed_tiles + routed_n_tiles_ : s_.routed_tiles,
-            wide_down  ? routed_wide_tiles_
-            : q6k_down ? routed_down_tiles_
-                       : routed_n_tiles_,
-            wide_down || q6k_down ? 128 : routed_tile_rows_, s_.routed_bounds,
-            s_.rows_slot, s_.rows_slot, nullptr, nullptr,
-            reinterpret_cast<__half*>(s_.down_e), c.hidden_size, expert_ff,
-            stream_)) {
+            : !RoutedF16Gemm(l.ffn_down_exps.data, down_type, up_half,
+                             q6k_down ? s_.routed_tiles + routed_n_tiles_
+                                      : s_.routed_tiles,
+                             wide_down  ? routed_wide_tiles_
+                             : q6k_down ? routed_down_tiles_
+                                        : routed_n_tiles_,
+                             wide_down || q6k_down ? 128 : routed_tile_rows_,
+                             s_.routed_bounds, s_.rows_slot, s_.rows_slot,
+                             nullptr, nullptr,
+                             reinterpret_cast<__half*>(s_.down_e),
+                             c.hidden_size, expert_ff, stream_)) {
       AssignError(error_msg, "routed F16 down GEMM failed");
       return false;
     }

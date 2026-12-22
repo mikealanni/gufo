@@ -88,6 +88,11 @@ bool Executor::AllocateScratch(std::size_t T, Scratch* out, const Scratch* base,
   s.mixed_q8_1 = q8_1(c.hidden_size);
   s.gdn_q8_1 = q8_1(c.SsmValueDim());
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
+  std::size_t shexp_cols = 0;
+  for (const auto& layer : model_->layers())
+    shexp_cols =
+        std::max(shexp_cols, static_cast<std::size_t>(layer.shexp_up.rows));
+  s.shexp_q8_1 = shexp_cols != 0 ? q8_1(shexp_cols) : nullptr;
   if (s.head_q8 == nullptr || s.xn_q8_1 == nullptr || s.lo_q8_1 == nullptr ||
       s.mixed_q8_1 == nullptr || s.gdn_q8_1 == nullptr || s.ctx_q8_1 == nullptr)
     return false;
@@ -310,6 +315,7 @@ void Executor::SaveCache(BankCache* cache) const {
   cache->q8t_cols_ = q8t_cols_;
   cache->xn_q8_ready_ = xn_q8_ready_;
   cache->mixed_q8_ready_ = mixed_q8_ready_;
+  cache->shexp_q8_ready_ = shexp_q8_ready_;
   cache->pending_combine_ = pending_combine_;
   cache->shexp_half_ready_ = shexp_half_ready_;
   cache->moe_pending_ = moe_pending_;
@@ -329,6 +335,7 @@ void Executor::LoadCache(const BankCache& cache) const {
   q8t_cols_ = cache.q8t_cols_;
   xn_q8_ready_ = cache.xn_q8_ready_;
   mixed_q8_ready_ = cache.mixed_q8_ready_;
+  shexp_q8_ready_ = cache.shexp_q8_ready_;
   pending_combine_ = cache.pending_combine_;
   shexp_half_ready_ = cache.shexp_half_ready_;
   moe_pending_ = cache.moe_pending_;
@@ -799,12 +806,12 @@ bool Executor::ForwardPair(Session& session,
   std::uint32_t nB = 0;
   if (!CanForwardPair(session, tokens.size(), n_logits, &nA, &nB, error_msg))
     return false;
-  if (!EnsureKv(session, session.position_ +
-                             static_cast<std::uint32_t>(tokens.size()),
-                session.mtp_enabled() ? session.mtp_.position +
-                                            static_cast<std::uint32_t>(
-                                                tokens.size())
-                                      : 0,
+  if (!EnsureKv(session,
+                session.position_ + static_cast<std::uint32_t>(tokens.size()),
+                session.mtp_enabled()
+                    ? session.mtp_.position +
+                          static_cast<std::uint32_t>(tokens.size())
+                    : 0,
                 error_msg))
     return false;
   if (!session.CheckCancellation(error_msg))

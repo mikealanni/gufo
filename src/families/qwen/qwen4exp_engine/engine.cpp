@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/device_lora.hpp>
 #include <gufo/ext/host.hpp>
@@ -1386,7 +1389,8 @@ bool Session::SyncImpl(
     return true;
   valid_ = false;
   const bool decode_tail =
-      loom_tail &&
+      (loom_tail || (common > 0 && boundaries.empty() &&
+                     checkpoints == nullptr && !capture)) &&
       prompt.size() - common <= model_->executor_->max_speculative();
   const bool ok = Feed(prompt.subspan(common), error_msg, !decode_tail,
                        boundaries, checkpoints, capture_ms, next, capture);
@@ -1782,12 +1786,53 @@ bool Session::AppendGrammarDraft(PendingDecode& pending,
   return true;
 }
 
+namespace {
+
+hipEvent_t D2GateEvent() {
+  static hipEvent_t ev = nullptr;
+  if (ev == nullptr)
+    (void)hipEventCreateWithFlags(&ev, hipEventDisableTiming);
+  return ev;
+}
+
+/// The stream DFlash2's context store runs on: the side stream when it can
+/// be ordered behind `main_stream`, so the round does not end with a host
+/// wait on those kernels. The gate orders the store behind anything the main
+/// stream still holds (the features it encodes); by decode time that stream
+/// is drained and the gate costs nothing. Falls back to `main_stream`.
+hipStream_t D2StoreOrder(hipStream_t main_stream, hipStream_t side_stream) {
+  if (side_stream == nullptr || side_stream == main_stream)
+    return main_stream;
+  hipEvent_t gate = D2GateEvent();
+  if (gate == nullptr)
+    return main_stream;
+  if (hipEventRecord(gate, main_stream) == hipSuccess &&
+      hipStreamWaitEvent(side_stream, gate, 0) == hipSuccess)
+    return side_stream;
+  (void)hipGetLastError();
+  return main_stream;
+}
+
+/// Orders `stream` behind `event`'s latest record; a host wait stands in
+/// when the stream-side ordering cannot be enqueued.
+void AwaitEventOnStream(hipStream_t stream, hipEvent_t event) {
+  if (event == nullptr)
+    return;
+  if (hipStreamWaitEvent(stream, event, 0) != hipSuccess) {
+    (void)hipGetLastError();
+    (void)hipEventSynchronize(event);
+  }
+}
+
+}  // namespace
+
 void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
                        std::uint32_t offset) {
   if (!D2Enabled() || keep == 0)
     return;
   auto& exec = *model_->executor_;
-  model_->dflash_->Rebuild(exec.stream(), d2_);
+  const hipStream_t store = D2StoreOrder(exec.stream(), exec.beside_stream());
+  model_->dflash_->Rebuild(store, d2_);
   const auto f = exec.LastDflashFeatures(prompt);
   // the captured range holding the last kept row, from its start
   const std::uint32_t end = offset + keep;
@@ -1808,7 +1853,7 @@ void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
                     ? end - static_cast<std::uint32_t>(Dflash2::kWindow)
                     : 0U});
   model_->dflash_->Inject(
-      exec.stream(), d2_,
+      store, d2_,
       f.data + static_cast<std::size_t>(range->row + (lo - range->first)) *
                    model_->dflash_->FeatureValues(),
       pos0 + (lo - offset), static_cast<int>(end - lo));
@@ -1890,6 +1935,18 @@ Dflash2::Request Session::D2Request(const PendingDecode& pending,
   rq.st = &d2_;
   rq.anchor = anchor;
   rq.subset = D2DraftSubset(anchor);
+  if (std::getenv("GUFO_D2SUB_PROF") != nullptr) {
+    static std::atomic<unsigned long long> sub_total{0};
+    static std::atomic<unsigned long long> sub_ok{0};
+    const unsigned long long t = ++sub_total;
+    if (rq.subset)
+      ++sub_ok;
+    if (t % 64 == 1 || t % 512 == 0)
+      std::fprintf(
+          stderr, "D2SUB t=%llu subset=%llu (%.2f%%)\n", t,
+          static_cast<unsigned long long>(sub_ok.load()),
+          100.0 * static_cast<double>(sub_ok.load()) / static_cast<double>(t));
+  }
   rq.constrained = sampler.HasConstraint() || sampler.ForcedToken();
   rq.pos = pending.base;
   rq.n = static_cast<int>(pending.width) - 1;
@@ -1993,6 +2050,11 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
     }
   }
   auto& model = *requests.front().session->model_;
+  // The draft pass reads every session's ring; each ring's last store ran
+  // on the side stream, so order the pass behind those stores.
+  for (std::size_t i = 0; i < requests.size(); ++i)
+    AwaitEventOnStream(model.executor_->stream(),
+                       requests[i].session->d2_.stored);
   if (first != 0)
     model.dflash_->Propose(model.executor_->stream(),
                            std::span(rq).first(first));
@@ -2117,6 +2179,10 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     result->stop = true;
     return true;
   }
+  // TEMPORARY measurement build (not for commit): GUFO_STAGE_PROF sub-timers
+  // for the speculative path; dumped at the d2 block's exit.
+  const bool sp = std::getenv("GUFO_STAGE_PROF") != nullptr;
+  const auto sp_q0 = std::chrono::steady_clock::now();
   const auto anchor = static_cast<std::int32_t>(sampler.Sample(logits_));
   auto anchor_logprobs =
       sampling::CollectLogprobs(logits_, anchor, sampler.config().logprobs);
@@ -2127,6 +2193,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   }
   if (anchor_logprobs)
     result->logprobs.push_back(std::move(*anchor_logprobs));
+  const auto sp_q1 = std::chrono::steady_clock::now();
   if ((!MtpEnabled() && !d2) || width < 2) {
     if (MtpEnabled() && !defer_head &&
         !DraftCatchUp(anchor, false, error_msg)) {
@@ -2224,32 +2291,87 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   // DFlash2's drafts are cheap and good: once the request's copies mostly
   // fail (copy_trust_), a new 12..23-token match no longer displaces them
   // (thinking-heavy copy prompts +5.5%; resumed copies keep their rule).
+  const auto sp_q2 = std::chrono::steady_clock::now();
   if (AppendLookup(*pending, stop_at_eos, 3, sampled,
                    d2 && copy_trust_ < 0.5F)) {
     return defer_head || d2 || DraftCatchUp(anchor, false, error_msg);
   }
+  const auto sp_q3 = std::chrono::steady_clock::now();
   pending->lookup_cap = std::min(pending->lookup_cap, cap);
   if (d2) {
     pending->d2 = true;
     pending->gated = false;
-    model_->dflash_->Rebuild(exec.stream(), d2_);
+    // TEMPORARY measurement build (not for commit): GUFO_D2DRAIN_PROF drains
+    // the stream before the drafter pass, splitting Propose's sync wait into
+    // "previous round's queued work" (here) and the drafter pass itself.
+    if (std::getenv("GUFO_D2DRAIN_PROF") != nullptr) {
+      const auto drain_t0 = std::chrono::steady_clock::now();
+      (void)hipStreamSynchronize(exec.stream());
+      static std::atomic<unsigned long long> drains{0};
+      static std::atomic<double> drain_us{0};
+      const unsigned long long t = ++drains;
+      drain_us.fetch_add(std::chrono::duration<double, std::micro>(
+                             std::chrono::steady_clock::now() - drain_t0)
+                             .count());
+      if (t % 8 == 0)
+        std::fprintf(stderr, "D2DRAIN t=%llu avg_us=%.1f\n", t,
+                     drain_us.load() / static_cast<double>(t));
+    }
+    const hipStream_t store = D2StoreOrder(exec.stream(), exec.beside_stream());
+    model_->dflash_->Rebuild(store, d2_);
     // A restored or reused context without drafter rows restarts it here.
     if (!Dflash2::Ready(d2_, base))
       d2_.first = d2_.valid = base;
     if (defer_head)
       return true;
+    // The draft pass reads the ring the context store writes: order the
+    // stream behind the store instead of blocking the host on it at the end
+    // of the round.
+    if (store != exec.stream())
+      AwaitEventOnStream(exec.stream(), d2_.stored);
     Dflash2::Request rq = D2Request(*pending, sampler, anchor);
+    const auto sp_q4 = std::chrono::steady_clock::now();
     // The verification that follows starts with the first layer.
     model_->dflash_->Propose(exec.stream(), std::span(&rq, 1),
                              [&exec] { exec.PrefetchStep(); });
+    const auto sp_q5 = std::chrono::steady_clock::now();
     ConstrainDflash2Drafts(rq, sampler);
     const auto& cal = sampled ? d2_cal_sampled_ : D2Calibration();
     const auto& rate = sampled ? d2_rate_sampled_ : D2Rate();
-    const int w = ChooseDflash2SessionWidth(rq.top.data(), rq.n, cal, d2_costs_,
-                                            rate, base, !sampled);
+    int w = ChooseDflash2SessionWidth(rq.top.data(), rq.n, cal, d2_costs_, rate,
+                                      base, !sampled);
+    // TEMPORARY measurement build (not for commit): GUFO_D2_FORCEW=<n>
+    // overrides the chosen width, isolating the policy's context-cost term
+    // (dflash2_policy.hpp Verify()) from the drafter's confidence.
+    if (const char* fw = std::getenv("GUFO_D2_FORCEW"))
+      w = std::clamp(std::atoi(fw), 0, static_cast<int>(rq.n));
     D2Append(*pending, rq, w, stop_at_eos);
     if (pending->lookup == 0 && sampler.HasConstraint())
       (void)AppendGrammarDraft(*pending, sampler, stop_at_eos, 1);
+    if (sp) {
+      static std::atomic<unsigned long long> n{0};
+      static std::atomic<double> us_anchor{0}, us_mid{0}, us_lookup{0},
+          us_rebuild{0}, us_propose{0}, us_tail{0};
+      const auto us = [](std::chrono::steady_clock::time_point a,
+                         std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration<double, std::micro>(b - a).count();
+      };
+      const unsigned long long t = ++n;
+      us_anchor.fetch_add(us(sp_q0, sp_q1));
+      us_mid.fetch_add(us(sp_q1, sp_q2));
+      us_lookup.fetch_add(us(sp_q2, sp_q3));
+      us_rebuild.fetch_add(us(sp_q3, sp_q4));
+      us_propose.fetch_add(us(sp_q4, sp_q5));
+      us_tail.fetch_add(us(sp_q5, std::chrono::steady_clock::now()));
+      if (t % 8 == 0)
+        std::fprintf(stderr,
+                     "STAGESUB t=%llu anchor_us=%.1f mid_us=%.1f "
+                     "lookup_us=%.1f rebuild_us=%.1f propose_us=%.1f "
+                     "tail_us=%.1f\n",
+                     t, us_anchor.load() / t, us_mid.load() / t,
+                     us_lookup.load() / t, us_rebuild.load() / t,
+                     us_propose.load() / t, us_tail.load() / t);
+    }
     return true;
   }
   if (allow_subset && !SyncDraftVocab(error_msg))
@@ -2363,6 +2485,14 @@ bool Session::FinishDecode(const DecodeRequest& request,
     result->tokens.push_back(anchor);
     return true;
   }
+  // TEMPORARY measurement build (not for commit): GUFO_D2SETUP_PROF splits
+  // FinishDecode's decide window into greedy-prediction setup and the accept
+  // loop, and records which prediction path ran (batch copy vs
+  // GreedyMtpPredictions vs download).
+  const bool d2setup = std::getenv("GUFO_D2SETUP_PROF") != nullptr;
+  std::chrono::steady_clock::time_point st[3];
+  if (d2setup)
+    st[0] = std::chrono::steady_clock::now();
   sampler.Accept(static_cast<sampling::TokenId>(anchor));
   std::array<rocm::ArgmaxCandidate, rocm::Executor::kWideRows - 1> greedy{};
   if (gpu_greedy && pending.batch_predictions != nullptr) {
@@ -2372,6 +2502,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
                                std::span(chain).subspan(1), error_msg)) {
     return false;
   }
+  if (d2setup)
+    st[1] = std::chrono::steady_clock::now();
   std::uint32_t keep = 1;
   std::optional<std::int32_t> correction;
   std::optional<std::int32_t> stop_token;
@@ -2449,6 +2581,37 @@ bool Session::FinishDecode(const DecodeRequest& request,
       }
     }
   }
+  // TEMPORARY measurement build (not for commit): opt-in lenient greedy
+  // verification. GUFO_LENIENT=<logit margin>: at an exact-match rejection,
+  // accept the draft when (target top-1 logit - draft logit) <= margin.
+  // GUFO_LENIENT_DEPTH=1 scales the margin x0.5 at depth >= 8192 and x0.25
+  // at depth >= 65536. LOSSY by design; speed measurement only.
+  const float lenient_margin = [] {
+    const char* env = std::getenv("GUFO_LENIENT");
+    return env != nullptr ? std::atof(env) : 0.0F;
+  }();
+  const bool lenient_depth = std::getenv("GUFO_LENIENT_DEPTH") != nullptr;
+  const auto lenient_ok = [&](std::size_t i) {
+    if (lenient_margin <= 0.0F)
+      return false;
+    float eff = lenient_margin;
+    if (lenient_depth) {
+      const std::size_t depth = tokens_.size();
+      if (depth >= 65536)
+        eff *= 0.25F;
+      else if (depth >= 8192)
+        eff *= 0.5F;
+    }
+    const auto row =
+        std::span<const float>(verify_logits_).subspan(i * vocab, vocab);
+    float top1 = -std::numeric_limits<float>::infinity();
+    for (const float value : row)
+      top1 = std::max(top1, value);
+    // Row i verifies the draft that follows the accepted prefix chain[0..i];
+    // the candidate under judgment is chain[i + 1].
+    const float draft_logit = row[static_cast<std::size_t>(chain[i + 1])];
+    return top1 - draft_logit <= eff;
+  };
   while (!sampled && keep < k) {
     if (gpu_greedy && !cpu_rows) {
       const auto& prediction = greedy[keep - 1];
@@ -2472,6 +2635,13 @@ bool Session::FinishDecode(const DecodeRequest& request,
         break;
       }
       if (prediction.index != chain[keep]) {
+        if (lenient_margin > 0.0F && !is_stop(chain[keep])) {
+          // The compact path carries no per-token logit for the draft; pull
+          // the remaining rows once and let the exact path judge the margin.
+          if (!download_remaining(keep - 1))
+            return false;
+          continue;
+        }
         break;
       }
       sampler.Accept(static_cast<sampling::TokenId>(prediction.index));
@@ -2482,6 +2652,12 @@ bool Session::FinishDecode(const DecodeRequest& request,
                                           .subspan((keep - 1) * vocab, vocab),
                                       chain[keep], sampler, is_stop);
     if (decision != DraftDecision::kAccept) {
+      if (decision == DraftDecision::kReject && lenient_ok(keep - 1) &&
+          !is_stop(chain[keep])) {
+        sampler.Accept(static_cast<sampling::TokenId>(chain[keep]));
+        ++keep;
+        continue;
+      }
       result->stop = decision == DraftDecision::kStop;
       if (result->stop && sampler.config().logprobs) {
         auto copy = sampler;
@@ -2492,6 +2668,28 @@ bool Session::FinishDecode(const DecodeRequest& request,
       break;
     }
     ++keep;
+  }
+  if (d2setup) {
+    st[2] = std::chrono::steady_clock::now();
+    static std::atomic<unsigned long long> sn{0};
+    static std::atomic<double> s_setup{0}, s_loop{0};
+    const auto fus = [](std::chrono::steady_clock::time_point a,
+                        std::chrono::steady_clock::time_point b) {
+      return std::chrono::duration<double, std::micro>(b - a).count();
+    };
+    const unsigned long long t = ++sn;
+    s_setup.fetch_add(fus(st[0], st[1]));
+    s_loop.fetch_add(fus(st[1], st[2]));
+    if (t % 8 == 0)
+      std::fprintf(stderr,
+                   "D2SETUP t=%llu setup_us=%.1f loop_us=%.1f batch=%d "
+                   "gpg=%d gv=%d keep=%u k=%zu spec=%d mlr=%u pen=%d hp=%d\n",
+                   t, s_setup.load() / t, s_loop.load() / t,
+                   pending.batch_predictions != nullptr ? 1 : 0,
+                   gpu_greedy ? 1 : 0, gpu_verification ? 1 : 0, keep, k,
+                   pending.speculative ? 1 : 0, exec.max_logit_rows(),
+                   request.sampler->config().penalties_enabled() ? 1 : 0,
+                   exec.VerifyArgmaxHost() != nullptr ? 1 : 0);
   }
   if (sampler.config().logprobs) {
     const auto rows = keep - 1 + (stop_token ? 1 : 0);
@@ -2630,6 +2828,12 @@ bool Session::DecodeStep(std::size_t max_tokens,
     return false;
   }
   valid_ = false;
+  // TEMPORARY measurement build (not for commit): GUFO_STAGE_PROF=1 times
+  // the three decode stages per round. prep = host-only draft preparation
+  // (GPU idle), fwd = launch through stream drain (GPU verify), fin = host
+  // accept/commit/rollback enqueue.
+  const bool stage_prof = std::getenv("GUFO_STAGE_PROF") != nullptr;
+  const auto stage_t0 = std::chrono::steady_clock::now();
   const DecodeRequest request{.session = this,
                               .max_tokens = max_tokens,
                               .sampler = &sampler,
@@ -2645,6 +2849,7 @@ bool Session::DecodeStep(std::size_t max_tokens,
     valid_ = true;
     return true;
   }
+  const auto stage_t1 = std::chrono::steady_clock::now();
   if (pending.lookup != 0 || pending.grammar_draft != 0)
     BatchPolicy().SkipCycle();
   float* logits = !pending.speculative       ? logits_.data()
@@ -2653,6 +2858,16 @@ bool Session::DecodeStep(std::size_t max_tokens,
   auto& exec = *model_->executor_;
   if (D2Enabled())
     exec.ClearDflashFeatures(false);
+  // Opt this verification pass into recording its unpenalized argmax into
+  // the pinned buffer; a qualifying greedy chain then reads it without a
+  // launch or a second synchronization. Same gate as the batch scheduler's
+  // route; the wide route never takes it.
+  const bool verify_tail =
+      pending.speculative && pending.gpu_greedy && pending.chain.size() >= 2 &&
+      pending.chain.size() - 1 <=
+          std::min<std::size_t>(7, exec.max_logit_rows()) &&
+      !request.sampler->config().penalties_enabled();
+  exec.SetVerifyArgmaxWanted(verify_tail);
   if (pending.chain.size() > exec.max_verify()) {
     // A wide copy (PrepareDecode).
     if (!pending.gpu_verification)
@@ -2671,8 +2886,34 @@ bool Session::DecodeStep(std::size_t max_tokens,
                  error_msg)) {
     return false;
   }
+  // The verification pass recorded its own unpenalized argmax into the
+  // pinned buffer when opted in above.
+  if (verify_tail)
+    pending.batch_predictions = exec.VerifyArgmaxHost();
+  const auto stage_t2 = std::chrono::steady_clock::now();
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;
+  if (stage_prof && ok) {
+    const auto stage_t3 = std::chrono::steady_clock::now();
+    static std::atomic<unsigned long long> rounds{0};
+    static std::atomic<double> sum_prep{0};
+    static std::atomic<double> sum_fwd{0};
+    static std::atomic<double> sum_fin{0};
+    const auto us = [](std::chrono::steady_clock::time_point a,
+                       std::chrono::steady_clock::time_point b) {
+      return std::chrono::duration<double, std::micro>(b - a).count();
+    };
+    const unsigned long long t = ++rounds;
+    sum_prep.fetch_add(us(stage_t0, stage_t1));
+    sum_fwd.fetch_add(us(stage_t1, stage_t2));
+    sum_fin.fetch_add(us(stage_t2, stage_t3));
+    if (t % 8 == 0)
+      std::fprintf(stderr,
+                   "STAGEPROF t=%llu prep_us=%.1f fwd_us=%.1f fin_us=%.1f\n", t,
+                   sum_prep.load() / static_cast<double>(t),
+                   sum_fwd.load() / static_cast<double>(t),
+                   sum_fin.load() / static_cast<double>(t));
+  }
   return ok;
 }
 

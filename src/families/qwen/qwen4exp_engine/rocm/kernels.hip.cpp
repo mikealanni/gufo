@@ -1056,6 +1056,23 @@ __global__ void SiluScaleQ8Kernel(float* x, float scale, std::size_t count,
   QuantizeQ8_1Lane(v, x_q8, (i / k) * k_padded + i % k);
 }
 
+/// SwigluKernel over rows of `k` that also quantizes its output for the next
+/// projection (the shared expert's down) into unpadded Q8_1 rows (k % 32 == 0,
+/// so 32-lane groups are whole and stay within a row). The stored F32 keeps
+/// SwigluKernel's values bit for bit, so every other consumer is unchanged.
+__global__ void SwigluQ8PlainKernel(float* __restrict__ gate,
+                                    const float* __restrict__ up,
+                                    std::size_t count, void* x_q8) {
+  const std::size_t i =
+      blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+  if (i >= count) {
+    return;
+  }
+  const float v = SiluF(gate[i]) * up[i];
+  gate[i] = v;
+  QuantizeQ8_1Lane(v, x_q8, i);
+}
+
 /// out = silu(gate) * up as F16, four elements per thread.
 __global__ void SwigluHalfKernel(const float* __restrict__ gate,
                                  const float* __restrict__ up,
@@ -1933,6 +1950,12 @@ void Swiglu(float* gate, const float* up, std::size_t count,
             hipStream_t stream) {
   hipLaunchKernelGGL(SwigluKernel, dim3(Blocks(count)), dim3(kThreads), 0,
                      stream, gate, up, count);
+}
+
+void SwigluQ8Plain(float* gate, const float* up, std::size_t count, void* x_q8,
+                   hipStream_t stream) {
+  hipLaunchKernelGGL(SwigluQ8PlainKernel, dim3(Blocks(count)), dim3(kThreads),
+                     0, stream, gate, up, count, x_q8);
 }
 
 void SwigluHalf(const float* gate, const float* up, __half* out,

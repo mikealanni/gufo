@@ -9,11 +9,15 @@ import gguf
 import numpy as np
 
 Q4_K_TYPE = 12
+Q5_K_TYPE = 13
 Q6_K_TYPE = 14
 Q6_K_BLOCK_BYTES = 210
+Q5_K_BLOCK_BYTES = 176
 Q8_0_TYPE = 8
 ALIGN = 32
 TRUNK_NAMES = ("attn_qkv_gate", "ssm_out", "attn_q.", "attn_output", "attn_k.", "attn_v.")
+EXP_NAMES = ("ffn_gate_exps", "ffn_up_exps", "ffn_down_exps")
+EXP_CHUNK_BLOCKS = 65536
 COPY_CHUNK = 1 << 28
 Q4_K_BLOCK_BYTES = 144
 Q8_0_BLOCK_BYTES = 34
@@ -167,6 +171,38 @@ def dequantize_q6_k(buf, rows, cols):
     return out.reshape(rows, cols)
 
 
+def dequantize_q5_k(buf, rows, cols):
+    # Mirrors Q5Value in src/runtime/quant/ggml_dequant.cpp (canonical layout):
+    # block_q5_K = { u16 d; u16 dmin; u8 scales[12]; u8 qh[32]; u8 qs[128] }.
+    nb = rows * (cols // QK_K)
+    raw = buf.reshape(nb, Q5_K_BLOCK_BYTES)
+    d = raw[:, :2].copy().view(np.float16).astype(np.float32)
+    dmin = raw[:, 2:4].copy().view(np.float16).astype(np.float32)
+    scales = raw[:, 4:16]
+    qh = raw[:, 16:48]
+    qs = raw[:, 48:176]
+    sc8 = np.empty((nb, 8), np.uint8)
+    mn8 = np.empty((nb, 8), np.uint8)
+    for j in range(4):
+        sc8[:, j] = scales[:, j] & 0x3F
+        mn8[:, j] = scales[:, j + 4] & 0x3F
+    for j in range(4, 8):
+        sc8[:, j] = (scales[:, j + 4] & 0x0F) | ((scales[:, j - 4] >> 6) << 4)
+        mn8[:, j] = (scales[:, j + 4] >> 4) | ((scales[:, j] >> 6) << 4)
+    idx = np.arange(QK_K)
+    gg = idx // 64
+    wv = idx % 64
+    lane = wv % 32
+    lohalf = wv < 32
+    qb = qs[:, gg * 32 + lane]
+    quant4 = np.where(lohalf, qb & 0x0F, qb >> 4)
+    bit = (2 * gg + np.where(lohalf, 0, 1)).astype(np.uint8)
+    quant = quant4 + (((qh[:, lane] >> bit) & 1) << 4)
+    sis = 2 * gg + np.where(lohalf, 0, 1)
+    val = d * sc8[:, sis] * quant.astype(np.float32) - dmin * mn8[:, sis]
+    return val.reshape(rows, cols)
+
+
 def write_at(path, offset, data):
     fd = os.open(path, os.O_WRONLY)
     os.pwrite(fd, data.tobytes(), offset)
@@ -192,6 +228,14 @@ def run_task(task):
         packed = np.concatenate([quantize_q4_k(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
         write_at(out, dst, packed)
         return 1
+    if kind == "requant_q5k":
+        fd = os.open(src, os.O_RDONLY)
+        raw = np.frombuffer(os.pread(fd, size_or_rows * Q5_K_BLOCK_BYTES, src_offset), np.uint8)
+        os.close(fd)
+        x = dequantize_q5_k(raw, size_or_rows, QK_K).reshape(-1, QK_K)
+        packed = np.concatenate([quantize_q4_k(x[i:i + ENCODE_ROWS]) for i in range(0, len(x), ENCODE_ROWS)])
+        write_at(out, dst, packed)
+        return 1
     fi = os.open(src, os.O_RDONLY)
     fo = os.open(out, os.O_WRONLY)
     pos = 0
@@ -204,9 +248,10 @@ def run_task(task):
     return 1
 
 
-def is_trunk(tensor, shape, names=TRUNK_NAMES):
+def is_trunk(tensor, shape, names=TRUNK_NAMES, skip=()):
     return (
-        int(tensor.tensor_type) == Q8_0_TYPE
+        not any(tensor.name.startswith(f"blk.{n}.") for n in skip)
+        and int(tensor.tensor_type) == Q8_0_TYPE
         and len(shape) == 2
         and shape[0] % QK_K == 0
         and any(name in tensor.name for name in names)
@@ -221,9 +266,13 @@ def main():
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--type", choices=("q4k", "q6k"), default="q4k")
     parser.add_argument("--names", default=",".join(TRUNK_NAMES))
+    parser.add_argument("--skip-layers", default="", help="Comma list of layer indices kept in their source type.")
     parser.add_argument("--head-q4k", action="store_true", help="Requantize Q6_K output.weight to Q4_K.")
+    parser.add_argument("--exps", action="store_true", help="Requantize routed-expert Q5_K/Q6_K tensors (ffn_{gate,up,down}_exps) to Q4_K.")
+    parser.add_argument("--jobs", type=int, default=POOL_SIZE)
     args = parser.parse_args()
     names = tuple(args.names.split(","))
+    skip = tuple(x for x in args.skip_layers.split(",") if x)
     dst_type = Q6_K_TYPE if args.type == "q6k" else Q4_K_TYPE
     block_bytes = Q6_K_BLOCK_BYTES if args.type == "q6k" else Q4_K_BLOCK_BYTES
     src1 = args.shard1
@@ -238,7 +287,7 @@ def main():
     offset = 0
     for t in reader.tensors:
         shape = [int(x) for x in t.shape]
-        trunk = is_trunk(t, shape, names)
+        trunk = is_trunk(t, shape, names, skip)
         head4k = (
             args.head_q4k
             and t.name == "output.weight"
@@ -257,6 +306,26 @@ def main():
             for r0 in range(0, rows, chunk_rows):
                 nr = min(chunk_rows, rows - r0)
                 tasks.append(["requant_q6k", src1, out1, int(t.data_offset) + r0 * in_row_bytes, nr, cols, offset + r0 * out_row_bytes, Q4_K_TYPE])
+            offset += size
+            continue
+        exp4k = (
+            args.exps
+            and len(shape) == 3
+            and shape[-1] == QK_K
+            and any(name in t.name for name in EXP_NAMES)
+            and int(t.tensor_type) in (Q5_K_TYPE, Q6_K_TYPE)
+        )
+        if exp4k:
+            blocks = int(np.prod(shape)) // QK_K
+            size = blocks * Q4_K_BLOCK_BYTES
+            offset = (offset + ALIGN - 1) // ALIGN * ALIGN
+            infos.append((t.name, shape, Q4_K_TYPE, offset))
+            is_q6 = int(t.tensor_type) == Q6_K_TYPE
+            src_kind = "requant_q6k" if is_q6 else "requant_q5k"
+            src_bb = Q6_K_BLOCK_BYTES if is_q6 else Q5_K_BLOCK_BYTES
+            for b0 in range(0, blocks, EXP_CHUNK_BLOCKS):
+                nb = min(EXP_CHUNK_BLOCKS, blocks - b0)
+                tasks.append([src_kind, src1, out1, int(t.data_offset) + b0 * src_bb, nb, QK_K, offset + b0 * Q4_K_BLOCK_BYTES, Q4_K_TYPE])
             offset += size
             continue
         size = int(np.prod(shape)) // QK_K * block_bytes if trunk else int(t.n_bytes)
@@ -286,9 +355,12 @@ def main():
         os.remove(out2)
     os.symlink(src2, out2)
     start = time.time()
-    with mp.Pool(POOL_SIZE) as pool:
+    with mp.Pool(args.jobs) as pool:
+        done = 0
         for _ in pool.imap_unordered(run_task, [tuple(t) for t in tasks], chunksize=1):
-            pass
+            done += 1
+            if done % 50 == 0 or done == len(tasks):
+                print(f"  {done}/{len(tasks)} tasks {time.time() - start:.0f}s", flush=True)
     print(f"wrote {out1} in {time.time() - start:.0f}s")
 
 

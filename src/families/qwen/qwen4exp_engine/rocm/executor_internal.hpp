@@ -657,6 +657,15 @@ std::uint64_t Executor::WalkSnapshot(const SnapshotHeader& h,
          std::uint64_t{h.image_count} * sizeof(qwen::vision::ImageGrid);
 }
 
+// TEMPORARY measurement build (not for commit): GUFO_LAUNCH_PROF records the
+// activation-quantize launches (by return address) and mid-pass count-sync
+// waits made while a graph is being captured; Run() dumps them per capture.
+void qwen4exp_prof_add_q(const void* ret);
+void qwen4exp_prof_add_r();
+bool qwen4exp_prof_on();
+void qwen4exp_prof_dump();
+bool qwen4exp_prof_miss_take(unsigned long long cap);
+
 }  // namespace gufo::models::qwen4exp::rocm
 
 #endif  // GUFO_FAMILIES_QWEN_QWEN4EXP_ENGINE_EXECUTOR_INTERNAL_HPP_

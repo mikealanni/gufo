@@ -1,7 +1,11 @@
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <gufo/ext/experimental/weight_upload.hpp>
@@ -569,6 +573,23 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   }
   if (nmax == 0)
     return;
+  // TEMPORARY measurement build (not for commit): GUFO_D2EV_PROF splits the
+  // propose wall into GPU phases with stream events (pass = memcpys + the
+  // draft pass, sel = selector kernels + device-to-host copies).
+  const bool d2ev = std::getenv("GUFO_D2EV_PROF") != nullptr;
+  hipEvent_t ev0 = nullptr, ev1 = nullptr, ev2 = nullptr;
+  if (d2ev) {
+    static hipEvent_t s_ev0 = nullptr, s_ev1 = nullptr, s_ev2 = nullptr;
+    if (s_ev0 == nullptr) {
+      (void)hipEventCreateWithFlags(&s_ev0, hipEventDefault);
+      (void)hipEventCreateWithFlags(&s_ev1, hipEventDefault);
+      (void)hipEventCreateWithFlags(&s_ev2, hipEventDefault);
+    }
+    ev0 = s_ev0;
+    ev1 = s_ev1;
+    ev2 = s_ev2;
+    (void)hipEventRecord(ev0, s);
+  }
   Check(hipMemcpyAsync(D.d_anchor, D.h_in, 4 * ns, hipMemcpyHostToDevice, s),
         "anchor");
   Check(hipMemcpyAsync(D.d_pos, D.h_in + S, 4 * ns, hipMemcpyHostToDevice, s),
@@ -587,9 +608,27 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   for (int g = 0; g < ns; ++g)
     subset = subset && (req[g].n == 0 || req[g].subset);
 
+  // TEMPORARY measurement build (not for commit): GUFO_D2_PHASE_PROF records
+  // four stream events inside the pass (captured as graph nodes): layers,
+  // head, selector phases.
+  const bool d2ph = std::getenv("GUFO_D2_PHASE_PROF") != nullptr;
+  static hipEvent_t s_pe[1 + kLayers * 4 + 5] = {};
+  hipEvent_t(&pe)[1 + kLayers * 4 + 5] = s_pe;
+  if (d2ph && s_pe[0] == nullptr) {
+    for (int i = 0; i < 1 + kLayers * 4 + 5; ++i)
+      (void)hipEventCreateWithFlags(&s_pe[i], hipEventDefault);
+    std::fprintf(stderr,
+                 "D2DIM E=%d head_rows=%d prefix=%d q=%d kv=%d ff=%d coef=%d "
+                 "rows=%d\n",
+                 E, D.head_rows, D.target.prefix, sh.q(), sh.kv(), sh.ff,
+                 sh.conv_coef(), rows);
+  }
+
   const auto run_body = [&]() {
     // Every matrix is a K-quant: each producer writes the int8 copy its
     // consumer reads, no F16 copies.
+    if (d2ph)
+      (void)hipEventRecord(pe[0], s);
     d2::Embed(s, sh, D.target.token_embd, D.d_anchor, D.mask,
               D.layer[0].attn_norm, D.x, D.h, nullptr, ns, D.eps, D.Kq());
     for (int l = 0; l < kLayers; ++l) {
@@ -607,6 +646,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
       }
       d2::QkNormRope(s, sh, D.q, D.k, Y.q_norm, Y.k_norm, D.d_pos, D.theta,
                      D.eps, ns);
+      if (d2ph)
+        (void)hipEventRecord(pe[1 + l * 4], s);
       d2::AttnBatch ab{};
       ab.count = ns;
       for (int g = 0; g < ns; ++g) {
@@ -632,9 +673,13 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         aa.causal = D.causal;
       }
       d2::Attn(s, sh, ab);
+      if (d2ph)
+        (void)hipEventRecord(pe[2 + l * 4], s);
       D.Gemv(s, Y.wo, E, sh.q(), D.o16, D.y, rows, true, invariant);
       d2::ConvAddNorm(s, sh, D.y, D.coef, Y.aconv_base, D.x, Y.ffn_norm, D.h,
                       nullptr, rows, D.eps, D.Kq());
+      if (d2ph)
+        (void)hipEventRecord(pe[3 + l * 4], s);
       // MLP, wrapped in the MLP convolution
       D.Gemv(s, Y.fconv, sh.conv_coef(), E, D.h16, D.coef, rows, true,
              invariant);
@@ -654,6 +699,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
                       last ? D.out_norm : D.layer[l + 1].attn_norm, D.h,
                       last ? D.h16 : nullptr, rows, D.eps,
                       last ? d2::KqOut{} : D.Kq());
+      if (d2ph)
+        (void)hipEventRecord(pe[4 + l * 4], s);
     }
     const _Float16* hh = D.h16 + E;  // one session: rows 1..n of its block
     if (ns > 1) {
@@ -676,9 +723,15 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
       const int n = subset ? D.target.prefix : D.target.vocab;
       d2::GemvK(s, 10, 1, &w, &m, E, hh, &y, hrows, D.qa, D.qs, D.xs, D.xs16,
                 false, invariant);
+      if (d2ph)
+        (void)hipEventRecord(pe[1 + kLayers * 4 + 1], s);
       d2::TopK(s, D.logits, m, n, hrows, D.tk_ws, D.cand_v, D.cand_i,
                d2::kShortlist);
+      if (d2ph)
+        (void)hipEventRecord(pe[1 + kLayers * 4 + 2], s);
       d2::Rescore(s, sh, D.target.output, hh, D.cand_i, hrows, D.cand_x);
+      if (d2ph)
+        (void)hipEventRecord(pe[1 + kLayers * 4 + 3], s);
       if (subset) {
         d2::TableBatch tb{};
         for (int g = 0; g < ns; ++g)
@@ -695,6 +748,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         d2::Top16OfList(s, D.cand_x, D.cand_i, hrows, D.tk_vals, D.tk_ids);
       }
     }
+    if (d2ph)
+      (void)hipEventRecord(pe[1 + kLayers * 4], s);
     // the selector's GEMV reads the Q2_K head's int8 copy of the rows
     D.Gemv(s, D.sel_hidden, d2::kRank, E, hh, D.hid, hrows, true, invariant);
     d2::DequantRows256(s, D.scb.type, D.scb.w, D.tk_ids, hrows * d2::kTopK,
@@ -702,6 +757,8 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
     d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.tk_ids, hrows * d2::kTopK,
                        D.pred_f);
     d2::DequantRows256(s, D.pcb.type, D.pcb.w, D.d_anchor, ns, D.panc_f);
+    if (d2ph)
+      (void)hipEventRecord(pe[5 + kLayers * 4], s);
   };
 
   if (ns == 1) {
@@ -720,7 +777,25 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
                                subset ? static_cast<int>(st.table_count) : -1,
                                subset};
     auto it = D.propose_graphs.find(key);
-    if (it == D.propose_graphs.end()) {
+    // TEMPORARY measurement build (not for commit): GUFO_D2GRAPH_PROF counts
+    // propose-graph cache hits and misses; a miss re-captures the whole pass.
+    if (std::getenv("GUFO_D2GRAPH_PROF") != nullptr) {
+      static std::atomic<unsigned long long> hits{0};
+      static std::atomic<unsigned long long> misses{0};
+      if (it == D.propose_graphs.end())
+        ++misses;
+      else
+        ++hits;
+      const unsigned long long tot = hits.load() + misses.load();
+      if (tot % 64 == 0)
+        std::fprintf(stderr, "D2GRAPH t=%llu hits=%llu misses=%llu\n", tot,
+                     hits.load(), misses.load());
+    }
+    if (d2ph) {
+      // GUFO_D2_PHASE_PROF: run eagerly so the phase events live on the
+      // executed stream; event records inside a capture break it here.
+      run_body();
+    } else if (it == D.propose_graphs.end()) {
       if (D.propose_graphs.size() >= 32)
         D.ClearGraphs();
       hipGraph_t graph = nullptr;
@@ -744,14 +819,18 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
         }
       }
     }
-    if (it != D.propose_graphs.end()) {
-      Check(hipGraphLaunch(it->second, s), "propose graph launch");
-    } else {
-      run_body();
+    if (!d2ph) {
+      if (it != D.propose_graphs.end()) {
+        Check(hipGraphLaunch(it->second, s), "propose graph launch");
+      } else {
+        run_body();
+      }
     }
   } else {
     run_body();
   }
+  if (d2ev)
+    (void)hipEventRecord(ev1, s);
   d2::SelectBatch sb{};
   sb.count = 0;
   for (int g = 0; g < ns; ++g) {
@@ -797,9 +876,130 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
                          hipMemcpyDeviceToHost, s),
           "masses");
   }
+  if (d2ev)
+    (void)hipEventRecord(ev2, s);
   if (queued)
     queued();
   Check(hipStreamSynchronize(s), "propose sync");
+  // TEMPORARY measurement build (not for commit): latched HIP error probe.
+  {
+    const hipError_t lk = hipPeekAtLastError();
+    if (lk != hipSuccess)
+      std::fprintf(stderr, "D2LOCK peek=%d (%s)\n", static_cast<int>(lk),
+                   hipGetErrorString(lk));
+  }
+  if (d2ev) {
+    static std::atomic<unsigned long long> evn{0};
+    static std::atomic<double> ev_pass{0}, ev_sel{0}, ev_sync{0};
+    float ms = 0;
+    const unsigned long long t = ++evn;
+    if (hipEventElapsedTime(&ms, ev0, ev1) == hipSuccess)
+      ev_pass.fetch_add(static_cast<double>(ms) * 1000.0);
+    if (hipEventElapsedTime(&ms, ev1, ev2) == hipSuccess)
+      ev_sel.fetch_add(static_cast<double>(ms) * 1000.0);
+    if (t % 8 == 0)
+      std::fprintf(stderr, "D2EV t=%llu pass_us=%.1f sel_us=%.1f\n", t,
+                   ev_pass.load() / static_cast<double>(t),
+                   ev_sel.load() / static_cast<double>(t));
+  }
+  if (d2ph && !std::getenv("GUFO_D2_NO_DUMP")) {
+    static std::atomic<unsigned long long> phn{0};
+    static std::atomic<double> ph_pre{0}, ph_attn{0}, ph_wo{0}, ph_ffn{0},
+        ph_head{0}, ph_sel{0}, ph_gemm{0}, ph_topk{0}, ph_rsc{0}, ph_rst{0};
+    static std::atomic<double> ph_lmax{0};
+    static std::atomic<unsigned long long> ph_fail{0};
+    static std::atomic<int> ph_fidx{-1};
+    const unsigned long long t = ++phn;
+    if (t <= 3)
+      std::fprintf(stderr, "D2PH0 t=%llu enter\n", t);
+    // TEMPORARY measurement build (not for commit): latch-safe elapsed-time
+    // helper. A failed hipEventElapsedTime leaves its error latched, and the
+    // next kernel launch anywhere absorbs it; report and clear it here.
+    auto el = [&](int idx, hipEvent_t a, hipEvent_t b) -> double {
+      float ms = 0;
+      const hipError_t e = hipEventElapsedTime(&ms, a, b);
+      const hipError_t lk = hipGetLastError();
+      if (e != hipSuccess || lk != hipSuccess) {
+        if (ph_fidx.load() == -1)
+          ph_fidx.store(idx);
+        ++ph_fail;
+        return -1;
+      }
+      return static_cast<double>(ms) * 1000.0;
+    };
+    double pre = 0, attn = 0, wo = 0, ffn = 0, lmax = 0;
+    for (int l = 0; l < kLayers; ++l) {
+      const int b = 1 + l * 4;
+      const int prev = l == 0 ? 0 : b - 1;
+      double lp = 0;
+      const double v0 = el(b, pe[prev], pe[b]);
+      const double v1 = el(b + 1, pe[b], pe[b + 1]);
+      const double v2 = el(b + 2, pe[b + 1], pe[b + 2]);
+      const double v3 = el(b + 3, pe[b + 2], pe[b + 3]);
+      if (v0 >= 0) {
+        pre += v0;
+        lp += v0;
+      }
+      if (v1 >= 0) {
+        attn += v1;
+        lp += v1;
+      }
+      if (v2 >= 0) {
+        wo += v2;
+        lp += v2;
+      }
+      if (v3 >= 0) {
+        ffn += v3;
+        lp += v3;
+      }
+      if (lp > 0)
+        lmax = std::max(lmax, lp);
+    }
+    pre /= kLayers;
+    attn /= kLayers;
+    wo /= kLayers;
+    ffn /= kLayers;
+    ph_pre.fetch_add(pre);
+    ph_attn.fetch_add(attn);
+    ph_wo.fetch_add(wo);
+    ph_ffn.fetch_add(ffn);
+    ph_lmax.fetch_add(lmax);
+    const int hb = 1 + kLayers * 4;  // head-end boundary (pe[21])
+    const double vh = el(hb, pe[hb - 1], pe[hb]);
+    const double vs = el(hb + 4, pe[hb], pe[hb + 4]);
+    const double vg = el(hb + 1, pe[hb - 1], pe[hb + 1]);
+    const double vt = el(hb + 2, pe[hb + 1], pe[hb + 2]);
+    const double vr = el(hb + 3, pe[hb + 2], pe[hb + 3]);
+    const double vx = el(hb + 5, pe[hb + 3], pe[hb]);
+    if (vh >= 0)
+      ph_head.fetch_add(vh);
+    if (vs >= 0)
+      ph_sel.fetch_add(vs);
+    if (vg >= 0)
+      ph_gemm.fetch_add(vg);
+    if (vt >= 0)
+      ph_topk.fetch_add(vt);
+    if (vr >= 0)
+      ph_rsc.fetch_add(vr);
+    if (vx >= 0)
+      ph_rst.fetch_add(vx);
+    if (t <= 3)
+      std::fprintf(stderr, "D2PH1 t=%llu fail=%llu fidx=%d\n", t,
+                   ph_fail.load(), ph_fidx.load());
+    if (t % 8 == 0) {
+      const double d = static_cast<double>(t);
+      std::fprintf(stderr,
+                   "D2PH t=%llu pre_us=%.1f attn_us=%.1f wo_us=%.1f "
+                   "ffn_us=%.1f head_us=%.1f sel_us=%.1f gemv_us=%.1f "
+                   "topk_us=%.1f rsc_us=%.1f rst_us=%.1f layer_max=%.1f "
+                   "fail=%llu fidx=%d\n",
+                   t, ph_pre.load() / d, ph_attn.load() / d, ph_wo.load() / d,
+                   ph_ffn.load() / d, ph_head.load() / d, ph_sel.load() / d,
+                   ph_gemm.load() / d, ph_topk.load() / d, ph_rsc.load() / d,
+                   ph_rst.load() / d, ph_lmax.load() / d, ph_fail.load(),
+                   ph_fidx.load());
+    }
+  }
   for (int g = 0; g < ns; ++g) {
     Request& rq = req[g];
     const std::size_t o = static_cast<std::size_t>(off[g]);

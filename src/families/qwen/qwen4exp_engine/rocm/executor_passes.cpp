@@ -1,3 +1,8 @@
+// TEMPORARY measurement build (not for commit): GDNPROF/RBTAIL instrumentation.
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <utility>
 
@@ -93,6 +98,20 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
         return false;
       }
       session.graphs_.emplace(key, exec);
+      // TEMPORARY measurement build (not for commit): per-capture launch
+      // composition under GUFO_LAUNCH_PROF.
+      if (qwen4exp_prof_on()) {
+        qwen4exp_prof_dump();
+        std::fprintf(
+            stderr,
+            "LBUF mixed=%p xn=%p gdn_out=%p mixed_q8=%p "
+            "xn_q8=%p mrq={src=%p n=%u k=%u} xrq={src=%p n=%u k=%u}\n",
+            static_cast<const void*>(s_.mixed), static_cast<const void*>(s_.xn),
+            static_cast<const void*>(s_.gdn_out), s_.mixed_q8_1, s_.xn_q8_1,
+            static_cast<const void*>(mixed_q8_ready_.src), mixed_q8_ready_.n,
+            mixed_q8_ready_.k, static_cast<const void*>(xn_q8_ready_.src),
+            xn_q8_ready_.n, xn_q8_ready_.k);
+      }
     }
     if (!enqueued &&
         !Check(hipGraphLaunch(exec, stream_), "graph launch", error_msg)) {
@@ -332,13 +351,14 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
   const bool graph = (plan == nullptr || fused_steer) && !prefill_phase &&
                      n <= kVecBatch && pool_grid <= graph_pool_grid &&
                      session.position_ >= session.VisionLayout().PrefixLength();
-  const std::uint64_t key = static_cast<std::uint64_t>(n) |
-                            (static_cast<std::uint64_t>(n_logits) << 16) |
-                            (static_cast<std::uint64_t>(speculative) << 32) |
-                            (static_cast<std::uint64_t>(sparse) << 33) |
-                            (std::uint64_t{logits != nullptr} << 34) |
-                            (std::uint64_t{chain} << 36) |
-                            (std::uint64_t{fused_steer} << 37);
+  const std::uint64_t key =
+      static_cast<std::uint64_t>(n) |
+      (static_cast<std::uint64_t>(n_logits) << 16) |
+      (static_cast<std::uint64_t>(speculative) << 32) |
+      (static_cast<std::uint64_t>(sparse) << 33) |
+      (std::uint64_t{logits != nullptr} << 34) | (std::uint64_t{chain} << 36) |
+      (std::uint64_t{fused_steer} << 37) |
+      (std::uint64_t{verify_argmax_wanted_ && speculative} << 38);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
@@ -375,7 +395,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
                        first_layer, c.num_layers, error_msg, checkpoints,
                        graph) &&
            (plan == nullptr || n_logits == 0 ||
-            ReadLoraStatus(s_.logits, n_logits, error_msg));
+            ReadLoraStatus(s_.logits, n_logits, error_msg)) &&
+           VerifyArgmaxTail(n_logits, speculative);
   };
   // The prefix is already queued. Wait once before the suffix so recording
   // its graph can reuse these pinned rows while the eager pass executes.
@@ -1019,7 +1040,43 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
                                 bool chain, hipStream_t stream) const {
   const Config& c = config();
   const MixerHeads& heads = model_->trunk_heads();
+  // TEMPORARY measurement build (not for commit): GUFO_STAGE_PROF=1 splits
+  // the chained apply and the lazy restore into enqueue vs stream-sync cost.
+  const bool gprof = std::getenv("GUFO_STAGE_PROF") != nullptr;
+  const auto gnow = [] { return std::chrono::steady_clock::now(); };
+  const auto gut = gprof ? gnow() : std::chrono::steady_clock::time_point{};
+  const auto gus = [](std::chrono::steady_clock::time_point a,
+                      std::chrono::steady_clock::time_point b) {
+    return std::chrono::duration<double, std::micro>(b - a).count();
+  };
+  double g_enq = 0, g_sync = 0, g_cenq = 0, g_csync = 0;
+  bool g_chain = false, g_rest = false, g_emitted = false;
+  const auto gemit = [&] {
+    if (!gprof || g_emitted)
+      return;
+    g_emitted = true;
+    static std::atomic<unsigned long long> n{0};
+    static std::atomic<unsigned long long> nchain{0}, nrest{0};
+    static std::atomic<double> senq{0}, ssync{0}, scenq{0}, scsync{0};
+    const unsigned long long t = ++n;
+    if (g_chain)
+      nchain.fetch_add(1);
+    if (g_rest)
+      nrest.fetch_add(1);
+    senq.fetch_add(g_enq);
+    ssync.fetch_add(g_sync);
+    scenq.fetch_add(g_cenq);
+    scsync.fetch_add(g_csync);
+    if (t % 8 == 0)
+      std::fprintf(stderr,
+                   "GDNPROF t=%llu chain=%llu rest=%llu enq_us=%.1f "
+                   "sync_us=%.1f cenq_us=%.1f csync_us=%.1f\n",
+                   t, nchain.load(), nrest.load(), senq.load() / t,
+                   ssync.load() / t, scenq.load() / t, scsync.load() / t);
+  };
+  (void)gut;
   if (chain && (session.chain_rows_ != 0 || session.gdn_conv_pending_ != 0)) {
+    const auto c0 = gprof ? gnow() : std::chrono::steady_clock::time_point{};
     GdnChainLayers layers;
     for (const auto& l : session.linear_) {
       if (l.state == nullptr)
@@ -1049,13 +1106,21 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
           return false;
       }
     }
+    const auto c1 = gprof ? gnow() : std::chrono::steady_clock::time_point{};
     if (!Check(hipGetLastError(), "recurrent chain", error_msg) ||
         !Check(hipStreamSynchronize(stream), "recurrent chain", error_msg))
       return false;
+    if (gprof) {
+      g_cenq += gus(c0, c1);
+      g_csync += gus(c1, gnow());
+      g_chain = true;
+    }
   }
   const std::uint32_t keep = session.gdn_pending_.exchange(0);
-  if (keep == 0)
+  if (keep == 0) {
+    gemit();
     return true;
+  }
   const std::size_t conv_elems =
       static_cast<std::size_t>(c.ssm_conv_kernel - 1) * heads.SsmConvChannels();
   GdnRestoreLayers batch;
@@ -1072,6 +1137,7 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
     batch.conv[batch.count] = l.conv_state;
     batch.conv_src[batch.count++] = l.conv_snapshots.rows[keep - 1];
   }
+  const auto r0 = gprof ? gnow() : std::chrono::steady_clock::time_point{};
   const bool batched =
       fits && RestoreGdnLayers(batch, keep, heads.ssm_k, heads.ssm_v,
                                static_cast<std::uint32_t>(conv_elems), stream);
@@ -1088,8 +1154,17 @@ bool Executor::MaterializeGdnOn(const Session& session, std::string* error_msg,
                "conv rollback", error_msg))
       return false;
   }
-  return Check(hipGetLastError(), "state rollback", error_msg) &&
-         Check(hipStreamSynchronize(stream), "state rollback", error_msg);
+  const auto r1 = gprof ? gnow() : std::chrono::steady_clock::time_point{};
+  const bool done =
+      Check(hipGetLastError(), "state rollback", error_msg) &&
+      Check(hipStreamSynchronize(stream), "state rollback", error_msg);
+  if (gprof) {
+    g_enq += gus(r0, r1);
+    g_sync += gus(r1, gnow());
+    g_rest = true;
+    gemit();
+  }
+  return done;
 }
 
 bool Executor::Rollback(Session& session, std::uint32_t keep,
@@ -1252,8 +1327,22 @@ bool Executor::Rollback(Session& session, std::uint32_t keep,
   // A deferred frontier row is copied by FlushDeferredRows.
   if (defer_rows_)
     return true;
+  // TEMPORARY measurement build (not for commit): the tail sync's wait.
+  const bool rb_prof = std::getenv("GUFO_STAGE_PROF") != nullptr;
+  const auto rb_t0 = rb_prof ? std::chrono::steady_clock::now()
+                             : std::chrono::steady_clock::time_point{};
   if (!Check(hipStreamSynchronize(stream_), "rollback", error_msg)) {
     return false;
+  }
+  if (rb_prof) {
+    static std::atomic<unsigned long long> n{0};
+    static std::atomic<double> s{0};
+    const unsigned long long t = ++n;
+    s.fetch_add(std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - rb_t0)
+                    .count());
+    if (t % 8 == 0)
+      std::fprintf(stderr, "RBTAIL t=%llu sync_us=%.1f\n", t, s.load() / t);
   }
   if (logits != nullptr) {
     std::copy_n(logits_host_, c.vocab_size, logits);
@@ -1933,6 +2022,25 @@ bool Executor::GreedyMtpPredictions(std::span<ArgmaxCandidate> predictions,
   // Drain even after a failed download before releasing the upload source.
   const bool completed = Drained("greedy MTP verification", error_msg);
   return copied && completed;
+}
+
+bool Executor::VerifyArgmaxTail(std::uint32_t rows, bool speculative) const {
+  if (!speculative || !verify_argmax_wanted_ || rows == 0 ||
+      rows > kArgmaxParts || verify_argmax_dev_ == nullptr ||
+      s_.mtp_ids == nullptr)
+    return true;
+  const auto vocab = config().vocab_size;
+  // The same two launches GreedyMtpPredictions runs on its unpenalized
+  // route, recorded into this pass's graph so the decision needs no launch
+  // and no second synchronization.
+  gufo::hip::LaunchBatchedGPUArgmax(
+      s_.logits, s_.mtp_ids, rows, vocab,
+      {reinterpret_cast<float*>(s_.mtp_scratch_ids),
+       MtpCandidateWorkspaceSize(vocab)},
+      stream_);
+  GatherArgmaxCandidates(s_.logits, s_.mtp_ids, verify_argmax_dev_, rows, vocab,
+                         stream_);
+  return true;
 }
 
 bool Executor::CanCompactWideVerification(const sampling::SamplerState& sampler,

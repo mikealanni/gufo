@@ -471,6 +471,12 @@ public:
   /// them must not operate on it, nor read it: a pass may be recording a
   /// decode graph on it, or on the side stream it swaps in.
   [[nodiscard]] hipStream_t stream() const noexcept { return stream_; }
+  /// The non-blocking side stream: DFlash2's context store queues there so a
+  /// round does not end with a host wait on it; the next draft pass orders
+  /// behind the store's event. Not for use while recording a graph.
+  [[nodiscard]] hipStream_t beside_stream() const noexcept {
+    return beside_stream_;
+  }
   Executor(const Executor&) = delete;
   Executor& operator=(const Executor&) = delete;
 
@@ -632,6 +638,18 @@ public:
   /// synchronization.
   [[nodiscard]] bool BatchGreedyPredictions(
       std::span<ArgmaxCandidate> predictions, std::string* error_msg) const;
+  /// Pinned per-row plain argmax of the last verification pass's logit rows,
+  /// written by the pass itself (VerifyArgmaxTail). Valid until the next
+  /// verification pass; nullptr when the pinned buffer was not allocated.
+  [[nodiscard]] const ArgmaxCandidate* VerifyArgmaxHost() const noexcept {
+    return verify_argmax_host_;
+  }
+  /// Opts the next verification pass into recording its unpenalized argmax
+  /// into VerifyArgmaxHost (a distinct captured graph variant). Callers must
+  /// only opt in when the request takes the unpenalized greedy route.
+  void SetVerifyArgmaxWanted(bool wanted) const noexcept {
+    verify_argmax_wanted_ = wanted;
+  }
   /// Between BeginDeferredRows and FlushDeferredRows, one-row downloads of
   /// SelectBatchLogits and Rollback's frontier rows go to their own rows of
   /// the pinned logits buffer, and their passes skip the closing
@@ -773,6 +791,12 @@ public:
       std::span<ArgmaxCandidate> predictions,
       const sampling::SamplerState& sampler,
       std::span<const std::int32_t> drafts, std::string* error_msg) const;
+  /// Enqueues the unpenalized argmax + gather of a verification pass's first
+  /// `rows` logit rows into the pinned VerifyArgmaxHost buffer, inside the
+  /// pass's own launch sequence (and captured graph). No-op unless the pass
+  /// is speculative and the buffer exists.
+  [[nodiscard]] bool VerifyArgmaxTail(std::uint32_t rows,
+                                      bool speculative) const;
   [[nodiscard]] static bool CanCompactMtpVerification(
       const sampling::SamplerState& sampler);
   /// Candidate spans remain valid until this executor next verifies a
@@ -1522,10 +1546,11 @@ private:
     void* xn_q8_1;
     void* lo_q8_1;
     void* mixed_q8_1;
-    void* gdn_q8_1;  ///< by the GDN epilogue (ssm_out's input)
-    void* ctx_q8_1;  ///< by the attention output gate (attn_out's input)
-    void* x_q8t;     ///< tiled Q8 activations of a wide batch (W8A8 route)
-    void* head_q8;   ///< Q8_1 rows of one WMMA output-head launch (32)
+    void* gdn_q8_1;    ///< by the GDN epilogue (ssm_out's input)
+    void* ctx_q8_1;    ///< by the attention output gate (attn_out's input)
+    void* shexp_q8_1;  ///< by the fused SwiGLU (shexp_down's decode input)
+    void* x_q8t;       ///< tiled Q8 activations of a wide batch (W8A8 route)
+    void* head_q8;     ///< Q8_1 rows of one WMMA output-head launch (32)
     float* res;
     /// The residual as BF16 between a wide prefill pass's combines.
     std::uint16_t* res16;
@@ -1926,6 +1951,11 @@ private:
                : index;
   }
   MtpCandidateLogits* mtp_candidates_host_{nullptr};
+  /// Pinned verification argmax written by VerifyArgmaxTail: host view for
+  /// the engine and mapped device view for the captured kernels.
+  ArgmaxCandidate* verify_argmax_host_{nullptr};
+  ArgmaxCandidate* verify_argmax_dev_{nullptr};
+  mutable bool verify_argmax_wanted_{false};
   /// The model geometry allows the wide mixer route (see Combine).
   bool wide_mixer_{false};
   /// Set by Moe when its epilogue is left for the combine that follows.
@@ -2019,6 +2049,7 @@ private:
   };
   mutable ReadyRows xn_q8_ready_;
   mutable ReadyRows mixed_q8_ready_;
+  mutable ReadyRows shexp_q8_ready_;
   /// A decode combine left to the next mixer's one-launch HcMixQ8Fused
   /// (see Combine): HcCombineQ8_1's operands when Combine ran.
   struct PendingCombine {
@@ -2050,6 +2081,7 @@ private:
 
     ReadyRows xn_q8_ready_{};
     ReadyRows mixed_q8_ready_{};
+    ReadyRows shexp_q8_ready_{};
     /// See Combine: a decode combine handed to the next mixer's launch.
     PendingCombine pending_combine_{};
 

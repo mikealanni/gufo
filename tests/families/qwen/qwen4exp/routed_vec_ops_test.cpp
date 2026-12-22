@@ -416,14 +416,15 @@ int Bench(int reps, int only_slots) {
     std::vector<std::uint8_t*> sets;
     for (int i = 0; i < kSets; ++i)
       sets.push_back(Upload(MakeExperts(type, kExperts, 77U + i)));
-    for (const int slots : {16, 32, 64, 128, 176, 256}) {
+    for (const int slots : {8, 16, 24, 32, 40, 48, 56, 64, 128}) {
       if (only_slots > 0 && slots != only_slots)
         continue;
       const auto x = Inputs(slots, 5U);
       float* d_x = Upload(x);
       float* d_out =
           Upload(std::vector<float>(static_cast<std::size_t>(slots) * kRows));
-      for (const int distinct : {slots / 8, slots / 4, slots / 2, slots}) {
+      for (const int distinct :
+           {slots / 4, slots / 2, (3 * slots) / 4, slots}) {
         if (distinct < 1 || distinct > kExperts)
           continue;
         // reps routings: `distinct` random experts, every slot one of them
@@ -448,7 +449,11 @@ int Bench(int reps, int only_slots) {
         for (const int route :
              {0, (4 << 8) | (2 << 4), (4 << 8) | (8 << 4), (8 << 8) | (2 << 4),
               (1 << 12) | (4 << 8) | (2 << 4), (1 << 12) | (4 << 8) | (8 << 4),
-              (1 << 12) | (8 << 8) | (2 << 4)}) {
+              (1 << 12) | (8 << 8) | (2 << 4), (16 << 16) | (4 << 8) | (8 << 4),
+              (8 << 16) | (4 << 8) | (8 << 4), (4 << 16) | (4 << 8) | (8 << 4),
+              (2 << 16) | (4 << 8) | (8 << 4),
+              (8 << 16) | (1 << 12) | (4 << 8) | (2 << 4),
+              (4 << 16) | (1 << 12) | (4 << 8) | (2 << 4), -1}) {
           hipEvent_t start;
           hipEvent_t stop;
           CheckHip(hipEventCreate(&start), "event");

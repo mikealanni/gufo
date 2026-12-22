@@ -266,6 +266,11 @@ void SwigluHalfInPlace(const __half* gate, __half* up, std::size_t count,
 /// W8A8 tiled Q8 layout `out_q8`; false (nothing launched) unless k % 32 == 0.
 bool SwigluQ8Tiled(const float* gate, const float* up, void* out_q8,
                    std::size_t n_rows, std::size_t k, hipStream_t stream);
+/// Swiglu in place in `gate`, whose result also lands in `x_q8` as unpadded
+/// Q8_1 rows (count is a multiple of k, k % 32 == 0), so the next projection
+/// reads them instead of launching its own quantization pass.
+void SwigluQ8Plain(float* gate, const float* up, std::size_t count, void* x_q8,
+                   hipStream_t stream);
 /// x[i] *= sigmoid(g[i]).
 void SigmoidMul(float* x, const float* g, std::size_t count,
                 hipStream_t stream);

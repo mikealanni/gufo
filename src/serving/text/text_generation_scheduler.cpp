@@ -1883,6 +1883,8 @@ struct TextGenerationScheduler::Impl {
 
   void StepMultiTokenDecode(const std::shared_ptr<ScheduledRequest>& request) {
     consecutive_active_prefill_chunks = 0;
+    // TEMPORARY measurement build (not for commit): GUFO_STEP_PROF=1
+    const auto s_t0 = std::chrono::steady_clock::now();
     try {
       if (CompleteIfStopped(request)) {
         return;
@@ -1902,7 +1904,11 @@ struct TextGenerationScheduler::Impl {
       request->result.draft_accepted_tokens += step.draft_accepted_tokens;
       request->result.lookup_tokens += step.lookup_tokens;
       request->result.lookup_accepted_tokens += step.lookup_accepted_tokens;
-
+      // TEMPORARY measurement build (not for commit): GUFO_STEP_PROF=1
+      // decomposes the serving round step: engine wrapper+stages vs token
+      // publish vs progress logging.
+      const bool step_prof = std::getenv("GUFO_STEP_PROF") != nullptr;
+      const auto p_t1 = std::chrono::steady_clock::now();
       CheckPreviewResult(request, step);
       for (const auto& selection : step.selections) {
         if (!PublishDecodedSelection(request, selection)) {
@@ -1911,12 +1917,34 @@ struct TextGenerationScheduler::Impl {
         if (request->stop_filter.stopped())
           break;
       }
+      const auto p_t2 = std::chrono::steady_clock::now();
 
       request->result.decode_ms +=
           std::chrono::duration<double, std::milli>(Clock::now() - decode_start)
               .count();
       RecordSessionTime(*request);
       LogDecodeProgress(request);
+      if (step_prof) {
+        static std::atomic<unsigned long long> sn{0};
+        static std::atomic<double> s_pre{0}, s_dec{0}, s_pub{0}, s_log{0};
+        const auto us = [](std::chrono::steady_clock::time_point a,
+                           std::chrono::steady_clock::time_point b) {
+          return std::chrono::duration<double, std::micro>(b - a).count();
+        };
+        const unsigned long long t = ++sn;
+        s_pre.fetch_add(us(s_t0, decode_start));
+        s_dec.fetch_add(us(decode_start, p_t1));
+        s_pub.fetch_add(us(p_t1, p_t2));
+        s_log.fetch_add(us(p_t2, std::chrono::steady_clock::now()));
+        if (t % 8 == 0)
+          std::fprintf(stderr,
+                       "STEPDEC t=%llu pre_us=%.1f dec_us=%.1f pub_us=%.1f "
+                       "log_us=%.1f\n",
+                       t, s_pre.load() / static_cast<double>(t),
+                       s_dec.load() / static_cast<double>(t),
+                       s_pub.load() / static_cast<double>(t),
+                       s_log.load() / static_cast<double>(t));
+      }
       if (request->stop_filter.stopped()) {
         CompleteSuccess(request,
                         TextGenerationBackend::FinishReason::kStopSequence);
@@ -2337,6 +2365,29 @@ struct TextGenerationScheduler::Impl {
     }
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
         Clock::now() - start);
+    // TEMPORARY measurement build (not for commit): GUFO_STEP_PROF=1
+    // tracks the gap between decode units (scheduler loop time outside
+    // StepDecodeBatch).
+    if (std::getenv("GUFO_STEP_PROF") != nullptr) {
+      static std::atomic<long long> last_end{0};
+      static std::atomic<unsigned long long> un{0};
+      static std::atomic<double> s_gap{0}, s_unit{0};
+      const auto us_of = [](std::chrono::steady_clock::time_point tp) {
+        return std::chrono::duration_cast<std::chrono::microseconds>(
+                   tp.time_since_epoch())
+            .count();
+      };
+      const auto end_us = us_of(Clock::now());
+      const auto prev = last_end.exchange(end_us);
+      const unsigned long long t = ++un;
+      if (prev != 0)
+        s_gap.fetch_add(static_cast<double>(us_of(start) - prev));
+      s_unit.fetch_add(static_cast<double>(elapsed.count()));
+      if (t % 8 == 0)
+        std::fprintf(stderr, "UNITGAP t=%llu gap_us=%.1f unit_us=%.1f\n", t,
+                     t > 1 ? s_gap.load() / static_cast<double>(t - 1) : 0.0,
+                     s_unit.load() / static_cast<double>(t));
+    }
     std::size_t attempted = batch_size;
     for (auto& request : batch) {
       if (request->decode_waits_for_capture)

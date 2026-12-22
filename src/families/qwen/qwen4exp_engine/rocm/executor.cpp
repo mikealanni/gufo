@@ -1,5 +1,7 @@
 #include "src/families/qwen/qwen4exp_engine/rocm/executor.hpp"
 
+#include <dlfcn.h>
+
 #include <cstdio>
 #include <map>
 #include <mutex>
@@ -855,6 +857,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
   s.mixed_q8_1 = q8_1(hidden);
   s.gdn_q8_1 = q8_1(c.SsmValueDim());
   s.ctx_q8_1 = q8_1(c.AttentionQDim());
+  std::size_t shexp_cols = 0;
+  for (const auto& layer : model.layers())
+    shexp_cols =
+        std::max(shexp_cols, static_cast<std::size_t>(layer.shexp_up.rows));
+  s.shexp_q8_1 = shexp_cols != 0 ? q8_1(shexp_cols) : nullptr;
   e->hc_fused_state_ = Alloc<std::uint8_t>(
       a, e->options_.ops->hc_mix_q8_fused_state_bytes(), error_msg);
   e->gdn_fused_state_ = Alloc<std::uint8_t>(a, GdnFusedStateBytes(), error_msg);
@@ -1127,6 +1134,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
     std::construct_at(e->mtp_candidates_host_);
     e->mtp_candidates_host_->size =
         std::min<std::size_t>(c.vocab_size, kMtpCandidates);
+    if (!Check(
+            e->host_allocations_.Allocate(&e->verify_argmax_host_,
+                                          kWideRows * sizeof(ArgmaxCandidate)),
+            "pinned verify argmax", error_msg) ||
+        !Check(hipHostGetDevicePointer(
+                   reinterpret_cast<void**>(&e->verify_argmax_dev_),
+                   e->verify_argmax_host_, 0),
+               "mapped verify argmax", error_msg)) {
+      return nullptr;
+    }
     const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(
@@ -2224,7 +2241,8 @@ std::size_t Executor::DeferredScratchBytes() const {
 
 const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
                               std::uint32_t k) const {
-  for (const ReadyRows* r : {&xn_q8_ready_, &mixed_q8_ready_}) {
+  for (const ReadyRows* r :
+       {&xn_q8_ready_, &mixed_q8_ready_, &shexp_q8_ready_}) {
     if (r->src != nullptr && r->src == x && r->n == n_tokens && r->k == k) {
       return r->data;
     }
@@ -2235,7 +2253,69 @@ const void* Executor::ReadyQ8(const float* x, std::uint32_t n_tokens,
 void Executor::DropReadyQ8() const {
   xn_q8_ready_ = {};
   mixed_q8_ready_ = {};
+  shexp_q8_ready_ = {};
   pending_combine_ = {};  // a cancelled pass may have left one
+}
+
+// TEMPORARY measurement build (not for commit): GUFO_LAUNCH_PROF state.
+namespace {
+struct ProfSite {
+  const void* ret = nullptr;
+  unsigned long long n = 0;
+};
+ProfSite g_prof_sites[64];
+unsigned long long g_prof_rsync = 0;
+unsigned long long g_prof_miss = 0;
+}  // namespace
+
+bool qwen4exp_prof_miss_take(unsigned long long cap) {
+  return g_prof_miss++ < cap;
+}
+
+void qwen4exp_prof_add_q(const void* ret) {
+  for (auto& s : g_prof_sites)
+    if (s.ret == ret) {
+      ++s.n;
+      return;
+    }
+  for (auto& s : g_prof_sites)
+    if (s.ret == nullptr) {
+      s.ret = ret;
+      s.n = 1;
+      return;
+    }
+}
+
+void qwen4exp_prof_add_r() {
+  ++g_prof_rsync;
+}
+
+bool qwen4exp_prof_on() {
+  static const bool on = std::getenv("GUFO_LAUNCH_PROF") != nullptr;
+  return on;
+}
+
+void qwen4exp_prof_dump() {
+  for (const auto& s : g_prof_sites)
+    if (s.ret != nullptr) {
+      // TEMPORARY measurement build (not for commit): resolve the call site.
+      Dl_info info{};
+      const char* name = "?";
+      unsigned long long off = 0;
+      if (dladdr(s.ret, &info) != 0 && info.dli_sname != nullptr) {
+        name = info.dli_sname;
+        off = static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(s.ret) -
+            reinterpret_cast<uintptr_t>(info.dli_fbase));
+      }
+      std::fprintf(stderr, "LPROF site=%p off=%llu n=%llu fn=%s\n", s.ret, off,
+                   s.n, name);
+    }
+  std::fprintf(stderr, "LPROF routesync=%llu\n", g_prof_rsync);
+  for (auto& s : g_prof_sites)
+    s.ret = nullptr, s.n = 0;
+  g_prof_rsync = 0;
+  g_prof_miss = 0;
 }
 
 bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
@@ -2255,6 +2335,17 @@ bool Executor::Quantize(const float* x, std::uint32_t n_tokens, std::uint32_t k,
   // quantization; captured graphs replay the same alternation.
   void* slot = s_.x_q8[q8_slot_];
   q8_slot_ ^= 1u;
+  // TEMPORARY measurement build (not for commit): latched HIP error probe.
+  {
+    const hipError_t lk = hipPeekAtLastError();
+    if (lk != hipSuccess)
+      std::fprintf(stderr, "QLOCK peek=%d (%s) n=%u k=%u\n",
+                   static_cast<int>(lk), hipGetErrorString(lk), n_tokens, k);
+  }
+  // TEMPORARY measurement build (not for commit): count the launch per
+  // capture, tagged by call site.
+  if (capturing_ && qwen4exp_prof_on())
+    qwen4exp_prof_add_q(__builtin_return_address(0));
   if (qwen4exp_mmq_quantize_q8_1(x, slot, static_cast<int>(n_tokens),
                                  static_cast<int>(k), stream_) != 0) {
     AssignError(error_msg, "activation quantization failed");
