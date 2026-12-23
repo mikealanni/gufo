@@ -38,3 +38,8 @@ else()
     "-Wl,--version-script=${CMAKE_CURRENT_LIST_DIR}/exports.map"
     "-Wl,--no-undefined")
 endif()
+if(IREE_HAL_DRIVER_AMD_XDNA)
+  add_executable(gufo-nx-run EXCLUDE_FROM_ALL "${CMAKE_CURRENT_LIST_DIR}/../npu/nx_run.c")
+  get_target_property(_nx_libraries loom_text_embed LINK_LIBRARIES)
+  target_link_libraries(gufo-nx-run PRIVATE ${_nx_libraries})
+endif()

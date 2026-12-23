@@ -1,0 +1,1131 @@
+diff -ruN a/loom/src/loom/runtime/device/device.c b/loom/src/loom/runtime/device/device.c
+--- a/loom/src/loom/runtime/device/device.c	2026-11-21 17:00:37.000000000 -0600
++++ b/loom/src/loom/runtime/device/device.c	2026-12-23 15:26:35.407594436 -0600
+@@ -365,6 +365,10 @@
+   iree_hal_pool_family_access_t
+       families[2 * IREE_HAL_TOPOLOGY_MAX_DEVICE_COUNT];
+   iree_hal_pool_scope_t scope = {.families = families};
++  if (getenv("LOOM_WITH_XDNA"))
++    scope.host = (iree_hal_pool_host_access_t){
++        .access = IREE_HAL_MEMORY_ACCESS_ALL,
++        .modes = IREE_HAL_MAPPING_MODE_SCOPED};
+   iree_hal_queue_t* allocation_queue = NULL;
+   loom_runtime_pool_options_t pool_options = *options;
+   for (iree_host_size_t i = 0; i < group->device_count; ++i) {
+@@ -382,9 +386,14 @@
+     // Indirect launch counts can live in retained buffers or workspace.
+     families[scope.family_count++] = (iree_hal_pool_family_access_t){
+         .family = dispatch,
+-        .usage = IREE_HAL_BUFFER_USAGE_STORAGE |
++        .usage = (getenv("LOOM_WITH_XDNA") && i == 1)
++                     ? (IREE_HAL_BUFFER_USAGE_STORAGE | IREE_HAL_BUFFER_USAGE_TRANSFER)
++                     : (IREE_HAL_BUFFER_USAGE_STORAGE |
+                  IREE_HAL_BUFFER_USAGE_TRANSFER |
+-                 IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS,
++                 IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS),
++        .interfaces = (getenv("LOOM_WITH_XDNA") && i == 1)
++                          ? (UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_XDNA_SHIM_DMA)
++                          : 0,
+     };
+     if (dispatch != transfer) {
+       families[scope.family_count++] = (iree_hal_pool_family_access_t){
+diff -ruN a/loom/src/loom/runtime/device/pool.c b/loom/src/loom/runtime/device/pool.c
+--- a/loom/src/loom/runtime/device/pool.c	2026-11-21 17:00:37.000000000 -0600
++++ b/loom/src/loom/runtime/device/pool.c	2026-12-23 15:26:35.407874689 -0600
+@@ -3,6 +3,9 @@
+ // Licensed under the Apache License v2.0 with LLVM Exceptions.
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ 
++#include <stdio.h>
++#include <stdlib.h>
++
+ #include "loom/runtime/device/pool.h"
+ 
+ #include "iree/hal/memory/tlsf_pool.h"
+@@ -199,10 +202,16 @@
+   IREE_RETURN_IF_ERROR(
+       iree_allocator_malloc(host_allocator, sizeof(*pool), (void**)&pool));
+   pool->host_allocator = host_allocator;
+-  const iree_hal_slab_pool_options_t storage_options = {
++  static const iree_hal_external_storage_class_t kExportClasses[1] = {
++      {IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD, {0, 0}}};
++  iree_hal_slab_pool_options_t storage_options = {
+       .placement = placement,
+       .trace_name = IREE_SVL("loom-serve-storage-backing"),
+   };
++  if (getenv("LOOM_EXPORT_WEIGHTS")) {
++    storage_options.owned.exports.class_count = 1;
++    storage_options.owned.exports.classes = kExportClasses;
++  }
+   iree_status_t status = iree_ok_status();
+   if (options->elastic) {
+     status = loom_runtime_pool_initialize_elastic(
+@@ -211,6 +220,14 @@
+     status =
+         iree_hal_slab_pool_create(group, scope, &storage_options,
+                                   host_allocator, &pool->storage.allocator);
++    if (!iree_status_is_ok(status) && storage_options.owned.exports.class_count) {
++      iree_status_ignore(status);
++      storage_options.owned.exports.class_count = 0;
++      storage_options.owned.exports.classes = NULL;
++      status =
++          iree_hal_slab_pool_create(group, scope, &storage_options,
++                                    host_allocator, &pool->storage.allocator);
++    }
+     if (iree_status_is_ok(status)) {
+       status = loom_runtime_workspace_create(group, pool->storage.allocator,
+                                              &options->asan, host_allocator,
+diff -ruN a/loom/src/loom/serve/service/text/model.c b/loom/src/loom/serve/service/text/model.c
+--- a/loom/src/loom/serve/service/text/model.c	2026-11-21 17:00:37.000000000 -0600
++++ b/loom/src/loom/serve/service/text/model.c	2026-12-23 15:26:35.408161931 -0600
+@@ -6,7 +6,10 @@
+ 
+ // Shared source-defined text model residency and retained row state.
+ 
++#include <stdio.h>
++#include <stdlib.h>
+ #include "loom/serve/service/text/model.h"
++void nx_redo(const char* tag);
+ 
+ #include <stdlib.h>
+ #include <string.h>
+@@ -144,6 +147,7 @@
+ 
+ static iree_status_t loom_serve_text_load_prepare(
+     loom_serve_text_load_t* load) {
++  nx_redo("load_prepare");
+   loom_serve_text_model_t* model = load->model;
+   const loom_serve_text_options_t* options = &load->options;
+   if (options->mode == LOOM_SERVE_TEXT_MODE_GENERATE) {
+@@ -258,6 +262,7 @@
+ }
+ 
+ static iree_status_t loom_serve_text_load_bind(loom_serve_text_model_t* model) {
++  nx_redo("load_bind");
+   IREE_RETURN_IF_ERROR(loom_runtime_device_create_execution(
+       model->device_owner, model->pool, &model->execution));
+   IREE_RETURN_IF_ERROR(loom_serve_text_stages_bind(
+@@ -271,6 +276,7 @@
+ 
+ static iree_status_t loom_serve_text_load_activate(
+     loom_serve_text_load_t* load, loom_serve_text_load_flags_t flags) {
++  nx_redo("load_activate");
+   loom_serve_text_model_t* model = load->model;
+   if (!model->residency || model->warmup ||
+       !iree_any_bit_set(flags, LOOM_SERVE_TEXT_LOAD_FLAG_DEMAND)) {
+@@ -285,6 +291,7 @@
+ }
+ 
+ static iree_status_t loom_serve_text_load_link(loom_serve_text_load_t* load) {
++  nx_redo("load_link");
+   loom_serve_text_model_t* model = load->model;
+   iree_arena_initialize(loom_runtime_host_block_pool(
+                             loom_runtime_device_host(model->device_owner)),
+@@ -689,6 +696,7 @@
+     loom_runtime_device_t* device, loom_runtime_pool_t* pool,
+     const loom_serve_text_options_t* options, iree_allocator_t host_allocator,
+     loom_serve_text_model_t** out_model) {
++  nx_redo("alloc_start");
+   *out_model = NULL;
+   iree_notification_t notification;
+   iree_notification_initialize(&notification);
+@@ -889,6 +897,7 @@
+ }
+ 
+ iree_status_t loom_serve_text_model_activate(loom_serve_text_model_t* model) {
++  nx_redo("activate");
+   return loom_runtime_residency_activate(model->residency);
+ }
+ 
+@@ -911,6 +920,7 @@
+     loom_serve_text_model_t* model, iree_string_view_t body,
+     uint64_t request_id, iree_vm_buffer_t* tokens,
+     iree_vm_buffer_t** out_options) {
++  nx_redo("prepare_request");
+   return loom_serve_text_control_prepare_request(
+       &model->control, &model->source, body, request_id, tokens,
+       model->host_allocator, out_options);
+@@ -1201,12 +1211,83 @@
+                                 iree_vm_variant_span_empty());
+ }
+ 
++
++void nx_redo(const char* tag);
++#include <dlfcn.h>
++#include <pthread.h>
++#include <time.h>
++static iree_hal_queue_t* xh_queue = NULL;
++static iree_hal_buffer_t* xh_buf = NULL;
++static iree_hal_buffer_t* xh_bufs[3] = {0};
++static unsigned long long xh_off = 0;
++static unsigned long long xh_flag_addr = 0;
++static int xh_write(unsigned long long unused, unsigned value) {
++  (void)unused;
++  if (!xh_queue || !xh_buf) return -1;
++  int rc = 0;
++  const uint32_t pattern = value;
++  for (int k = 0; k < 3; ++k) {
++    if (!xh_bufs[k]) continue;
++    iree_hal_fill_region_t region = {.row_length = 4, .row_count = 1, .slice_count = 1};
++    iree_hal_transfer_operation_t op = {
++        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_FILL,
++        .fill = {.target_buffer = xh_bufs[k],
++                 .target_offset = (iree_device_size_t)xh_off,
++                 .region = &region,
++                 .pattern = &pattern,
++                 .pattern_length = sizeof(pattern)},
++    };
++    iree_status_t st = iree_hal_queue_transfer(
++        xh_queue, iree_hal_semaphore_list_empty(), iree_hal_semaphore_list_empty(),
++        1, &op, NULL);
++    if (!iree_status_is_ok(st)) {
++      fprintf(stderr, "XH fill buf %d: ", k);
++      iree_status_fprint(stderr, st);
++      iree_status_ignore(st);
++      rc = -2;
++    }
++  }
++  return rc;
++}
++static void* xh_delayed(void* arg) {
++  (void)arg;
++  struct timespec ts = {0, 300 * 1000 * 1000};
++  nanosleep(&ts, NULL);
++  xh_write(xh_flag_addr, 1);
++  return NULL;
++}
++static unsigned long long xh_buffer_address(iree_hal_buffer_t* b) {
++  const iree_hal_buffer_memory_view_t mv = iree_hal_buffer_memory_view(b);
++  if (!mv.contract) return 0;
++  for (uint32_t sc = 0; sc < mv.contract->scope_count; ++sc) {
++    const uint16_t idx = mv.contract->scopes[sc].bindings[IREE_HAL_BUFFER_INTERFACE_DEVICE_ADDRESS];
++    if (idx == IREE_HAL_BUFFER_NATIVE_BINDING_INDEX_NONE) continue;
++    const iree_hal_buffer_native_binding_slot_t slot = {.index = idx, .type = IREE_HAL_BUFFER_INTERFACE_DEVICE_ADDRESS};
++    return iree_hal_buffer_memory_native_binding(&mv, slot).device_address;
++  }
++  return 0;
++}
++
++
++#include "npu_xchg.inc"
++
+ iree_status_t loom_serve_text_model_submit_epoch(
+     loom_serve_text_model_t* model, iree_host_size_t span_count,
+     const loom_serve_text_span_t* spans, const uint32_t* output_limits,
+     const loom_serve_text_continuation_t* continuation,
+     loom_serve_text_capture_t** out_capture,
+     loom_runtime_execution_frontier_t* out_frontier) {
++  nx_redo("submit_epoch");
++  nx_epoch_begin(model);
++  if (__atomic_load_n(&g_nx_failed, __ATOMIC_ACQUIRE)) {
++    fprintf(stderr, "NPU exchange failed; refusing to submit the epoch\n");
++    return iree_make_status(IREE_STATUS_ABORTED, "NPU exchange failed");
++  }
++  if (getenv("LOOM_EXCHANGE_TEST") && xh_flag_addr) {
++    pthread_t th;
++    pthread_create(&th, NULL, xh_delayed, NULL);
++    pthread_detach(th);
++  }
+   *out_frontier = (loom_runtime_execution_frontier_t){0};
+   if (out_capture) {
+     *out_capture = NULL;
+@@ -1303,6 +1384,7 @@
+     extents[i] = (uint32_t)span->token_count;
+     model->rows[span->row_index]->planning.first = i;
+     token_count += span->token_count;
++    g_nx_ntok = (uint32_t)token_count;
+     proposes |= generates;
+     has_media_input |= span->media != NULL;
+   }
+@@ -1621,8 +1703,115 @@
+   return status;
+ }
+ 
++
+ iree_status_t loom_serve_text_model_complete_epoch(
+     loom_serve_text_model_t* model, loom_serve_text_result_t* out_results) {
++  if (__atomic_load_n(&g_nx_failed, __ATOMIC_ACQUIRE) ||
++      (g_nx.started && __atomic_load_n(&g_nx.flags[19], __ATOMIC_ACQUIRE))) {
++    return iree_make_status(IREE_STATUS_ABORTED,
++                            "NPU exchange failed; this epoch's output is invalid");
++  }
++  if (getenv("LOOM_EXCHANGE_TEST") && xh_flag_addr) {
++    xh_write(xh_flag_addr, 0);
++  }
++  {
++    static int exchange_done = 0;
++    if (getenv("LOOM_EXCHANGE_BW")) {
++      static int bw_done = 0;
++      if (!bw_done) {
++        bw_done = 1;
++        iree_hal_queue_params_t qp2;
++        iree_hal_queue_params_initialize(&qp2);
++        iree_hal_queue_t* q2 = NULL;
++        iree_status_t qs2 = iree_hal_queue_acquire(
++            loom_runtime_execution_transfer_family(model->execution), &qp2, &q2);
++        iree_hal_semaphore_t* sem = NULL;
++        if (iree_status_is_ok(qs2))
++          qs2 = iree_hal_semaphore_create(model->device, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0,
++                                          IREE_HAL_SEMAPHORE_FLAG_DEFAULT, &sem);
++        const size_t kDown = 64u << 20, kUp = 32u << 20;
++        char* host = (char*)malloc(kDown);
++        memset(host, 1, kDown);
++        uint64_t value = 0;
++        for (int rep = 0; iree_status_is_ok(qs2) && rep < 4; ++rep) {
++          for (int dir = 0; dir < 2 && iree_status_is_ok(qs2); ++dir) {
++            const size_t len = dir ? kUp : kDown;
++            iree_hal_transfer_region_t region = {.row_length = len, .row_count = 1, .slice_count = 1};
++            iree_hal_transfer_operation_t op;
++            memset(&op, 0, sizeof(op));
++            if (dir) {
++              op.type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD;
++              op.upload.source = host;
++              op.upload.target_buffer = model->state.epoch.buffers[3];
++              op.upload.target_offset = 1ull << 30;
++              op.upload.region = &region;
++            } else {
++              op.type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD;
++              op.download.source_buffer = model->state.epoch.buffers[3];
++              op.download.source_offset = 1ull << 30;
++              op.download.target = host;
++              op.download.region = &region;
++            }
++            ++value;
++            iree_hal_semaphore_list_t sig = {1, &sem, &value};
++            struct timespec t0, t1;
++            clock_gettime(CLOCK_MONOTONIC, &t0);
++            qs2 = iree_hal_queue_transfer(q2, iree_hal_semaphore_list_empty(), sig, 1, &op, NULL);
++            if (iree_status_is_ok(qs2))
++              qs2 = iree_hal_semaphore_wait(sem, value, iree_infinite_timeout(), 0);
++            clock_gettime(CLOCK_MONOTONIC, &t1);
++            const double ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++            fprintf(stderr, "XH BW %s %zu MB %.2f ms %.1f GB/s\n", dir ? "up" : "down", len >> 20, ms,
++                    (double)len / 1e9 / (ms / 1e3));
++          }
++        }
++        if (!iree_status_is_ok(qs2)) { iree_status_fprint(stderr, qs2); iree_status_ignore(qs2); }
++      }
++    }
++    if (!xh_flag_addr && getenv("LOOM_EXCHANGE_TEST")) {
++      iree_hal_buffer_t* eb = model->state.epoch.buffers[1];
++      iree_hal_queue_params_t qp;
++      iree_hal_queue_params_initialize(&qp);
++      iree_status_t qs = iree_hal_queue_acquire(
++          loom_runtime_execution_transfer_family(model->execution), &qp, &xh_queue);
++      if (!iree_status_is_ok(qs)) {
++        iree_status_fprint(stderr, qs);
++        iree_status_ignore(qs);
++      } else {
++        xh_buf = eb;
++        xh_bufs[0] = model->state.epoch.buffers[0];
++        xh_bufs[1] = model->state.epoch.buffers[1];
++        xh_bufs[2] = model->state.epoch.buffers[3];
++        xh_off = 1834976ull;
++        xh_flag_addr = 1;
++      }
++      fprintf(stderr, "XH queue %p off %llu\n", (void*)xh_queue, xh_off);
++    }
++    if (!exchange_done && getenv("LOOM_EXCHANGE_DEBUG")) {
++      exchange_done = 1;
++      for (iree_host_size_t i = 0; i < 6; ++i) {
++        iree_hal_buffer_t* b = model->state.epoch.buffers[i];
++        if (!b) continue;
++        const iree_hal_buffer_memory_view_t mv = iree_hal_buffer_memory_view(b);
++        uint64_t found = 0;
++        int found_scope = -1;
++        if (mv.contract) {
++          for (uint32_t sc = 0; sc < mv.contract->scope_count; ++sc) {
++            const uint16_t idx = mv.contract->scopes[sc].bindings[IREE_HAL_BUFFER_INTERFACE_DEVICE_ADDRESS];
++            if (idx == IREE_HAL_BUFFER_NATIVE_BINDING_INDEX_NONE) continue;
++            const iree_hal_buffer_native_binding_slot_t slot = {
++                .index = idx, .type = IREE_HAL_BUFFER_INTERFACE_DEVICE_ADDRESS};
++            found = iree_hal_buffer_memory_native_binding(&mv, slot).device_address;
++            found_scope = (int)sc;
++            break;
++          }
++        }
++        fprintf(stderr, "LOOM_EXCHANGE epoch %zu len %llu addr %llx scope %d contract %d\n", i,
++                (unsigned long long)iree_hal_buffer_byte_length(b),
++                (unsigned long long)found, found_scope, mv.contract != NULL);
++      }
++    }
++  }
+   const loom_serve_text_media_epoch_t* media = &model->invocation.media;
+   iree_vm_buffer_t* media_plan =
+       media->plan ? media->plan : model->control.host.buffers[TEXT_HOST_INPUT];
+diff -ruN a/loom/src/loom/serve/service/text/npu_xchg.inc b/loom/src/loom/serve/service/text/npu_xchg.inc
+--- a/loom/src/loom/serve/service/text/npu_xchg.inc	1969-12-31 18:00:00.000000000 -0600
++++ b/loom/src/loom/serve/service/text/npu_xchg.inc	2026-12-23 15:26:55.278373985 -0600
+@@ -0,0 +1,387 @@
++#include <fcntl.h>
++#include <unistd.h>
++typedef struct {
++  int started;
++  volatile int32_t* flags;
++  iree_hal_buffer_t* arena;
++  iree_hal_buffer_t* imp;
++  iree_hal_device_group_t* grp;
++  iree_device_size_t base;
++  iree_hal_device_t* npu;
++  iree_hal_queue_t* queue;
++  iree_hal_executable_t* exe;
++  iree_hal_executable_function_t fn;
++  iree_hal_semaphore_t* sem;
++  uint64_t sem_value;
++  uint64_t calls;
++  double busy_ms;
++  double kind_ms[8];
++  uint64_t kind_n[8];
++} npu_xchg_t;
++static npu_xchg_t g_nx;
++static volatile uint32_t g_nx_ntok;
++#define NX_MAX_KINDS 8
++#define NX_MAX_GROUPS 4
++#define NX_MAX_WEIGHTS 8
++typedef struct { uint64_t base, slot, div, dmul, mod, mmul, len; } nx_bind_t;
++typedef struct {
++  int slot_add, slot_mul, slot_div_mul, slot_div;
++  uint32_t calls, per_tokens;
++  int publish;
++  nx_bind_t bind[3];
++} nx_group_t;
++typedef struct {
++  char elf[512];
++  uint64_t tail, clear, base;
++  struct { int count; nx_group_t group[NX_MAX_GROUPS]; } kind[NX_MAX_KINDS];
++  int weights_count;
++  struct { uint64_t offset, capacity; char path[512]; } weights[NX_MAX_WEIGHTS];
++} nx_manifest_t;
++static nx_manifest_t g_nxm;
++static int g_nx_failed;
++static int (*g_nx_plugin_kick)(int layer);
++static int g_nx_manifest;
++#define NX_PLUGIN_STACKED_AT (1200ull << 20)
++
++static int nx_path(char* out, size_t cap, const char* manifest, const char* file) {
++  const char* slash = strrchr(manifest, '/');
++  const int dir = (file[0] == '/' || !slash) ? 0 : (int)(slash - manifest + 1);
++  const int n = snprintf(out, cap, "%.*s%s", dir, manifest, file);
++  return n > 0 && (size_t)n < cap ? 0 : -1;
++}
++
++static int nx_manifest_load(const char* path) {
++  FILE* f = fopen(path, "r");
++  if (!f) { fprintf(stderr, "NX manifest open failed: %s\n", path); return -1; }
++  memset(&g_nxm, 0, sizeof g_nxm);
++  char line[1024], file[512];
++  nx_group_t* group = NULL;
++  int binds = 0, rc = 0, number = 0;
++  while (!rc && fgets(line, sizeof line, f)) {
++    ++number;
++    char key[32];
++    if (sscanf(line, "%31s", key) != 1 || key[0] == '#') continue;
++    unsigned long long v[7];
++    int kind = 0;
++    if (!strcmp(key, "elf") && sscanf(line, "%*s %511s", file) == 1) {
++      rc = nx_path(g_nxm.elf, sizeof g_nxm.elf, path, file);
++    } else if (!strcmp(key, "tail") && sscanf(line, "%*s %llu %llu", &v[0], &v[1]) == 2) {
++      g_nxm.tail = v[0];
++      g_nxm.clear = v[1];
++    } else if (!strcmp(key, "base") && sscanf(line, "%*s %llu", &v[0]) == 1) {
++      g_nxm.base = v[0];
++    } else if (!strcmp(key, "weights") && g_nxm.weights_count < NX_MAX_WEIGHTS &&
++               sscanf(line, "%*s %llu %llu %511s", &v[0], &v[1], file) == 3) {
++      const int i = g_nxm.weights_count++;
++      g_nxm.weights[i].offset = v[0];
++      g_nxm.weights[i].capacity = v[1];
++      rc = nx_path(g_nxm.weights[i].path, sizeof g_nxm.weights[i].path, path, file);
++    } else if (!strcmp(key, "group")) {
++      nx_group_t g = {0};
++      if (sscanf(line, "%*s %d %d %d %d %d %u %u %d", &kind, &g.slot_add, &g.slot_mul,
++                 &g.slot_div_mul, &g.slot_div, &g.calls, &g.per_tokens, &g.publish) != 8 ||
++          kind <= 0 || kind >= NX_MAX_KINDS || g.slot_div <= 0 || !g.calls ||
++          g_nxm.kind[kind].count >= NX_MAX_GROUPS || (group && binds != 3)) {
++        rc = -1;
++      } else {
++        group = &g_nxm.kind[kind].group[g_nxm.kind[kind].count++];
++        *group = g;
++        binds = 0;
++      }
++    } else if (!strcmp(key, "bind") && group && binds < 3 &&
++               sscanf(line, "%*s %llu %llu %llu %llu %llu %llu %llu", &v[0], &v[1], &v[2],
++                      &v[3], &v[4], &v[5], &v[6]) == 7 && v[2] && v[4] && v[6]) {
++      group->bind[binds++] = (nx_bind_t){v[0], v[1], v[2], v[3], v[4], v[5], v[6]};
++    } else {
++      rc = -1;
++    }
++  }
++  fclose(f);
++  if (!rc && (!g_nxm.elf[0] || g_nxm.tail != 1879048192ull || g_nxm.clear > g_nxm.tail || !group || binds != 3)) rc = -1;
++  if (rc) fprintf(stderr, "NX manifest invalid: %s line %d\n", path, number);
++  return rc;
++}
++
++static int nx_dispatch(const nx_group_t* g, int layer, uint32_t chunk, int wait) {
++  const uint64_t slot = (uint64_t)(g->slot_add + g->slot_mul * layer + g->slot_div_mul * (layer / g->slot_div));
++  iree_hal_buffer_ref_t binds[3];
++  for (int i = 0; i < 3; ++i) {
++    const nx_bind_t* b = &g->bind[i];
++    const uint64_t offset = b->base + slot * b->slot + (chunk / b->div) * b->dmul + (chunk % b->mod) * b->mmul;
++    if (offset + b->len > g_nxm.tail) {
++      fprintf(stderr, "NX binding outside the exchange: layer %d chunk %u\n", layer, chunk);
++      return -1;
++    }
++    binds[i] = iree_hal_make_buffer_ref(g_nx.imp, offset, b->len);
++  }
++  const uint64_t v = ++g_nx.sem_value;
++  iree_hal_semaphore_list_t sig = {1, &g_nx.sem, (uint64_t*)&v};
++  iree_status_t st = iree_hal_queue_dispatch(
++      g_nx.queue, iree_hal_semaphore_list_empty(), sig, g_nx.exe, g_nx.fn,
++      iree_hal_make_static_dispatch_config(1, 1, 1), iree_const_byte_span_empty(),
++      (iree_hal_buffer_ref_list_t){3, binds}, NULL, IREE_HAL_DISPATCH_FLAG_NONE);
++  if (iree_status_is_ok(st) && wait) st = iree_hal_semaphore_wait(g_nx.sem, v, iree_make_timeout_ms(20000), IREE_ASYNC_WAIT_FLAG_NONE);
++  if (!iree_status_is_ok(st)) {
++    iree_status_fprint(stderr, st);
++    iree_status_ignore(st);
++    return -1;
++  }
++  return 0;
++}
++
++extern iree_hal_pool_t* nx_pool;
++static void* nx_thread(void* arg) {
++  (void)arg;
++  int32_t last = 0;
++  uint32_t idle = 0;
++  for (;;) {
++    int32_t door = g_nx.flags[0];
++    if (door < last) last = 0;
++    if (door == last) {
++      if (++idle > 50000) {
++        struct timespec nap = {0, 50000};
++        nanosleep(&nap, NULL);
++      } else {
++        __builtin_ia32_pause();
++      }
++      continue;
++    }
++    idle = 0;
++    struct timespec t0, t1;
++    clock_gettime(CLOCK_MONOTONIC, &t0);
++    const int kind = door % 8;
++    const int layer = door / 8;
++    const uint32_t sent = (uint32_t)g_nx.flags[20];
++    const uint32_t ntk = sent ? sent : g_nx_ntok;
++    const int plugged = g_nx_plugin_kick && (kind == 3 || !g_nx_manifest);
++    int rc = g_nxm.kind[kind].count || plugged ? 0 : -1;
++    if (plugged) rc = g_nx_plugin_kick(layer);
++    for (int i = 0; i < g_nxm.kind[kind].count && !rc; ++i) {
++      const nx_group_t* g = &g_nxm.kind[kind].group[i];
++      const uint32_t calls = g->per_tokens ? g->calls * ((ntk + g->per_tokens - 1) / g->per_tokens) : g->calls;
++      for (uint32_t c = 0; c < calls && !rc; ++c) rc = nx_dispatch(g, layer, c, c == calls - 1);
++      if (g->publish) __atomic_store_n(&g_nx.flags[g->publish], door, __ATOMIC_RELEASE);
++    }
++    if (rc) {
++      fprintf(stderr, "NX call failed: kind %d layer %d\n", kind, layer);
++      __atomic_store_n(&g_nx_failed, 1, __ATOMIC_RELEASE);
++      for (int i = 0; i < g_nxm.kind[kind].count; ++i)
++        if (g_nxm.kind[kind].group[i].publish)
++          __atomic_store_n(&g_nx.flags[g_nxm.kind[kind].group[i].publish], door, __ATOMIC_RELEASE);
++    }
++    clock_gettime(CLOCK_MONOTONIC, &t1);
++    g_nx.busy_ms += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++    g_nx.kind_ms[kind] += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++    ++g_nx.kind_n[kind];
++    ++g_nx.calls;
++    last = door;
++    __atomic_store_n(&g_nx.flags[16], door, __ATOMIC_RELEASE);
++  }
++  return NULL;
++}
++
++
++#include <dlfcn.h>
++#include "iree/tooling/device_util.h"
++#include "iree/async/frontier_tracker.h"
++#include "iree/async/util/proactor_pool.h"
++#include "iree/hal/slab_pool.h"
++static int nx_make_fresh(void) {
++  iree_hal_driver_t* driver = NULL;
++  iree_status_t st = iree_hal_driver_registry_acquire_driver(iree_hal_available_driver_registry(), iree_make_cstring_view("xdna"), &driver);
++  iree_async_proactor_pool_t* pp = NULL;
++  if (iree_status_is_ok(st)) st = iree_async_proactor_pool_create(1, NULL, iree_async_proactor_pool_options_default(), iree_allocator_system(), &pp);
++  iree_hal_device_create_params_t params = iree_hal_device_create_params_default();
++  params.proactor_pool = pp;
++  iree_host_size_t count = 0; iree_hal_device_info_t* infos = NULL;
++  if (iree_status_is_ok(st)) st = iree_hal_driver_query_available_devices(driver, iree_make_cstring_view("xdna"), iree_allocator_system(), &count, &infos);
++  iree_string_pair_t pair = {iree_make_cstring_view("columns"), iree_make_cstring_view("8")};
++  iree_hal_device_t* npu = NULL;
++  if (iree_status_is_ok(st)) st = iree_hal_driver_create_device_by_path(driver, iree_make_cstring_view("xdna"), infos[0].path, 1, &pair, &params, iree_allocator_system(), &npu);
++  iree_async_frontier_tracker_t* tr = NULL;
++  if (iree_status_is_ok(st)) st = iree_async_frontier_tracker_create(iree_async_frontier_tracker_options_default(), iree_allocator_system(), &tr);
++  iree_hal_device_group_builder_t gb;
++  iree_hal_device_group_t* grp = NULL;
++  if (iree_status_is_ok(st)) {
++    iree_hal_device_group_builder_initialize(&gb, tr);
++    st = iree_hal_device_group_builder_add_device(&gb, npu);
++    if (iree_status_is_ok(st)) st = iree_hal_device_group_builder_finalize(&gb, iree_allocator_system(), &grp);
++    iree_hal_device_group_builder_deinitialize(&gb);
++  }
++  iree_hal_queue_t* q = NULL;
++  iree_hal_executable_t* exe = NULL;
++  iree_hal_executable_function_t fn;
++  iree_hal_semaphore_t* sem = NULL;
++  iree_hal_buffer_ref_t refs[3];
++  if (iree_status_is_ok(st)) {
++    q = iree_hal_device_queue(npu, 0, 0);
++    FILE* f = fopen(g_nxm.elf, "rb"); if (!f) { fprintf(stderr, "NX ELF open failed: %s\n", g_nxm.elf); return -1; } fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
++    uint8_t* bytes = (uint8_t*)malloc(n); if (fread(bytes, 1, n, f) != (size_t)n) return -1; fclose(f);
++    const iree_hal_device_executable_spec_t* targets = iree_hal_device_spec_executables(iree_hal_device_spec(npu));
++    iree_hal_executable_load_params_t lp; iree_hal_executable_load_params_initialize(&lp);
++    lp.executable_data = iree_make_const_byte_span(bytes, n);
++    st = iree_hal_executable_load(iree_hal_device_queue_family(npu, 0), &targets->targets[0], &lp, &exe);
++    if (iree_status_is_ok(st)) st = iree_hal_executable_lookup_function_by_name(exe, iree_make_cstring_view("main:sequence"), &fn);
++    if (iree_status_is_ok(st)) st = iree_hal_semaphore_create(npu, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0, IREE_HAL_SEMAPHORE_FLAG_NONE, &sem);
++  }
++  if (!iree_status_is_ok(st)) { fprintf(stderr, "NX fresh: "); iree_status_fprint(stderr, st); iree_status_ignore(st); return -1; }
++  g_nx.npu = npu; g_nx.queue = q; g_nx.exe = exe; g_nx.fn = fn; g_nx.sem = sem; g_nx.grp = grp;
++  return 0;
++}
++
++static int nx_import(void* ptr) {
++  const iree_hal_external_storage_class_t cls = iree_hal_make_external_storage_class(IREE_HAL_EXTERNAL_STORAGE_TYPE_HOST_POINTER);
++  const iree_hal_pool_import_class_t ic = {.storage_class = cls};
++  iree_hal_device_t* npu = g_nx.npu;
++  const iree_hal_pool_family_access_t fn1 = {.family = iree_hal_queue_family(g_nx.queue), .usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_STORAGE, .interfaces = UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_XDNA_SHIM_DMA};
++  const iree_hal_pool_scope_t nscope = {.family_count = 1, .families = &fn1, .host = {.access = IREE_HAL_MEMORY_ACCESS_ALL, .modes = IREE_HAL_MAPPING_MODE_SCOPED}};
++  iree_hal_slab_pool_options_t so; iree_hal_slab_pool_options_initialize(&so);
++  so.placement.mode = IREE_HAL_POOL_PLACEMENT_REQUIRED; so.placement.node = 0;
++  so.imports.class_count = 1; so.imports.classes = &ic;
++  (void)npu;
++  iree_hal_pool_t* np = NULL;
++  iree_status_t st = iree_hal_slab_pool_create(g_nx.grp, nscope, &so, iree_allocator_system(), &np);
++  if (iree_status_is_ok(st)) {
++    iree_hal_pool_import_requirements_t req;
++    if (iree_hal_pool_query_import_requirements(np, cls, &req))
++      fprintf(stderr, "NX import req: min %llu max %llu align %llu gran %llu hostprops %u\n", (unsigned long long)req.min_byte_length, (unsigned long long)req.max_byte_length, (unsigned long long)req.base_alignment, (unsigned long long)req.byte_length_granularity, (unsigned)req.host_properties);
++    else fprintf(stderr, "NX import class not admitted\n");
++    iree_hal_external_storage_t storage;
++    memset(&storage, 0, sizeof storage);
++    storage.storage_class = cls;
++    storage.payload.host_pointer = ptr;
++    storage.byte_length = g_nxm.tail;
++    storage.host_properties = IREE_HAL_HOST_MEMORY_PROPERTY_READ_CACHED | IREE_HAL_HOST_MEMORY_PROPERTY_WRITE_BACK;
++    storage.maintenance_range = (iree_hal_buffer_range_t){0, g_nxm.tail};
++    st = iree_hal_pool_import_buffer(np, &storage, (iree_hal_buffer_range_t){0, g_nxm.tail}, &g_nx.imp);
++  }
++  if (!iree_status_is_ok(st)) { fprintf(stderr, "NX import: "); iree_status_fprint(stderr, st); iree_status_ignore(st); return -1; }
++  fprintf(stderr, "NX imported tail\n");
++  return 0;
++}
++
++#define NX_PLUGIN_TAIL (256ull << 20)
++#define NX_PLUGIN_HEADER (4ull << 20)
++
++static int nx_plugin_start(loom_serve_text_model_t* model, const char* path) {
++  iree_hal_buffer_t* arena = model->state.epoch.buffers[3];
++  const iree_device_size_t len = iree_hal_buffer_byte_length(arena);
++  const char* want = getenv("LOOM_NPU_BASE");
++  const unsigned long long base = len - 1879048192ull;
++  if (!want || strtoull(want, NULL, 10) != base) {
++    fprintf(stderr, "NX base %llu differs from the program's %s\n", base, want ? want : "(unset)");
++    return -1;
++  }
++  iree_hal_buffer_mapping_t map;
++  iree_status_t st = iree_hal_buffer_map_range(arena, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_ALL, IREE_HAL_BUFFER_MAP_FLAG_NONE, 0, len, &map);
++  if (!iree_status_is_ok(st)) {
++    iree_status_fprint(stderr, st);
++    iree_status_ignore(st);
++    return -1;
++  }
++  const unsigned long long at = g_nx_manifest ? NX_PLUGIN_STACKED_AT : 0;
++  uint8_t* tail = map.contents.data + ((base + at + 4095) & ~4095ull);
++  void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++  int (*open_plugin)(uint8_t*, uint64_t) = lib ? (int (*)(uint8_t*, uint64_t))dlsym(lib, "nxp_open") : NULL;
++  g_nx_plugin_kick = lib ? (int (*)(int))dlsym(lib, "nxp_kick") : NULL;
++  if (!open_plugin || !g_nx_plugin_kick) {
++    fprintf(stderr, "NX plugin load failed: %s\n", dlerror());
++    return -1;
++  }
++  memset(tail, 0, NX_PLUGIN_HEADER);
++  for (size_t at = 0; at < NX_PLUGIN_TAIL; at += 64) __builtin_ia32_clflush(tail + at);
++  __builtin_ia32_mfence();
++  if (open_plugin(tail, NX_PLUGIN_TAIL)) return -1;
++  if (!g_nx_manifest) {
++    g_nx.arena = arena;
++    g_nx.base = base;
++    g_nx.flags = (volatile int32_t*)tail;
++  }
++  fprintf(stderr, "NX plugin started base %llu\n", base);
++  return 0;
++}
++
++static void nx_epoch_begin(loom_serve_text_model_t* model) {
++  const char* manifest = getenv("LOOM_NPU_MANIFEST");
++  const char* plugin = getenv("LOOM_NPU_PLUGIN");
++  if (!manifest && !plugin) return;
++  if (g_nx.started) {
++    if (getenv("LOOM_NX_DUMP")) { FILE* df = fopen(getenv("LOOM_NX_DUMP"), "wb"); if (df) { fwrite((const void*)g_nx.flags, 1, g_nxm.clear, df); fclose(df); } }
++    if (g_nx.calls) {
++    fprintf(stderr, "NX spins %d\n", (int)g_nx.flags[17]);
++    g_nx.flags[17] = 0;
++    fprintf(stderr, "NX stats calls %llu busy %.1f ms | z %.1f/%llu ssm %.1f/%llu attn %.1f/%llu\n", (unsigned long long)g_nx.calls, g_nx.busy_ms, g_nx.kind_ms[1], (unsigned long long)g_nx.kind_n[1], g_nx.kind_ms[2], (unsigned long long)g_nx.kind_n[2], g_nx.kind_ms[3], (unsigned long long)g_nx.kind_n[3]);
++    }
++    memset(g_nx.kind_ms, 0, sizeof g_nx.kind_ms); memset(g_nx.kind_n, 0, sizeof g_nx.kind_n);
++    g_nx.calls = 0; g_nx.busy_ms = 0;
++    g_nx.flags[0] = 0;
++    g_nx.flags[16] = 0;
++    g_nx.flags[18] = 0;
++    g_nx.flags[20] = 0;
++    return;
++  }
++  g_nx_manifest = manifest != NULL;
++  if (plugin && !manifest) {
++    if (g_nx_failed) return;
++    if (nx_plugin_start(model, plugin)) {
++      g_nx_failed = 1;
++      return;
++    }
++    g_nx.started = 1;
++    pthread_t pth;
++    pthread_create(&pth, NULL, nx_thread, NULL);
++    pthread_detach(pth);
++    return;
++  }
++  if (nx_manifest_load(manifest)) {
++    g_nx_failed = 1;
++    return;
++  }
++  iree_hal_buffer_t* arena = model->state.epoch.buffers[3];
++  const iree_device_size_t len = iree_hal_buffer_byte_length(arena);
++  iree_hal_buffer_mapping_t map;
++  g_nx.base = len - g_nxm.tail;
++  if (g_nxm.base && g_nxm.base != g_nx.base) {
++    fprintf(stderr, "NX base %llu differs from the program's %llu\n", (unsigned long long)g_nx.base, (unsigned long long)g_nxm.base);
++    g_nx_failed = 1;
++    return;
++  }
++  if (getenv("LOOM_NPU_TRACE")) fprintf(stderr, "NX arena %llu base %llu\n", (unsigned long long)len, (unsigned long long)g_nx.base);
++  iree_status_t st = iree_hal_buffer_map_range(arena, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_ALL, IREE_HAL_BUFFER_MAP_FLAG_NONE, 0, len, &map);
++  if (!iree_status_is_ok(st)) {
++    fprintf(stderr, "NX map: ");
++    iree_status_fprint(stderr, st);
++    iree_status_ignore(st);
++    return;
++  }
++  uint8_t* host = map.contents.data;
++  g_nx.arena = arena;
++  g_nx.flags = (volatile int32_t*)(host + g_nx.base);
++  if (getenv("LOOM_NPU_TOUCH")) memset(host, 0, len);
++  memset(host + g_nx.base, 0, g_nxm.clear);
++  g_nx.flags[0] = 0;
++  g_nx.flags[16] = 0;
++  g_nx.flags[18] = 0;
++  for (int i = 0; i < g_nxm.weights_count; ++i) {
++    const uint64_t off0 = g_nxm.weights[i].offset, cap = g_nxm.weights[i].capacity;
++    const int fd = off0 + cap <= g_nxm.tail ? open(g_nxm.weights[i].path, O_RDONLY) : -1;
++    size_t off = 0;
++    while (fd >= 0 && off < cap) {
++      const ssize_t n = pread(fd, host + g_nx.base + off0 + off, cap - off, off);
++      if (n <= 0) break;
++      off += (size_t)n;
++    }
++    if (fd >= 0) close(fd);
++    fprintf(stderr, "NX weights %s: %zu MB\n", g_nxm.weights[i].path, off >> 20);
++    if (off != cap) { fprintf(stderr, "NX weights truncated: %s\n", g_nxm.weights[i].path); g_nx_failed = 1; return; }
++  }
++  if (nx_make_fresh() || nx_import(host + g_nx.base) || (plugin && nx_plugin_start(model, plugin))) {
++    g_nx_failed = 1;
++    return;
++  }
++  g_nx.started = 1;
++  pthread_t th;
++  pthread_create(&th, NULL, nx_thread, NULL);
++  pthread_detach(th);
++  fprintf(stderr, "NX started base %llu\n", (unsigned long long)g_nx.base);
++}
+diff -ruN a/loom/src/loom/serve/service/text/stages.c b/loom/src/loom/serve/service/text/stages.c
+--- a/loom/src/loom/serve/service/text/stages.c	2026-11-21 17:00:37.000000000 -0600
++++ b/loom/src/loom/serve/service/text/stages.c	2026-12-23 15:26:35.408816624 -0600
+@@ -4,11 +4,27 @@
+ // See https://llvm.org/LICENSE.txt for license information.
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ 
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
+ #include "loom/serve/service/text/stages.h"
+ 
+ #include "loom/serve/service/text/state.h"
+ #include "loomc/iree.h"
+ 
++iree_hal_buffer_t* loom_weights_root_buffer = NULL;
++iree_hal_buffer_t* loom_weights_roots[16];
++size_t loom_weights_root_count = 0;
++typedef struct loom_weights_map_entry_t {
++  char* key;
++  uint64_t offset;
++  uint64_t length;
++} loom_weights_map_entry_t;
++loom_weights_map_entry_t* loom_weights_map = NULL;
++size_t loom_weights_map_count = 0;
++static size_t loom_weights_map_capacity = 0;
++
+ static iree_status_t loom_serve_text_check_parameters(
+     const loom_cmd_program_t* baseline, const loom_cmd_program_t* candidate) {
+   if (baseline->parameter_roots.count != candidate->parameter_roots.count ||
+@@ -212,6 +228,64 @@
+           loom_runtime_pool_weight_geometry(pool), NULL,
+           loom_runtime_pool_workspace(pool), domain == 0 ? shared_count : 0,
+           count, roots, host_allocator, &parameters->plans[domain]);
++      if (iree_status_is_ok(status) && getenv("LOOM_EXPORT_WEIGHTS")) {
++        const iree_host_size_t root_index =
++            getenv("LOOM_EXPORT_ROOT") ? (iree_host_size_t)atoi(getenv("LOOM_EXPORT_ROOT")) : 0;
++        if (domain == 0 && loom_weights_root_count == 0) {
++          for (iree_host_size_t k = 0; k < count && k < 16; ++k) {
++            if (*roots[k].buffer) {
++              loom_weights_roots[k] = *roots[k].buffer;
++              iree_hal_buffer_retain(loom_weights_roots[k]);
++            }
++          }
++          loom_weights_root_count = count < 16 ? count : 16;
++        }
++        if (domain == 0 && !loom_weights_root_buffer && count > root_index && *roots[root_index].buffer) {
++          loom_weights_root_buffer = *roots[root_index].buffer;
++          iree_hal_buffer_retain(loom_weights_root_buffer);
++        }
++        {
++          const iree_host_size_t pc =
++              loom_runtime_weights_parameter_count(parameters->plans[domain]);
++          for (iree_host_size_t q = 0; q < pc; ++q) {
++            const loom_cmd_program_parameter_t pp =
++                loom_runtime_weights_parameter_at(parameters->plans[domain], q);
++            if (domain != 0 || pp.fixed_buffer_index != root_index) continue;
++            if (loom_weights_map_count == loom_weights_map_capacity) {
++              loom_weights_map_capacity =
++                  loom_weights_map_capacity ? loom_weights_map_capacity * 2 : 1024;
++              loom_weights_map = (loom_weights_map_entry_t*)realloc(
++                  loom_weights_map,
++                  loom_weights_map_capacity * sizeof(*loom_weights_map));
++            }
++            loom_weights_map_entry_t* me =
++                &loom_weights_map[loom_weights_map_count++];
++            me->key = (char*)malloc(pp.key.size + 1);
++            memcpy(me->key, pp.key.data, pp.key.size);
++            me->key[pp.key.size] = 0;
++            me->offset = pp.byte_offset;
++            me->length = pp.byte_length;
++          }
++        }
++        for (iree_host_size_t k = 0; k < count; ++k) {
++          iree_hal_buffer_t* b = *roots[k].buffer;
++          if (!b) continue;
++          iree_hal_external_storage_t st;
++          iree_hal_buffer_range_t lr;
++          memset(&st, 0, sizeof(st));
++          const iree_hal_external_storage_class_t cls = {
++              IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD, {0, 0}};
++          iree_status_t es = iree_hal_buffer_export(
++              b,
++              iree_hal_make_buffer_range(0, iree_hal_buffer_byte_length(b)),
++              cls, &st, &lr);
++          if (iree_status_is_ok(es)) {
++            iree_hal_external_storage_release(&st);
++          } else {
++            iree_status_ignore(es);
++          }
++        }
++      }
+     }
+   }
+   iree_allocator_free(host_allocator, domains);
+diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/serve/service/text/state_storage.c
+--- a/loom/src/loom/serve/service/text/state_storage.c	2026-11-21 17:00:37.000000000 -0600
++++ b/loom/src/loom/serve/service/text/state_storage.c	2026-12-23 15:26:55.278519711 -0600
+@@ -1,9 +1,14 @@
++#define LOOM_NPU_TAIL_BYTES 1879048192ull
++#include <sys/mman.h>
+ // Copyright 2026 The IREE Authors
+ //
+ // Licensed under the Apache License v2.0 with LLVM Exceptions.
+ // See https://llvm.org/LICENSE.txt for license information.
+ // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+ 
++#include <stdio.h>
++#include "iree/hal/slab_pool.h"
++#include <stdlib.h>
+ #include "loom/runtime/execution/execution.h"
+ #include "loom/runtime/host/host.h"
+ #include "loom/runtime/storage/snapshot.h"
+@@ -26,6 +31,193 @@
+ 
+ // Source allocation slots name the same exported roots during creation,
+ // maintenance and execution. Every root carries state retirement tracking.
++extern loom_runtime_pool_t* loom_npu_pool2;
++iree_hal_pool_t* nx_pool = NULL;
++static iree_hal_device_group_t* nx_group = NULL;
++
++
++extern iree_hal_buffer_t* nx_arena;
++static void nx_probe_early(iree_hal_device_group_t* grp, iree_hal_pool_t* pool);
++static iree_status_t nx_get_pool(iree_hal_device_group_t* grp) {
++  iree_status_t status = iree_ok_status();
++  nx_group = grp;
++  if (!nx_pool) {
++    iree_hal_device_t* gpu = iree_hal_device_group_device_at(grp, 0);
++    iree_hal_device_t* npu = iree_hal_device_group_device_at(grp, 1);
++    const iree_hal_pool_family_access_t fa[2] = {
++        {.family = iree_hal_queue_family(iree_hal_device_queue(gpu, 0, 0)),
++         .usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_STORAGE | IREE_HAL_BUFFER_USAGE_DISPATCH_INDIRECT_PARAMETERS,
++         .interfaces = UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_DEVICE_ADDRESS},
++        {.family = iree_hal_queue_family(iree_hal_device_queue(npu, 0, 0)),
++         .usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_STORAGE,
++         .interfaces = UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_XDNA_SHIM_DMA}};
++    const iree_hal_pool_scope_t scope = {
++        .family_count = 2, .families = fa,
++        .host = {.access = IREE_HAL_MEMORY_ACCESS_ALL, .modes = IREE_HAL_MAPPING_MODE_SCOPED}};
++    iree_hal_slab_pool_options_t so;
++    iree_hal_slab_pool_options_initialize(&so);
++    so.placement.mode = IREE_HAL_POOL_PLACEMENT_REQUIRED;
++    so.placement.node = 0;
++    {
++      const iree_hal_topology_t* topo = iree_hal_device_group_topology(grp);
++      for (uint32_t ni = 0; ni < iree_hal_topology_node_count(topo); ++ni) {
++        const iree_hal_topology_node_t* nd = iree_hal_topology_node_at(topo, ni);
++        fprintf(stderr, "TOPO node %u kind %d local %u\n", ni, (int)nd->kind, (unsigned)nd->local_ordinal);
++        if (nd->kind == IREE_HAL_TOPOLOGY_NODE_KIND_HOST_NUMA && nd->local_ordinal == 0) so.placement.node = nd->ordinal;
++      }
++      fprintf(stderr, "NX placement node %u\n", (unsigned)so.placement.node);
++    }
++    status = iree_hal_slab_pool_create(grp, scope, &so, iree_allocator_system(), &nx_pool);
++  }
++  return status;
++}
++
++
++static iree_hal_pool_t* nx_gpu_import = NULL;
++iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len, iree_hal_buffer_t** out) {
++  if (!nx_group) return iree_make_status(IREE_STATUS_UNAVAILABLE, "no group");
++  const iree_hal_external_storage_class_t cls = iree_hal_make_external_storage_class(IREE_HAL_EXTERNAL_STORAGE_TYPE_HOST_POINTER);
++  iree_status_t st = iree_ok_status();
++  if (!nx_gpu_import) {
++    iree_hal_device_t* gpu = iree_hal_device_group_device_at(nx_group, 0);
++    const iree_hal_pool_import_class_t ic = {.storage_class = cls};
++    const iree_hal_pool_family_access_t fa = {.family = iree_hal_queue_family(iree_hal_device_queue(gpu, 0, 0)),
++        .usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_STORAGE,
++        .interfaces = UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_DEVICE_ADDRESS};
++    const iree_hal_pool_scope_t scope = {.family_count = 1, .families = &fa, .host = {.access = IREE_HAL_MEMORY_ACCESS_ALL, .modes = IREE_HAL_MAPPING_MODE_SCOPED}};
++    iree_hal_slab_pool_options_t so;
++    iree_hal_slab_pool_options_initialize(&so);
++    so.placement.mode = IREE_HAL_POOL_PLACEMENT_REQUIRED;
++    so.placement.node = 0;
++    {
++      const iree_hal_topology_t* topo = iree_hal_device_group_topology(nx_group);
++      for (uint32_t ni = 0; ni < iree_hal_topology_node_count(topo); ++ni) {
++        const iree_hal_topology_node_t* nd = iree_hal_topology_node_at(topo, ni);
++        if (nd->kind == IREE_HAL_TOPOLOGY_NODE_KIND_HOST_NUMA && nd->local_ordinal == 0) so.placement.node = nd->ordinal;
++      }
++    }
++    so.imports.class_count = 1;
++    so.imports.classes = &ic;
++    st = iree_hal_slab_pool_create(nx_group, scope, &so, iree_allocator_system(), &nx_gpu_import);
++  }
++  if (!iree_status_is_ok(st)) return st;
++  iree_hal_external_storage_t storage;
++  memset(&storage, 0, sizeof storage);
++  storage.storage_class = cls;
++  storage.payload.host_pointer = ptr;
++  storage.byte_length = len;
++  storage.host_properties = IREE_HAL_HOST_MEMORY_PROPERTY_READ_CACHED | IREE_HAL_HOST_MEMORY_PROPERTY_WRITE_BACK;
++  storage.maintenance_range = (iree_hal_buffer_range_t){0, len};
++  return iree_hal_pool_import_buffer(nx_gpu_import, &storage, (iree_hal_buffer_range_t){0, len}, out);
++}
++void loom_nx_early(iree_hal_device_group_t* grp);
++
++iree_hal_buffer_t* nx_arena = NULL;
++static iree_hal_queue_t* pr_q; static iree_hal_executable_t* pr_exe; static iree_hal_executable_function_t pr_fn;
++static iree_hal_semaphore_t* pr_sem; static iree_hal_buffer_ref_t pr_refs[3]; static iree_hal_buffer_ref_t pr_refs2[3]; static int pr_has2; static uintptr_t pr_p[3]; static uint64_t pr_v;
++void nx_redo(const char* tag) {
++  if (!pr_q) return;
++  uint64_t v = ++pr_v;
++  iree_hal_semaphore_list_t sig = {1, &pr_sem, &v};
++  iree_status_t st = iree_hal_queue_dispatch(pr_q, iree_hal_semaphore_list_empty(), sig, pr_exe, pr_fn, iree_hal_make_static_dispatch_config(1, 1, 1), iree_const_byte_span_empty(), (iree_hal_buffer_ref_list_t){3, pr_refs}, NULL, IREE_HAL_DISPATCH_FLAG_NONE);
++  if (iree_status_is_ok(st)) st = iree_hal_semaphore_wait(pr_sem, v, iree_make_timeout_ms(20000), IREE_ASYNC_WAIT_FLAG_NONE);
++  fprintf(stderr, "NX redo %s: %s", tag, iree_status_is_ok(st) ? "ok" : "FAIL");
++  if (!iree_status_is_ok(st)) iree_status_ignore(st);
++  if (pr_has2) {
++    v = ++pr_v;
++    iree_hal_semaphore_list_t sig2 = {1, &pr_sem, &v};
++    st = iree_hal_queue_dispatch(pr_q, iree_hal_semaphore_list_empty(), sig2, pr_exe, pr_fn, iree_hal_make_static_dispatch_config(1, 1, 1), iree_const_byte_span_empty(), (iree_hal_buffer_ref_list_t){3, pr_refs2}, NULL, IREE_HAL_DISPATCH_FLAG_NONE);
++    if (iree_status_is_ok(st)) st = iree_hal_semaphore_wait(pr_sem, v, iree_make_timeout_ms(20000), IREE_ASYNC_WAIT_FLAG_NONE);
++    fprintf(stderr, " | npu-only %s", iree_status_is_ok(st) ? "ok" : "FAIL");
++    if (!iree_status_is_ok(st)) iree_status_ignore(st);
++  }
++  fprintf(stderr, "\n");
++  {
++    static int dumped_ok = 0, dumped_fail = 0;
++    int fail = !iree_status_is_ok(st);
++    if ((fail && !dumped_fail) || (!fail && !dumped_ok)) {
++      if (fail) dumped_fail = 1; else dumped_ok = 1;
++      FILE* mf = fopen("/proc/self/maps", "r");
++      char line[512];
++      while (mf && fgets(line, sizeof line, mf)) {
++        unsigned long lo, hi;
++        if (sscanf(line, "%lx-%lx", &lo, &hi) != 2) continue;
++        for (int i = 0; i < 3; ++i) if (pr_p[i] >= lo && pr_p[i] < hi) fprintf(stderr, "NX vma(%s) %d: %s", fail ? "FAIL" : "ok", i, line);
++      }
++      if (mf) fclose(mf);
++    }
++  }
++}
++static void nx_probe_early(iree_hal_device_group_t* grp, iree_hal_pool_t* pool) {
++  const char* elf = getenv("LOOM_NPU_MANIFEST");
++  if (!elf || !getenv("LOOM_NPU_EARLY")) return;
++  iree_hal_device_t* npu = iree_hal_device_group_device_at(grp, 1);
++  iree_hal_queue_t* q = iree_hal_device_queue(npu, 0, 0);
++  FILE* f = fopen(elf, "rb");
++  if (!f) return;
++  fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
++  uint8_t* bytes = (uint8_t*)malloc(n);
++  if (fread(bytes, 1, n, f) != (size_t)n) { fclose(f); return; }
++  fclose(f);
++  const iree_hal_device_executable_spec_t* targets = iree_hal_device_spec_executables(iree_hal_device_spec(npu));
++  iree_hal_executable_load_params_t lp;
++  iree_hal_executable_load_params_initialize(&lp);
++  lp.executable_data = iree_make_const_byte_span(bytes, n);
++  iree_hal_executable_t* exe = NULL;
++  iree_hal_executable_function_t fn;
++  iree_hal_semaphore_t* sem = NULL;
++  iree_status_t st = iree_hal_executable_load(iree_hal_device_queue_family(npu, 0), &targets->targets[0], &lp, &exe);
++  if (iree_status_is_ok(st)) st = iree_hal_executable_lookup_function_by_name(exe, iree_make_cstring_view("main:sequence"), &fn);
++  if (iree_status_is_ok(st)) st = iree_hal_semaphore_create(npu, IREE_HAL_QUEUE_FAMILY_AFFINITY_ANY, 0, IREE_HAL_SEMAPHORE_FLAG_NONE, &sem);
++  const size_t arena_len = getenv("LOOM_ARENA_LEN") ? strtoull(getenv("LOOM_ARENA_LEN"), NULL, 10) : 0;
++  iree_hal_buffer_ref_t refs[3];
++  if (arena_len) {
++    st = iree_hal_pool_allocate_buffer(pool, iree_hal_make_pool_reservation_request(arena_len + LOOM_NPU_TAIL_BYTES, 4096), iree_infinite_timeout(), &nx_arena);
++    if (iree_status_is_ok(st)) {
++      iree_hal_buffer_mapping_t mm;
++      st = iree_hal_buffer_map_range(nx_arena, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_ALL, IREE_HAL_BUFFER_MAP_FLAG_NONE, arena_len, LOOM_NPU_TAIL_BYTES, &mm);
++      if (iree_status_is_ok(st)) { memset(mm.contents.data, 0, LOOM_NPU_TAIL_BYTES); iree_hal_buffer_unmap_range(&mm); }
++    }
++    refs[0] = iree_hal_make_buffer_ref(nx_arena, arena_len + 4096, 18874368);
++    refs[1] = iree_hal_make_buffer_ref(nx_arena, arena_len + 28315648, 4718592);
++    refs[2] = iree_hal_make_buffer_ref(nx_arena, arena_len + 4096 + 18874368, 4718592);
++  }
++  uint64_t v = 1;
++  if (iree_status_is_ok(st)) {
++    iree_hal_semaphore_list_t sig = {1, &sem, &v};
++    st = iree_hal_queue_dispatch(q, iree_hal_semaphore_list_empty(), sig, exe, fn, iree_hal_make_static_dispatch_config(1, 1, 1), iree_const_byte_span_empty(), (iree_hal_buffer_ref_list_t){3, refs}, NULL, IREE_HAL_DISPATCH_FLAG_NONE);
++  }
++  if (iree_status_is_ok(st)) st = iree_hal_semaphore_wait(sem, v, iree_make_timeout_ms(20000), IREE_ASYNC_WAIT_FLAG_NONE);
++  {
++    iree_hal_device_t* npu2 = npu;
++    const iree_hal_pool_family_access_t fn1 = {.family = iree_hal_queue_family(iree_hal_device_queue(npu2, 0, 0)), .usage = IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_STORAGE, .interfaces = UINT64_C(1) << IREE_HAL_BUFFER_INTERFACE_XDNA_SHIM_DMA};
++    const iree_hal_pool_scope_t nscope = {.family_count = 1, .families = &fn1, .host = {.access = IREE_HAL_MEMORY_ACCESS_ALL, .modes = IREE_HAL_MAPPING_MODE_SCOPED}};
++    iree_hal_slab_pool_options_t so2;
++    iree_hal_slab_pool_options_initialize(&so2);
++    so2.placement.mode = IREE_HAL_POOL_PLACEMENT_REQUIRED;
++    so2.placement.node = 0;
++    iree_hal_pool_t* np = NULL;
++    const size_t sz2[3] = {18874368, 4718592, 4718592};
++    iree_status_t s2 = iree_hal_slab_pool_create(grp, nscope, &so2, iree_allocator_system(), &np);
++    for (int i = 0; i < 3 && iree_status_is_ok(s2); ++i) {
++      iree_hal_buffer_t* bb = NULL;
++      s2 = iree_hal_pool_allocate_buffer(np, iree_hal_make_pool_reservation_request(sz2[i], 1), iree_infinite_timeout(), &bb);
++      if (iree_status_is_ok(s2)) {
++        iree_hal_buffer_map_fill(bb, 0, sz2[i], (const uint8_t[]){0}, 1);
++        iree_hal_buffer_mapping_t mm2;
++        if (iree_status_is_ok(iree_hal_buffer_map_range(bb, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_ALL, IREE_HAL_BUFFER_MAP_FLAG_NONE, 0, sz2[i], &mm2))) {
++          pr_p[i] = (uintptr_t)mm2.contents.data;
++        }
++        pr_refs2[i] = iree_hal_make_buffer_ref(bb, 0, sz2[i]);
++      }
++    }
++    if (iree_status_is_ok(s2)) pr_has2 = 1; else iree_status_ignore(s2);
++  }
++  pr_q = q; pr_exe = exe; pr_fn = fn; pr_sem = sem; pr_v = v; memcpy(pr_refs, refs, sizeof(refs));
++  fprintf(stderr, "NX early probe: ");
++  if (iree_status_is_ok(st)) fprintf(stderr, "ok\n"); else { iree_status_fprint(stderr, st); iree_status_ignore(st); }
++}
++
+ iree_hal_buffer_t** loom_serve_text_state_allocation(
+     loom_serve_text_state_t* state, iree_host_size_t index) {
+   iree_hal_buffer_t** allocations[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT] = {
+@@ -140,6 +332,24 @@
+                 state->memory.buffers[i], 0, clear_length};
+           }
+         }
++      } else if (i == 1 && loom_npu_pool2) {
++        iree_hal_device_group_t* grp = loom_runtime_device_group(device);
++        status = nx_get_pool(grp);
++        if (iree_status_is_ok(status) && nx_arena) {
++          *allocation = nx_arena;
++        } else if (iree_status_is_ok(status)) {
++          iree_hal_buffer_t* b2 = NULL;
++          status = iree_hal_pool_allocate_buffer(
++              nx_pool,
++              iree_hal_make_pool_reservation_request(
++                  length + (getenv("LOOM_NPU_MANIFEST") || getenv("LOOM_NPU_PLUGIN") ? LOOM_NPU_TAIL_BYTES : 0), alignment),
++              iree_infinite_timeout(), &b2);
++          *allocation = b2;
++        }
++        if (iree_status_is_ok(status)) {
++          status = loom_runtime_retirement_track(&state->retirement, allocation,
++                                                 state->host_allocator);
++        }
+       } else {
+         requests[allocation_count] =
+             iree_hal_make_pool_reservation_request(length, alignment);
+@@ -436,3 +646,9 @@
+   }
+   return status;
+ }
++
++void loom_nx_early(iree_hal_device_group_t* grp) {
++  iree_status_t st = nx_get_pool(grp);
++  if (iree_status_is_ok(st)) nx_probe_early(grp, nx_pool);
++  else iree_status_ignore(st);
++}
+diff -ruN a/runtime/src/iree/hal/driver/amd/gpu/completion.c b/runtime/src/iree/hal/driver/amd/gpu/completion.c
+--- a/runtime/src/iree/hal/driver/amd/gpu/completion.c	2026-11-21 17:00:37.000000000 -0600
++++ b/runtime/src/iree/hal/driver/amd/gpu/completion.c	2026-12-23 15:26:35.409271741 -0600
+@@ -20,6 +20,13 @@
+   IREE_HAL_AMD_GPU_COMPLETION_JOINING_CALLOUT = 1 << 5,
+ };
+ 
++// Observation tuning: the spin budget is re-read every Nth pass instead of
++// every pass, so a long spin does not burn a core on deadline clock reads
++// that queued GPU work or a concurrent decode could use.
++enum {
++  IREE_HAL_AMD_GPU_COMPLETION_OBSERVE_DEADLINE_EVERY = 64,
++};
++
+ static uint64_t iree_hal_amd_gpu_completion_timeout_nanoseconds(
+     iree_timeout_t timeout) {
+   return iree_timeout_is_infinite(timeout)
+@@ -380,9 +387,14 @@
+       (has_callouts ? IREE_HAL_AMD_GPU_COMPLETION_WAITING_FOR_CALLOUT : 0);
+   // A returning callout clears its enrolled wait even if every observed native
+   // word is unchanged. Rejoin source observation before waiting on its event.
++  uint64_t passes = 0;
+   while ((iree_atomic_load(&completion->state, iree_memory_order_relaxed) &
+-          ~IREE_HAL_AMD_GPU_COMPLETION_JOINING_CALLOUT) == observing_state &&
+-         iree_time_now() < deadline) {
++          ~IREE_HAL_AMD_GPU_COMPLETION_JOINING_CALLOUT) == observing_state) {
++    if ((passes & (IREE_HAL_AMD_GPU_COMPLETION_OBSERVE_DEADLINE_EVERY - 1)) ==
++            0 &&
++        iree_time_now() >= deadline) {
++      break;
++    }
+     if (iree_atomic_load(&completion->context->wake_epoch,
+                          iree_memory_order_acquire) != wake_epoch) {
+       return true;
+@@ -408,6 +420,7 @@
+         return true;
+       }
+     }
++    ++passes;
+     iree_processor_yield();
+   }
+   return false;

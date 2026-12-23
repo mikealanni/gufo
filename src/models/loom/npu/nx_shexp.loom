@@ -1,0 +1,616 @@
+// GPU side of the NPU shared-expert exchange. A and C tiles follow the 3072x2048x1024
+// bfp16 matrix-multiply ELF; a block is one exponent byte and eight int8 mantissas.
+// Kernels move whole 72-byte blocks (8 rows) as dwords.
+// A call index is row_block * calls + n_slice * 2 + k_half.
+
+amdgpu.target<gfx11-generic> @nx_wave32 {subgroup_size = 32}
+
+func.decl readonly @nc_epoch_token_count(%epoch: buffer, %max_tokens: index) -> (index)
+
+func.def inline @nx_quant8(%v: vector<8xf32>) -> (i8, vector<8xi8>) {
+  %abs_mask = vector.splati 2147483647 : vector<8xi32>
+  %bits = vector.bitcast %v : vector<8xf32> to vector<8xi32>
+  %mag_bits = vector.andi %bits, %abs_mask : vector<8xi32>
+  %mag = vector.bitcast %mag_bits : vector<8xi32> to vector<8xf32>
+  %zero = scalar.constant 0.0 : f32
+  %amax = vector.reduce<maxnumf> %mag, %zero : vector<8xf32>, f32
+  %abits = scalar.bitcast %amax : f32 to i32
+  %c23 = scalar.constant 23 : i32
+  %eraw = scalar.shrui %abits, %c23 : i32
+  %emin = scalar.constant 6 : i32
+  %e = scalar.maxsi %eraw, %emin : i32
+  %c260 = scalar.constant 260 : i32
+  %se = scalar.subi %c260, %e : i32
+  %sbits = scalar.shli %se, %c23 : i32
+  %scale = scalar.bitcast %sbits : i32 to f32
+  %scales = vector.splat %scale : vector<8xf32>
+  %scaled = vector.mulf %v, %scales : vector<8xf32>
+  %rounded = vector.roundevenf %scaled : vector<8xf32>
+  %lo = vector.splatf -128.0 : vector<8xf32>
+  %hi = vector.splatf 127.0 : vector<8xf32>
+  %cl0 = vector.maxnumf %rounded, %lo : vector<8xf32>
+  %cl = vector.minnumf %cl0, %hi : vector<8xf32>
+  %q32 = vector.fptosi %cl : vector<8xf32> to vector<8xi32>
+  %q = vector.trunci %q32 : vector<8xi32> to vector<8xi8>
+  %eb = scalar.trunci %e : i32 to i8
+  func.return %eb, %q : i8, vector<8xi8>
+}
+
+func.def inline @nx_value8(%eb: i8, %q: vector<8xi8>) -> (vector<8xf32>) {
+  %e = scalar.extui %eb : i8 to i32
+  %c23 = scalar.constant 23 : i32
+  %pbits = scalar.shli %e, %c23 : i32
+  %pw = scalar.bitcast %pbits : i32 to f32
+  %inv64 = scalar.constant 0.015625 : f32
+  %mult = scalar.mulf %pw, %inv64 : f32
+  %mults = vector.splat %mult : vector<8xf32>
+  %f = vector.sitofp %q : vector<8xi8> to vector<8xf32>
+  %out = vector.mulf %f, %mults : vector<8xf32>
+  func.return %out : vector<8xf32>
+}
+
+// x_attn panels [row_tiles][48][128][64] f16 -> A of the up multiply. One block per item.
+kernel.def target(@nx_wave32) @nx_enc_up(%rows: index) {
+  %c1 = index.constant 1 : index
+  %cx = index.constant 48 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %size = index.constant 128 : index
+  %rp = index.add %rows, %c127 : index
+  %tiles = index.div %rp, %c128 : index
+  kernel.launch.config workgroups(%cx, %tiles, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%max_tok: index, %epoch: buffer, %x: buffer, %a_o: offset, %arena: buffer) {
+  %end = func.call @nc_epoch_token_count(%epoch, %max_tok) : (buffer, index) -> (index)
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c32 = index.constant 32 : index
+  %c72 = index.constant 72 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %tile_bytes = index.constant 9216 : index
+  %ua = index.constant 7077888 : index
+  %words = index.constant 7077888 : index
+  %last_word = index.constant 7077870 : index
+  %origin = index.constant 0 : offset
+  %ep = index.add %end, %c127 : index
+  %row_tiles = index.div %ep, %c128 : index
+  %xv = buffer.view %x[%origin] : buffer -> view<[%row_tiles]x48x128x64xf16>
+  %av = buffer.view %arena[%a_o] : buffer -> view<[%words]xi32>
+  %kt = kernel.workgroup.id<x> : index
+  %rt = kernel.workgroup.id<y> : index
+  %t = kernel.workitem.id<x> : index
+  %rb = index.div %rt, %c24 : index
+  %rtl = index.rem %rt, %c24 : index
+  %kh = index.div %kt, %c32 : index
+  %ktl = index.rem %kt, %c32 : index
+  %tile = index.madd %rtl, %c32, %ktl : index
+  %hb = index.madd %rb, %c2, %kh : index
+  %base0 = index.mul %hb, %ua : index
+  %base = index.madd %tile, %tile_bytes, %base0 : index
+  %bis = index.rem %t, %c2 : index
+  %t2 = index.div %t, %c2 : index
+  %sbc = index.rem %t2, %c8 : index
+  %sbr = index.div %t2, %c8 : index
+  %at = index.madd %t, %c72, %base : index
+  %col = index.mul %sbc, %c8 : index
+  %half = index.mul %bis, %c8 : index
+  %row0 = index.madd %sbr, %c16, %half : index
+  %rt_ok = index.assume %rt [ge(%rt, 0), lt(%rt, %row_tiles)] : index
+  %kt_ok = index.assume %kt [range(%kt, 0, 47)] : index
+  %col_ok = index.assume %col [range(%col, 0, 56)] : index
+  %r0 = index.assume %row0 [range(%row0, 0, 127)] : index
+  %h0 = vector.load %xv[%rt_ok, %kt_ok, %r0, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v0 = vector.extf %h0 : vector<8xf16> to vector<8xf32>
+  %row1a = index.add %row0, %c1 : index
+  %r1 = index.assume %row1a [range(%row1a, 0, 127)] : index
+  %h1 = vector.load %xv[%rt_ok, %kt_ok, %r1, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v1 = vector.extf %h1 : vector<8xf16> to vector<8xf32>
+  %row2a = index.add %row0, %c2 : index
+  %r2 = index.assume %row2a [range(%row2a, 0, 127)] : index
+  %h2 = vector.load %xv[%rt_ok, %kt_ok, %r2, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v2 = vector.extf %h2 : vector<8xf16> to vector<8xf32>
+  %row3a = index.add %row0, %c3 : index
+  %r3 = index.assume %row3a [range(%row3a, 0, 127)] : index
+  %h3 = vector.load %xv[%rt_ok, %kt_ok, %r3, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v3 = vector.extf %h3 : vector<8xf16> to vector<8xf32>
+  %row4a = index.add %row0, %c4 : index
+  %r4 = index.assume %row4a [range(%row4a, 0, 127)] : index
+  %h4 = vector.load %xv[%rt_ok, %kt_ok, %r4, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v4 = vector.extf %h4 : vector<8xf16> to vector<8xf32>
+  %row5a = index.add %row0, %c5 : index
+  %r5 = index.assume %row5a [range(%row5a, 0, 127)] : index
+  %h5 = vector.load %xv[%rt_ok, %kt_ok, %r5, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v5 = vector.extf %h5 : vector<8xf16> to vector<8xf32>
+  %row6a = index.add %row0, %c6 : index
+  %r6 = index.assume %row6a [range(%row6a, 0, 127)] : index
+  %h6 = vector.load %xv[%rt_ok, %kt_ok, %r6, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v6 = vector.extf %h6 : vector<8xf16> to vector<8xf32>
+  %row7a = index.add %row0, %c7 : index
+  %r7 = index.assume %row7a [range(%row7a, 0, 127)] : index
+  %h7 = vector.load %xv[%rt_ok, %kt_ok, %r7, %col_ok] : view<[%row_tiles]x48x128x64xf16> -> vector<8xf16>
+  %v7 = vector.extf %h7 : vector<8xf16> to vector<8xf32>
+  %w_d = index.div %at, %c4 : index
+  %w = index.assume %w_d [ge(%w_d, 0), le(%w_d, %last_word)] : index
+  %e0, %q0 = func.call @nx_quant8(%v0) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb0 = vector.from_elements %e0 : vector<1xi8>
+  %e1, %q1 = func.call @nx_quant8(%v1) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb1 = vector.from_elements %e1 : vector<1xi8>
+  %e2, %q2 = func.call @nx_quant8(%v2) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb2 = vector.from_elements %e2 : vector<1xi8>
+  %e3, %q3 = func.call @nx_quant8(%v3) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb3 = vector.from_elements %e3 : vector<1xi8>
+  %e4, %q4 = func.call @nx_quant8(%v4) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb4 = vector.from_elements %e4 : vector<1xi8>
+  %e5, %q5 = func.call @nx_quant8(%v5) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb5 = vector.from_elements %e5 : vector<1xi8>
+  %e6, %q6 = func.call @nx_quant8(%v6) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb6 = vector.from_elements %e6 : vector<1xi8>
+  %e7, %q7 = func.call @nx_quant8(%v7) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb7 = vector.from_elements %e7 : vector<1xi8>
+  %blk = vector.concat<0> %eb0, %q0, %eb1, %q1, %eb2, %q2, %eb3, %q3, %eb4, %q4, %eb5, %q5, %eb6, %q6, %eb7, %q7 : vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8> -> vector<72xi8>
+  %blkw = vector.bitcast %blk : vector<72xi8> to vector<18xi32>
+  vector.store %blkw, %av[%w] : vector<18xi32>, view<[%words]xi32>
+  kernel.return
+}
+
+// up C (4 N slices, 2 K halves) -> (max(16 tanh(x/16), 0))^2 -> A of the down multiply.
+kernel.def target(@nx_wave32) @nx_mid(%rows: index) {
+  %c1 = index.constant 1 : index
+  %cx = index.constant 32 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %size = index.constant 256 : index
+  %rp = index.add %rows, %c127 : index
+  %tiles = index.div %rp, %c128 : index
+  kernel.launch.config workgroups(%cx, %tiles, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%c_o: offset, %a_o: offset, %arena: buffer) {
+  %c2 = index.constant 2 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c32 = index.constant 32 : index
+  %c72 = index.constant 72 : index
+  %a_tile_bytes = index.constant 9216 : index
+  %c_tile_bytes = index.constant 18432 : index
+  %ua = index.constant 7077888 : index
+  %uc = index.constant 3538944 : index
+  %words = index.constant 14155776 : index
+  %last_c = index.constant 14155758 : index
+  %a_words = index.constant 7077888 : index
+  %last_a = index.constant 7077870 : index
+  %cv = buffer.view %arena[%c_o] : buffer -> view<[%words]xi32>
+  %av = buffer.view %arena[%a_o] : buffer -> view<[%a_words]xi32>
+  %gx = kernel.workgroup.id<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %t = kernel.workitem.id<x> : index
+  %nt = index.rem %gx, %c8 : index
+  %n = index.div %gx, %c8 : index
+  %rb = index.div %y, %c24 : index
+  %mt = index.rem %y, %c24 : index
+  %mt4 = index.div %mt, %c4 : index
+  %mtr = index.rem %mt, %c4 : index
+  %t0 = index.madd %mt4, %c32, %mtr : index
+  %tile = index.madd %nt, %c4, %t0 : index
+  %call0 = index.mul %rb, %c8 : index
+  %call = index.madd %n, %c2, %call0 : index
+  %off0 = index.mul %call, %uc : index
+  %c_base = index.madd %tile, %c_tile_bytes, %off0 : index
+  %bc = index.rem %t, %c2 : index
+  %t2 = index.div %t, %c2 : index
+  %br = index.rem %t2, %c2 : index
+  %t4 = index.div %t, %c4 : index
+  %sbc = index.rem %t4, %c8 : index
+  %sbr = index.div %t, %c32 : index
+  %cg = index.madd %sbc, %c2, %bc : index
+  %at0 = index.madd %t, %c72, %c_base : index
+  %at1 = index.add %at0, %uc : index
+  %hd = index.div %n, %c2 : index
+  %nh = index.rem %n, %c2 : index
+  %kc0 = index.mul %nh, %c16 : index
+  %kc_base = index.madd %nt, %c2, %kc0 : index
+  %hb = index.madd %rb, %c2, %hd : index
+  %a_half = index.mul %hb, %ua : index
+  %cgq = index.div %cg, %c8 : index
+  %sbc_a = index.rem %cg, %c8 : index
+  %kt = index.add %kc_base, %cgq : index
+  %atile = index.madd %mt, %c32, %kt : index
+  %aq0 = index.madd %sbr, %c8, %sbc_a : index
+  %aq1 = index.madd %aq0, %c2, %br : index
+  %a0 = index.madd %atile, %a_tile_bytes, %a_half : index
+  %aat = index.madd %aq1, %c72, %a0 : index
+  %v16 = vector.splatf 16.0 : vector<8xf32>
+  %vinv16 = vector.splatf 0.0625 : vector<8xf32>
+  %vz = vector.splatf 0.0 : vector<8xf32>
+  %w0_d = index.div %at0, %c4 : index
+  %w0 = index.assume %w0_d [ge(%w0_d, 0), le(%w0_d, %last_c)] : index
+  %w1_d = index.div %at1, %c4 : index
+  %w1 = index.assume %w1_d [ge(%w1_d, 0), le(%w1_d, %last_c)] : index
+  %xw = vector.load %cv[%w0] : view<[%words]xi32> -> vector<18xi32>
+  %x = vector.bitcast %xw : vector<18xi32> to vector<72xi8>
+  %zw = vector.load %cv[%w1] : view<[%words]xi32> -> vector<18xi32>
+  %z = vector.bitcast %zw : vector<18xi32> to vector<72xi8>
+  %he0 = vector.extract %x[0] : vector<72xi8> -> i8
+  %hm0 = vector.slice %x[1] : vector<72xi8> -> vector<8xi8>
+  %h0 = func.call @nx_value8(%he0, %hm0) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge0 = vector.extract %z[0] : vector<72xi8> -> i8
+  %gm0 = vector.slice %z[1] : vector<72xi8> -> vector<8xi8>
+  %g0 = func.call @nx_value8(%ge0, %gm0) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum0 = vector.addf %h0, %g0 : vector<8xf32>
+  %sc0 = vector.mulf %sum0, %vinv16 : vector<8xf32>
+  %th0 = vector.tanhf<afn> %sc0 : vector<8xf32>
+  %cl0 = vector.mulf %th0, %v16 : vector<8xf32>
+  %re0 = vector.maxnumf %cl0, %vz : vector<8xf32>
+  %phi0 = vector.mulf %re0, %re0 : vector<8xf32>
+  %he1 = vector.extract %x[9] : vector<72xi8> -> i8
+  %hm1 = vector.slice %x[10] : vector<72xi8> -> vector<8xi8>
+  %h1 = func.call @nx_value8(%he1, %hm1) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge1 = vector.extract %z[9] : vector<72xi8> -> i8
+  %gm1 = vector.slice %z[10] : vector<72xi8> -> vector<8xi8>
+  %g1 = func.call @nx_value8(%ge1, %gm1) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum1 = vector.addf %h1, %g1 : vector<8xf32>
+  %sc1 = vector.mulf %sum1, %vinv16 : vector<8xf32>
+  %th1 = vector.tanhf<afn> %sc1 : vector<8xf32>
+  %cl1 = vector.mulf %th1, %v16 : vector<8xf32>
+  %re1 = vector.maxnumf %cl1, %vz : vector<8xf32>
+  %phi1 = vector.mulf %re1, %re1 : vector<8xf32>
+  %he2 = vector.extract %x[18] : vector<72xi8> -> i8
+  %hm2 = vector.slice %x[19] : vector<72xi8> -> vector<8xi8>
+  %h2 = func.call @nx_value8(%he2, %hm2) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge2 = vector.extract %z[18] : vector<72xi8> -> i8
+  %gm2 = vector.slice %z[19] : vector<72xi8> -> vector<8xi8>
+  %g2 = func.call @nx_value8(%ge2, %gm2) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum2 = vector.addf %h2, %g2 : vector<8xf32>
+  %sc2 = vector.mulf %sum2, %vinv16 : vector<8xf32>
+  %th2 = vector.tanhf<afn> %sc2 : vector<8xf32>
+  %cl2 = vector.mulf %th2, %v16 : vector<8xf32>
+  %re2 = vector.maxnumf %cl2, %vz : vector<8xf32>
+  %phi2 = vector.mulf %re2, %re2 : vector<8xf32>
+  %he3 = vector.extract %x[27] : vector<72xi8> -> i8
+  %hm3 = vector.slice %x[28] : vector<72xi8> -> vector<8xi8>
+  %h3 = func.call @nx_value8(%he3, %hm3) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge3 = vector.extract %z[27] : vector<72xi8> -> i8
+  %gm3 = vector.slice %z[28] : vector<72xi8> -> vector<8xi8>
+  %g3 = func.call @nx_value8(%ge3, %gm3) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum3 = vector.addf %h3, %g3 : vector<8xf32>
+  %sc3 = vector.mulf %sum3, %vinv16 : vector<8xf32>
+  %th3 = vector.tanhf<afn> %sc3 : vector<8xf32>
+  %cl3 = vector.mulf %th3, %v16 : vector<8xf32>
+  %re3 = vector.maxnumf %cl3, %vz : vector<8xf32>
+  %phi3 = vector.mulf %re3, %re3 : vector<8xf32>
+  %he4 = vector.extract %x[36] : vector<72xi8> -> i8
+  %hm4 = vector.slice %x[37] : vector<72xi8> -> vector<8xi8>
+  %h4 = func.call @nx_value8(%he4, %hm4) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge4 = vector.extract %z[36] : vector<72xi8> -> i8
+  %gm4 = vector.slice %z[37] : vector<72xi8> -> vector<8xi8>
+  %g4 = func.call @nx_value8(%ge4, %gm4) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum4 = vector.addf %h4, %g4 : vector<8xf32>
+  %sc4 = vector.mulf %sum4, %vinv16 : vector<8xf32>
+  %th4 = vector.tanhf<afn> %sc4 : vector<8xf32>
+  %cl4 = vector.mulf %th4, %v16 : vector<8xf32>
+  %re4 = vector.maxnumf %cl4, %vz : vector<8xf32>
+  %phi4 = vector.mulf %re4, %re4 : vector<8xf32>
+  %he5 = vector.extract %x[45] : vector<72xi8> -> i8
+  %hm5 = vector.slice %x[46] : vector<72xi8> -> vector<8xi8>
+  %h5 = func.call @nx_value8(%he5, %hm5) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge5 = vector.extract %z[45] : vector<72xi8> -> i8
+  %gm5 = vector.slice %z[46] : vector<72xi8> -> vector<8xi8>
+  %g5 = func.call @nx_value8(%ge5, %gm5) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum5 = vector.addf %h5, %g5 : vector<8xf32>
+  %sc5 = vector.mulf %sum5, %vinv16 : vector<8xf32>
+  %th5 = vector.tanhf<afn> %sc5 : vector<8xf32>
+  %cl5 = vector.mulf %th5, %v16 : vector<8xf32>
+  %re5 = vector.maxnumf %cl5, %vz : vector<8xf32>
+  %phi5 = vector.mulf %re5, %re5 : vector<8xf32>
+  %he6 = vector.extract %x[54] : vector<72xi8> -> i8
+  %hm6 = vector.slice %x[55] : vector<72xi8> -> vector<8xi8>
+  %h6 = func.call @nx_value8(%he6, %hm6) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge6 = vector.extract %z[54] : vector<72xi8> -> i8
+  %gm6 = vector.slice %z[55] : vector<72xi8> -> vector<8xi8>
+  %g6 = func.call @nx_value8(%ge6, %gm6) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum6 = vector.addf %h6, %g6 : vector<8xf32>
+  %sc6 = vector.mulf %sum6, %vinv16 : vector<8xf32>
+  %th6 = vector.tanhf<afn> %sc6 : vector<8xf32>
+  %cl6 = vector.mulf %th6, %v16 : vector<8xf32>
+  %re6 = vector.maxnumf %cl6, %vz : vector<8xf32>
+  %phi6 = vector.mulf %re6, %re6 : vector<8xf32>
+  %he7 = vector.extract %x[63] : vector<72xi8> -> i8
+  %hm7 = vector.slice %x[64] : vector<72xi8> -> vector<8xi8>
+  %h7 = func.call @nx_value8(%he7, %hm7) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge7 = vector.extract %z[63] : vector<72xi8> -> i8
+  %gm7 = vector.slice %z[64] : vector<72xi8> -> vector<8xi8>
+  %g7 = func.call @nx_value8(%ge7, %gm7) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %sum7 = vector.addf %h7, %g7 : vector<8xf32>
+  %sc7 = vector.mulf %sum7, %vinv16 : vector<8xf32>
+  %th7 = vector.tanhf<afn> %sc7 : vector<8xf32>
+  %cl7 = vector.mulf %th7, %v16 : vector<8xf32>
+  %re7 = vector.maxnumf %cl7, %vz : vector<8xf32>
+  %phi7 = vector.mulf %re7, %re7 : vector<8xf32>
+  %wa_d = index.div %aat, %c4 : index
+  %wa = index.assume %wa_d [ge(%wa_d, 0), le(%wa_d, %last_a)] : index
+  %e0, %q0 = func.call @nx_quant8(%phi0) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb0 = vector.from_elements %e0 : vector<1xi8>
+  %e1, %q1 = func.call @nx_quant8(%phi1) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb1 = vector.from_elements %e1 : vector<1xi8>
+  %e2, %q2 = func.call @nx_quant8(%phi2) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb2 = vector.from_elements %e2 : vector<1xi8>
+  %e3, %q3 = func.call @nx_quant8(%phi3) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb3 = vector.from_elements %e3 : vector<1xi8>
+  %e4, %q4 = func.call @nx_quant8(%phi4) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb4 = vector.from_elements %e4 : vector<1xi8>
+  %e5, %q5 = func.call @nx_quant8(%phi5) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb5 = vector.from_elements %e5 : vector<1xi8>
+  %e6, %q6 = func.call @nx_quant8(%phi6) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb6 = vector.from_elements %e6 : vector<1xi8>
+  %e7, %q7 = func.call @nx_quant8(%phi7) : (vector<8xf32>) -> (i8, vector<8xi8>)
+  %eb7 = vector.from_elements %e7 : vector<1xi8>
+  %blk = vector.concat<0> %eb0, %q0, %eb1, %q1, %eb2, %q2, %eb3, %q3, %eb4, %q4, %eb5, %q5, %eb6, %q6, %eb7, %q7 : vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8>, vector<1xi8>, vector<8xi8> -> vector<72xi8>
+  %blkw = vector.bitcast %blk : vector<72xi8> to vector<18xi32>
+  vector.store %blkw, %av[%wa] : vector<18xi32>, view<[%a_words]xi32>
+  kernel.return
+}
+
+// down C (3 N slices, 2 K halves) added into row-major f16 [rows][3072].
+kernel.def target(@nx_wave32) @nx_dec_add(%rows: index) {
+  %c1 = index.constant 1 : index
+  %cx = index.constant 24 : index
+  %c127 = index.constant 127 : index
+  %c128 = index.constant 128 : index
+  %size = index.constant 256 : index
+  %rp = index.add %rows, %c127 : index
+  %tiles = index.div %rp, %c128 : index
+  kernel.launch.config workgroups(%cx, %tiles, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%max_tok: index, %epoch: buffer, %c_o: offset, %arena: buffer, %out: buffer) {
+  %end = func.call @nc_epoch_token_count(%epoch, %max_tok) : (buffer, index) -> (index)
+  %c1 = index.constant 1 : index
+  %c2 = index.constant 2 : index
+  %c3 = index.constant 3 : index
+  %c4 = index.constant 4 : index
+  %c5 = index.constant 5 : index
+  %c6 = index.constant 6 : index
+  %c7 = index.constant 7 : index
+  %c8 = index.constant 8 : index
+  %c16 = index.constant 16 : index
+  %c24 = index.constant 24 : index
+  %c32 = index.constant 32 : index
+  %c72 = index.constant 72 : index
+  %c128 = index.constant 128 : index
+  %c1024 = index.constant 1024 : index
+  %c_tile_bytes = index.constant 18432 : index
+  %uc = index.constant 3538944 : index
+  %words = index.constant 10616832 : index
+  %last_c = index.constant 10616814 : index
+  %origin = index.constant 0 : offset
+  %cv = buffer.view %arena[%c_o] : buffer -> view<[%words]xi32>
+  %ov = buffer.view %out[%origin] : buffer -> view<[%end]x3072xf16>
+  %gx = kernel.workgroup.id<x> : index
+  %y = kernel.workgroup.id<y> : index
+  %t = kernel.workitem.id<x> : index
+  %nt = index.rem %gx, %c8 : index
+  %n = index.div %gx, %c8 : index
+  %rb = index.div %y, %c24 : index
+  %mt = index.rem %y, %c24 : index
+  %mt4 = index.div %mt, %c4 : index
+  %mtr = index.rem %mt, %c4 : index
+  %t0 = index.madd %mt4, %c32, %mtr : index
+  %tile = index.madd %nt, %c4, %t0 : index
+  %call0 = index.mul %rb, %c6 : index
+  %call = index.madd %n, %c2, %call0 : index
+  %off0 = index.mul %call, %uc : index
+  %c_base = index.madd %tile, %c_tile_bytes, %off0 : index
+  %bc = index.rem %t, %c2 : index
+  %t2 = index.div %t, %c2 : index
+  %br = index.rem %t2, %c2 : index
+  %t4 = index.div %t, %c4 : index
+  %sbc = index.rem %t4, %c8 : index
+  %sbr = index.div %t, %c32 : index
+  %cg = index.madd %sbc, %c2, %bc : index
+  %at0 = index.madd %t, %c72, %c_base : index
+  %at1 = index.add %at0, %uc : index
+  %nt128 = index.mul %nt, %c128 : index
+  %col_base = index.madd %n, %c1024, %nt128 : index
+  %col = index.madd %cg, %c8, %col_base : index
+  %col_ok = index.assume %col [range(%col, 0, 3064)] : index
+  %half = index.mul %br, %c8 : index
+  %block_row = index.madd %sbr, %c16, %half : index
+  %row0 = index.madd %y, %c128, %block_row : index
+  %w0_d = index.div %at0, %c4 : index
+  %w0 = index.assume %w0_d [ge(%w0_d, 0), le(%w0_d, %last_c)] : index
+  %w1_d = index.div %at1, %c4 : index
+  %w1 = index.assume %w1_d [ge(%w1_d, 0), le(%w1_d, %last_c)] : index
+  %xw = vector.load %cv[%w0] : view<[%words]xi32> -> vector<18xi32>
+  %x = vector.bitcast %xw : vector<18xi32> to vector<72xi8>
+  %zw = vector.load %cv[%w1] : view<[%words]xi32> -> vector<18xi32>
+  %z = vector.bitcast %zw : vector<18xi32> to vector<72xi8>
+  %he0 = vector.extract %x[0] : vector<72xi8> -> i8
+  %hm0 = vector.slice %x[1] : vector<72xi8> -> vector<8xi8>
+  %h0 = func.call @nx_value8(%he0, %hm0) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge0 = vector.extract %z[0] : vector<72xi8> -> i8
+  %gm0 = vector.slice %z[1] : vector<72xi8> -> vector<8xi8>
+  %g0 = func.call @nx_value8(%ge0, %gm0) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live0 = index.cmp ult, %row0, %end : index
+  scf.if %live0 {
+    %r0 = index.assume %row0 [ge(%row0, 0), lt(%row0, %end)] : index
+    %sum0 = vector.addf %h0, %g0 : vector<8xf32>
+    %old0 = vector.load %ov[%r0, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf0 = vector.extf %old0 : vector<8xf16> to vector<8xf32>
+    %new0 = vector.addf %oldf0, %sum0 : vector<8xf32>
+    %newh0 = vector.fptrunc %new0 : vector<8xf32> to vector<8xf16>
+    vector.store %newh0, %ov[%r0, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row1a = index.add %row0, %c1 : index
+  %he1 = vector.extract %x[9] : vector<72xi8> -> i8
+  %hm1 = vector.slice %x[10] : vector<72xi8> -> vector<8xi8>
+  %h1 = func.call @nx_value8(%he1, %hm1) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge1 = vector.extract %z[9] : vector<72xi8> -> i8
+  %gm1 = vector.slice %z[10] : vector<72xi8> -> vector<8xi8>
+  %g1 = func.call @nx_value8(%ge1, %gm1) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live1 = index.cmp ult, %row1a, %end : index
+  scf.if %live1 {
+    %r1 = index.assume %row1a [ge(%row1a, 0), lt(%row1a, %end)] : index
+    %sum1 = vector.addf %h1, %g1 : vector<8xf32>
+    %old1 = vector.load %ov[%r1, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf1 = vector.extf %old1 : vector<8xf16> to vector<8xf32>
+    %new1 = vector.addf %oldf1, %sum1 : vector<8xf32>
+    %newh1 = vector.fptrunc %new1 : vector<8xf32> to vector<8xf16>
+    vector.store %newh1, %ov[%r1, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row2a = index.add %row0, %c2 : index
+  %he2 = vector.extract %x[18] : vector<72xi8> -> i8
+  %hm2 = vector.slice %x[19] : vector<72xi8> -> vector<8xi8>
+  %h2 = func.call @nx_value8(%he2, %hm2) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge2 = vector.extract %z[18] : vector<72xi8> -> i8
+  %gm2 = vector.slice %z[19] : vector<72xi8> -> vector<8xi8>
+  %g2 = func.call @nx_value8(%ge2, %gm2) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live2 = index.cmp ult, %row2a, %end : index
+  scf.if %live2 {
+    %r2 = index.assume %row2a [ge(%row2a, 0), lt(%row2a, %end)] : index
+    %sum2 = vector.addf %h2, %g2 : vector<8xf32>
+    %old2 = vector.load %ov[%r2, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf2 = vector.extf %old2 : vector<8xf16> to vector<8xf32>
+    %new2 = vector.addf %oldf2, %sum2 : vector<8xf32>
+    %newh2 = vector.fptrunc %new2 : vector<8xf32> to vector<8xf16>
+    vector.store %newh2, %ov[%r2, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row3a = index.add %row0, %c3 : index
+  %he3 = vector.extract %x[27] : vector<72xi8> -> i8
+  %hm3 = vector.slice %x[28] : vector<72xi8> -> vector<8xi8>
+  %h3 = func.call @nx_value8(%he3, %hm3) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge3 = vector.extract %z[27] : vector<72xi8> -> i8
+  %gm3 = vector.slice %z[28] : vector<72xi8> -> vector<8xi8>
+  %g3 = func.call @nx_value8(%ge3, %gm3) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live3 = index.cmp ult, %row3a, %end : index
+  scf.if %live3 {
+    %r3 = index.assume %row3a [ge(%row3a, 0), lt(%row3a, %end)] : index
+    %sum3 = vector.addf %h3, %g3 : vector<8xf32>
+    %old3 = vector.load %ov[%r3, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf3 = vector.extf %old3 : vector<8xf16> to vector<8xf32>
+    %new3 = vector.addf %oldf3, %sum3 : vector<8xf32>
+    %newh3 = vector.fptrunc %new3 : vector<8xf32> to vector<8xf16>
+    vector.store %newh3, %ov[%r3, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row4a = index.add %row0, %c4 : index
+  %he4 = vector.extract %x[36] : vector<72xi8> -> i8
+  %hm4 = vector.slice %x[37] : vector<72xi8> -> vector<8xi8>
+  %h4 = func.call @nx_value8(%he4, %hm4) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge4 = vector.extract %z[36] : vector<72xi8> -> i8
+  %gm4 = vector.slice %z[37] : vector<72xi8> -> vector<8xi8>
+  %g4 = func.call @nx_value8(%ge4, %gm4) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live4 = index.cmp ult, %row4a, %end : index
+  scf.if %live4 {
+    %r4 = index.assume %row4a [ge(%row4a, 0), lt(%row4a, %end)] : index
+    %sum4 = vector.addf %h4, %g4 : vector<8xf32>
+    %old4 = vector.load %ov[%r4, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf4 = vector.extf %old4 : vector<8xf16> to vector<8xf32>
+    %new4 = vector.addf %oldf4, %sum4 : vector<8xf32>
+    %newh4 = vector.fptrunc %new4 : vector<8xf32> to vector<8xf16>
+    vector.store %newh4, %ov[%r4, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row5a = index.add %row0, %c5 : index
+  %he5 = vector.extract %x[45] : vector<72xi8> -> i8
+  %hm5 = vector.slice %x[46] : vector<72xi8> -> vector<8xi8>
+  %h5 = func.call @nx_value8(%he5, %hm5) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge5 = vector.extract %z[45] : vector<72xi8> -> i8
+  %gm5 = vector.slice %z[46] : vector<72xi8> -> vector<8xi8>
+  %g5 = func.call @nx_value8(%ge5, %gm5) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live5 = index.cmp ult, %row5a, %end : index
+  scf.if %live5 {
+    %r5 = index.assume %row5a [ge(%row5a, 0), lt(%row5a, %end)] : index
+    %sum5 = vector.addf %h5, %g5 : vector<8xf32>
+    %old5 = vector.load %ov[%r5, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf5 = vector.extf %old5 : vector<8xf16> to vector<8xf32>
+    %new5 = vector.addf %oldf5, %sum5 : vector<8xf32>
+    %newh5 = vector.fptrunc %new5 : vector<8xf32> to vector<8xf16>
+    vector.store %newh5, %ov[%r5, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row6a = index.add %row0, %c6 : index
+  %he6 = vector.extract %x[54] : vector<72xi8> -> i8
+  %hm6 = vector.slice %x[55] : vector<72xi8> -> vector<8xi8>
+  %h6 = func.call @nx_value8(%he6, %hm6) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge6 = vector.extract %z[54] : vector<72xi8> -> i8
+  %gm6 = vector.slice %z[55] : vector<72xi8> -> vector<8xi8>
+  %g6 = func.call @nx_value8(%ge6, %gm6) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live6 = index.cmp ult, %row6a, %end : index
+  scf.if %live6 {
+    %r6 = index.assume %row6a [ge(%row6a, 0), lt(%row6a, %end)] : index
+    %sum6 = vector.addf %h6, %g6 : vector<8xf32>
+    %old6 = vector.load %ov[%r6, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf6 = vector.extf %old6 : vector<8xf16> to vector<8xf32>
+    %new6 = vector.addf %oldf6, %sum6 : vector<8xf32>
+    %newh6 = vector.fptrunc %new6 : vector<8xf32> to vector<8xf16>
+    vector.store %newh6, %ov[%r6, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  %row7a = index.add %row0, %c7 : index
+  %he7 = vector.extract %x[63] : vector<72xi8> -> i8
+  %hm7 = vector.slice %x[64] : vector<72xi8> -> vector<8xi8>
+  %h7 = func.call @nx_value8(%he7, %hm7) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %ge7 = vector.extract %z[63] : vector<72xi8> -> i8
+  %gm7 = vector.slice %z[64] : vector<72xi8> -> vector<8xi8>
+  %g7 = func.call @nx_value8(%ge7, %gm7) : (i8, vector<8xi8>) -> (vector<8xf32>)
+  %live7 = index.cmp ult, %row7a, %end : index
+  scf.if %live7 {
+    %r7 = index.assume %row7a [ge(%row7a, 0), lt(%row7a, %end)] : index
+    %sum7 = vector.addf %h7, %g7 : vector<8xf32>
+    %old7 = vector.load %ov[%r7, %col_ok] : view<[%end]x3072xf16> -> vector<8xf16>
+    %oldf7 = vector.extf %old7 : vector<8xf16> to vector<8xf32>
+    %new7 = vector.addf %oldf7, %sum7 : vector<8xf32>
+    %newh7 = vector.fptrunc %new7 : vector<8xf32> to vector<8xf16>
+    vector.store %newh7, %ov[%r7, %col_ok] : vector<8xf16>, view<[%end]x3072xf16>
+  }
+  kernel.return
+}
+
+kernel.def target(@nx_wave32) @nx_ring(%active: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%active, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%value_o: offset, %base_o: offset, %arena: buffer, %epoch: buffer) {
+  %word = buffer.view %arena[%base_o] : buffer -> view<32xi32>
+  %value = index.cast %value_o : offset to index
+  %vi = index.cast %value : index to i32
+  %o0 = index.constant 0 : offset
+  %hdr = buffer.view %epoch[%o0] : buffer -> view<3xi32>
+  %ni = view.load %hdr[0] : view<3xi32> -> i32
+  view.atomic.store %ni, %word[20] {ordering = relaxed, scope = system} : i32, view<32xi32>
+  buffer.fence scope(system) ordering(release)
+  view.atomic.store %vi, %word[0] {ordering = relaxed, scope = system} : i32, view<32xi32>
+  kernel.return
+}
+
+kernel.def target(@nx_wave32) @nx_wait(%active: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%active, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%value_o: offset, %base_o: offset, %arena: buffer) {
+  %word = buffer.view %arena[%base_o] : buffer -> view<32xi32>
+  %value = index.cast %value_o : offset to index
+  %want = index.cast %value : index to i32
+  %c0 = scalar.constant 0 : i32
+  %c1i = scalar.constant 1 : i32
+  %cap = scalar.constant 8388608 : i32
+  %seen, %spins = scf.while(%state = %c0 : i32, %count = %c0 : i32) -> (i32, i32) {
+    %waiting = scalar.cmpi ne, %state, %want : i32
+    %under = scalar.cmpi ult, %count, %cap : i32
+    %go = scalar.andi %waiting, %under : i1
+    scf.condition %go, %state, %count : i1, i32, i32
+  } do(%state: i32, %count: i32) {
+    %observed = view.atomic.load %word[16] {ordering = relaxed, scope = system} : view<32xi32> -> i32
+    %next = scalar.addi %count, %c1i : i32
+    scf.yield %observed, %next : i32, i32
+  }
+  %acc = view.atomic.load %word[17] {ordering = relaxed, scope = system} : view<32xi32> -> i32
+  %acc2 = scalar.addi %acc, %spins : i32
+  view.atomic.store %acc2, %word[17] {ordering = relaxed, scope = system} : i32, view<32xi32>
+  %late = scalar.cmpi ne, %seen, %want : i32
+  scf.if %late {
+    view.atomic.store %want, %word[19] {ordering = relaxed, scope = system} : i32, view<32xi32>
+  }
+  buffer.fence scope(system) ordering(acquire)
+  kernel.return
+}

@@ -33,6 +33,8 @@ else()
   set(_gufo_loom_destination lib/gufo)
 endif()
 
+option(GUFO_LOOM_NPU "Build the Loom runtime with the XDNA NPU exchange" OFF)
+
 find_package(PkgConfig QUIET)
 if(PKG_CONFIG_FOUND)
   pkg_check_modules(GUFO_LOOM_PC QUIET loom-text-embed)
@@ -66,7 +68,7 @@ else()
     -DIREE_BUILD_TESTS=OFF
     -DIREE_ENABLE_WERROR_FLAG=OFF
     -DLIBHRX_BUILD=OFF
-    -DIREE_HAL_DRIVER_AMD_XDNA=OFF
+    -DIREE_HAL_DRIVER_AMD_XDNA=${GUFO_LOOM_NPU}
     -DLOOM_TARGET_ALL_AMD_GPU=ON
     # Packages may ship C++ program sources (input format 'cxx').
     -DLOOM_IMPORT_CXX=ON
@@ -80,10 +82,16 @@ else()
       -DCMAKE_C_COMPILER_LAUNCHER=${CMAKE_C_COMPILER_LAUNCHER}
       -DCMAKE_CXX_COMPILER_LAUNCHER=${CMAKE_CXX_COMPILER_LAUNCHER})
   endif()
+  set(_gufo_loom_patch)
+  if(GUFO_LOOM_NPU)
+    set(_gufo_loom_patch PATCH_COMMAND
+      patch -p1 -i ${CMAKE_CURRENT_LIST_DIR}/npu/hrx-npu.patch)
+  endif()
   ExternalProject_Add(gufo_loom_runtime
     URL https://github.com/ROCm/hrx-system/archive/${GUFO_LOOM_HRX_REVISION}.tar.gz
     URL_HASH SHA256=${GUFO_LOOM_HRX_SHA256}
     DOWNLOAD_EXTRACT_TIMESTAMP OFF
+    ${_gufo_loom_patch}
     PREFIX "${_gufo_loom_root}"
     SOURCE_DIR "${_gufo_loom_root}/s"
     BINARY_DIR "${_gufo_loom_root}/b"

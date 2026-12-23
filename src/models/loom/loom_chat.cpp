@@ -191,6 +191,8 @@ std::string SamplingBody(const std::string& model,
   body["top_p"] = static_cast<double>(config.top_p);
   if (config.top_k > 0)
     body["top_k"] = config.top_k;
+  if (config.min_p > 0.0F)
+    body["min_p"] = static_cast<double>(config.min_p);
   if (config.seed >= 0)
     body["seed"] = config.seed;
   if (logits)

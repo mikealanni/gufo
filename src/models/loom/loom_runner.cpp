@@ -1631,7 +1631,8 @@ private:
       Unconstrain(loom, sampler);
     if (!model_->logits().enabled && StaticNeed(sampler.config()))
       WarnOnce(unenforced_controls_, "this package returns no logits",
-               "logprobs, min_p and repetition penalties are ignored");
+               "logprobs and repetition penalties are ignored; min_p needs "
+               "a package that samples it");
     EnsureExtentLocked(loom, 2);
     const bool hosted = HostedLocked(loom, sampler.config());
     const bool consuming = loom.slot->deferred >= 0;

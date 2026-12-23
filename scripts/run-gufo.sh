@@ -172,6 +172,7 @@ if [ "$KIND" = qwen4-35b ] && [ "${GUFO_LOOM:-1}" != 0 ] && [ -x "$LOOM_DIR/gufo
   if [ "${#NPU_ENV[@]}" -gt 0 ]; then
     LOOM_ENV+=(LOOM_WITH_XDNA=1 LOOM_ARENA_NODE0=1 LOOM_NPU_ELF="$LOOM_DIR/g.elf" LOOM_NPU_ELF2="$LOOM_DIR/g.elf"
       LOOM_NPU_W="$LOOM_DIR/all2_bfp.bin" LOOM_NPU_WS="$LOOM_DIR/shexp_bfp.bin")
+    [ -f "$LOOM_DIR/npu.manifest" ] && LOOM_ENV+=(LOOM_NPU_MANIFEST="$LOOM_DIR/npu.manifest")
   fi
 fi
 
