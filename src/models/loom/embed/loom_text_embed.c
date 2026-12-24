@@ -14,13 +14,16 @@
 #include <process.h>
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
-#include <unistd.h>
-#include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 #endif
 
+#include "amdf/api.h"
+#include "amdf/gpu.h"
+#include "amdf/memory.h"
 #include "iree/base/api.h"
 #include "iree/base/internal/json.h"
 #include "iree/base/internal/path.h"
@@ -28,28 +31,25 @@
 #include "iree/tokenizer/vocab/vocab.h"
 #include "iree/tooling/device_util.h"
 #include "loom/runtime/device/device.h"
+#include "loom/runtime/execution/execution.h"
 #include "loom/runtime/host/host.h"
+#include "loom/runtime/storage/memory.h"
+#include "loom/runtime/storage/snapshot.h"
 #include "loom/serve/server/configuration.h"
 #include "loom/serve/server/device_configuration.h"
-#include "loom/service/finite/component.h"
-#include "loom/service/kind.h"
+#include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/input.h"
 #include "loom/serve/service/text/media.h"
 #include "loom/serve/service/text/media_input.h"
 #include "loom/serve/service/text/media_projector.h"
-#include "loom/serve/service/text/chat.h"
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/model_instance.h"
-#include "loom/runtime/storage/snapshot.h"
-#include "loom/runtime/storage/memory.h"
-#include "loom/runtime/execution/execution.h"
 #include "loom/serve/service/text/schedule.h"
 #include "loom/serve/service/text/tool_calls.h"
+#include "loom/service/finite/component.h"
+#include "loom/service/kind.h"
 #include "loomc/target/amdgpu/iree_hal.h"
 #include "loomc/target/configured.h"
-#include "amdf/api.h"
-#include "amdf/gpu.h"
-#include "amdf/memory.h"
 
 #if defined(_WIN32)
 // exports.def names the exported functions.
@@ -98,8 +98,10 @@ static bool loom_text_embed_make_temp_directory(char* directory,
   for (int attempt = 0; attempt < 100; ++attempt) {
     snprintf(directory, capacity, "%sloom_embed_%d_%ld", base, _getpid(),
              (long)InterlockedIncrement(&counter));
-    if (_mkdir(directory) == 0) return true;
-    if (errno != EEXIST) return false;
+    if (_mkdir(directory) == 0)
+      return true;
+    if (errno != EEXIST)
+      return false;
   }
   return false;
 #else
@@ -202,7 +204,8 @@ static const loom_serve_model_configuration_t* loom_text_embed_config(
 // Records a failed status as the handle's error and returns nonzero.
 static int loom_text_embed_fail(char* error, size_t error_size,
                                 iree_status_t status) {
-  if (iree_status_is_ok(status)) return 0;
+  if (iree_status_is_ok(status))
+    return 0;
   iree_allocator_t allocator = iree_allocator_system();
   char* text = NULL;
   iree_host_size_t length = 0;
@@ -243,7 +246,9 @@ void loom_nx_early(iree_hal_device_group_t* grp);
 iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len,
                                   iree_hal_buffer_t** out);
 #else
-static void loom_nx_early(iree_hal_device_group_t* grp) { (void)grp; }
+static void loom_nx_early(iree_hal_device_group_t* grp) {
+  (void)grp;
+}
 static iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len,
                                          iree_hal_buffer_t** out) {
   (void)ptr;
@@ -265,8 +270,8 @@ static iree_status_t loom_text_embed_open_devices(
       .target_providers = providers,
       .target_provider_count = 1,
   };
-  IREE_RETURN_IF_ERROR(loom_runtime_host_create(8, NULL, &compiler_options,
-                                              embed->allocator, &embed->host));
+  IREE_RETURN_IF_ERROR(loom_runtime_host_create(
+      8, NULL, &compiler_options, embed->allocator, &embed->host));
   const char* uri = options->device_uri && options->device_uri[0]
                         ? options->device_uri
                         : "amdgpu://?completion_spin_ns=4294967295";
@@ -279,7 +284,8 @@ static iree_status_t loom_text_embed_open_devices(
     embed->devices.count = 2;
     embed->devices.pools[0].binding.device_mask = 3;
   }
-  if ((embed->devices.count != 1 && !getenv("LOOM_WITH_XDNA")) || embed->devices.pool_count < 1) {
+  if ((embed->devices.count != 1 && !getenv("LOOM_WITH_XDNA")) ||
+      embed->devices.pool_count < 1) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "expected one device and pool");
   }
@@ -306,7 +312,8 @@ static iree_status_t loom_text_embed_open_devices(
   }
   driver = drivers[0];
   iree_status_t status = loom_runtime_device_group_allocate(
-      embed->host, embed->devices.count, embed->devices.options, embed->allocator, &embed->group);
+      embed->host, embed->devices.count, embed->devices.options,
+      embed->allocator, &embed->group);
   for (iree_host_size_t i = 0;
        i < embed->devices.pool_count && iree_status_is_ok(status); ++i) {
     loom_runtime_pool_t* pool = NULL;
@@ -331,12 +338,15 @@ static iree_status_t loom_text_embed_open_devices(
   }
   (void)driver;
   (void)device;
-  if (iree_status_is_ok(status) && getenv("LOOM_NPU_EARLY")) loom_nx_early(loom_runtime_device_group_handle(embed->group));
+  if (iree_status_is_ok(status) && getenv("LOOM_NPU_EARLY"))
+    loom_nx_early(loom_runtime_device_group_handle(embed->group));
   return status;
 }
 
 // Owner wakes are not needed: image work is driven by polling.
-static void loom_text_embed_wake(void* user_data) { (void)user_data; }
+static void loom_text_embed_wake(void* user_data) {
+  (void)user_data;
+}
 
 //===----------------------------------------------------------------------===//
 // Logits capability: card handling and the export region.
@@ -349,7 +359,8 @@ static void loom_text_embed_wake(void* user_data) { (void)user_data; }
 
 static char* loom_text_embed_read_file(const char* path, size_t* out_size) {
   FILE* file = fopen(path, "rb");
-  if (!file) return NULL;
+  if (!file)
+    return NULL;
   fseek(file, 0, SEEK_END);
   long size = ftell(file);
   fseek(file, 0, SEEK_SET);
@@ -374,12 +385,16 @@ static int loom_text_embed_scan_logits(char* text, int set) {
   for (char* at = strstr(text, LOOM_TEXT_EMBED_LOGITS_KEY); at;
        at = strstr(at + 1, LOOM_TEXT_EMBED_LOGITS_KEY)) {
     char* cursor = at + strlen(LOOM_TEXT_EMBED_LOGITS_KEY);
-    while (isspace((unsigned char)*cursor)) ++cursor;
-    if (*cursor != ':') continue;
+    while (isspace((unsigned char)*cursor))
+      ++cursor;
+    if (*cursor != ':')
+      continue;
     ++cursor;
-    while (isspace((unsigned char)*cursor)) ++cursor;
+    while (isspace((unsigned char)*cursor))
+      ++cursor;
     if (!strncmp(cursor, "false", 5)) {
-      if (set) memcpy(cursor, "true ", 5);
+      if (set)
+        memcpy(cursor, "true ", 5);
     } else if (strncmp(cursor, "true", 4)) {
       return -1;
     }
@@ -388,8 +403,9 @@ static int loom_text_embed_scan_logits(char* text, int set) {
   return found;
 }
 
-static iree_status_t loom_text_embed_prepare_card(
-    loom_text_embed_t* embed, const char* path, bool enable) {
+static iree_status_t loom_text_embed_prepare_card(loom_text_embed_t* embed,
+                                                  const char* path,
+                                                  bool enable) {
   size_t size = 0;
   char* text = loom_text_embed_read_file(path, &size);
   if (!text) {
@@ -425,7 +441,8 @@ static iree_status_t loom_text_embed_prepare_card(
         status = iree_make_status(IREE_STATUS_UNAVAILABLE,
                                   "cannot write %s: %s", card, strerror(errno));
       }
-      if (file) fclose(file);
+      if (file)
+        fclose(file);
     }
   }
   free(text);
@@ -457,15 +474,14 @@ static iree_status_t loom_text_embed_logits_layout(loom_text_embed_t* embed) {
   loom_serve_text_state_t* state = &embed->model->state;
   if (!state->cache.capacity &&
       !iree_any_bit_set(state->flags, LOOM_SERVE_TEXT_STATE_FLAG_DRAFT)) {
-    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                            "logits need the packed epoch path (pool_capacity)");
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "logits need the packed epoch path (pool_capacity)");
   }
-  iree_hal_buffer_t* outputs =
-      *loom_serve_text_state_allocation(state,
-                                        LOOM_TEXT_EMBED_OUTPUTS_ALLOCATION);
+  iree_hal_buffer_t* outputs = *loom_serve_text_state_allocation(
+      state, LOOM_TEXT_EMBED_OUTPUTS_ALLOCATION);
   const uint64_t length = outputs ? iree_hal_buffer_byte_length(outputs) : 0;
-  const uint64_t slots =
-      embed->span_capacity;
+  const uint64_t slots = embed->span_capacity;
   const uint64_t offset = LOOM_TEXT_EMBED_LOGITS_OFFSET;
   if (!slots || length <= offset || (length - offset) % slots ||
       ((length - offset) / slots) % 512) {
@@ -492,7 +508,8 @@ static iree_status_t loom_text_embed_pool_tokens(
     uint64_t row_context, iree_host_size_t* out_tokens) {
   const uint64_t context = text->context_capacity;
   uint64_t granule = context & (~context + 1);
-  if (granule > 4096 || granule == 0) granule = 4096;
+  if (granule > 4096 || granule == 0)
+    granule = 4096;
   const uint64_t per_row = row_context < context ? row_context : context;
   uint64_t tokens = 0;
   if (!iree_checked_mul_u64(per_row, rows, &tokens) ||
@@ -515,15 +532,16 @@ static iree_status_t loom_text_embed_open_model(
   const loom_text_embed_options_t* options = &ex->base;
   char path[4096];
   const size_t length = strlen(options->model_path);
-  const bool json = length >= 5 && !strcmp(options->model_path + length - 5,
-                                            ".json");
+  const bool json =
+      length >= 5 && !strcmp(options->model_path + length - 5, ".json");
   snprintf(path, sizeof(path), json ? "%s" : "%s/model.json",
            options->model_path);
   {
     iree_string_view_t directory =
         iree_file_path_dirname(iree_make_cstring_view(path));
-    embed->package_dir = loom_text_embed_strndup(directory.size ? directory.data : ".",
-                                 directory.size ? directory.size : 1);
+    embed->package_dir =
+        loom_text_embed_strndup(directory.size ? directory.data : ".",
+                                directory.size ? directory.size : 1);
   }
   IREE_RETURN_IF_ERROR(loom_text_embed_prepare_card(embed, path, ex->logits));
   const char* card_path = ex->logits ? embed->card_path : path;
@@ -534,7 +552,8 @@ static iree_status_t loom_text_embed_open_model(
   if (ex->logits) {
     // The card was read from its private copy; everything it names (programs,
     // parameters, tokenizer) is still the package's.
-    const iree_string_view_t package = iree_make_cstring_view(embed->package_dir);
+    const iree_string_view_t package =
+        iree_make_cstring_view(embed->package_dir);
     embed->configuration.sources.base_directory = package;
     if (embed->configuration.resolved_sources) {
       embed->configuration.resolved_sources->base_directory = package;
@@ -557,9 +576,9 @@ static iree_status_t loom_text_embed_open_model(
   embed->prefill_capacity = text->prefill_capacity;
   embed->draft_depth = (uint32_t)text->draft_depth;
   embed->rows = options->rows ? options->rows : (uint32_t)text->rows;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
-      embed->allocator, sizeof(uint64_t) * embed->rows,
-      (void**)&embed->extents));
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(embed->allocator,
+                                             sizeof(uint64_t) * embed->rows,
+                                             (void**)&embed->extents));
   memset(embed->extents, 0, sizeof(uint64_t) * embed->rows);
   // One span per resident row (or the caller's count), up to the epoch's
   // input positions. The storage program sizes its per-span regions (logits
@@ -601,7 +620,13 @@ static iree_status_t loom_text_embed_open_model(
       .weights_path = text->weights,
       .tokenizer_path = text->tokenizer,
       .row_count = embed->rows,
-      .checkpoint_capacity = options->checkpoints ? options->checkpoints : (getenv("LOOM_CHECKPOINTS") ? (iree_host_size_t)strtoul(getenv("LOOM_CHECKPOINTS"), NULL, 10) : 64),
+      .checkpoint_capacity =
+          options->checkpoints
+              ? options->checkpoints
+              : (getenv("LOOM_CHECKPOINTS")
+                     ? (iree_host_size_t)strtoul(getenv("LOOM_CHECKPOINTS"),
+                                                 NULL, 10)
+                     : 64),
       .options = configuration->options,
   };
   IREE_RETURN_IF_ERROR(loom_serve_text_model_allocate(
@@ -632,12 +657,12 @@ static iree_status_t loom_text_embed_open_model(
     embed->logits_enabled = true;
   }
   IREE_RETURN_IF_ERROR(iree_allocator_malloc(embed->allocator, 2 * embed->rows,
-                                              (void**)&embed->logit_flag));
+                                             (void**)&embed->logit_flag));
   memset(embed->logit_flag, 0, 2 * embed->rows);
   embed->logit_valid = embed->logit_flag + embed->rows;
-  IREE_RETURN_IF_ERROR(iree_allocator_malloc(
-      embed->allocator, embed->rows * sizeof(float*),
-      (void**)&embed->logit_rows));
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc(embed->allocator,
+                                             embed->rows * sizeof(float*),
+                                             (void**)&embed->logit_rows));
   memset(embed->logit_rows, 0, embed->rows * sizeof(float*));
   return iree_ok_status();
 }
@@ -680,7 +705,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_open(
 }
 
 LOOM_TEXT_EMBED_EXPORT void loom_text_embed_close(loom_text_embed_t* embed) {
-  if (!embed) return;
+  if (!embed)
+    return;
   if (embed->projector) {
     loom_serve_text_media_projector_free(embed->projector);
   }
@@ -689,7 +715,8 @@ LOOM_TEXT_EMBED_EXPORT void loom_text_embed_close(loom_text_embed_t* embed) {
     for (int i = 0; i < 100000 && !retired; ++i) {
       iree_status_ignore(
           loom_service_finite_component_retire(embed->image, &retired));
-      if (!retired) loom_text_embed_pause(100);
+      if (!retired)
+        loom_text_embed_pause(100);
     }
     loom_service_finite_component_free(embed->image);
   }
@@ -701,7 +728,8 @@ LOOM_TEXT_EMBED_EXPORT void loom_text_embed_close(loom_text_embed_t* embed) {
   }
   loom_serve_device_configuration_deinitialize(&embed->devices);
   if (embed->logit_rows) {
-    for (uint32_t i = 0; i < embed->rows; ++i) free(embed->logit_rows[i]);
+    for (uint32_t i = 0; i < embed->rows; ++i)
+      free(embed->logit_rows[i]);
   }
   iree_allocator_free(embed->allocator, embed->logit_rows);
   iree_allocator_free(embed->allocator, embed->logit_flag);
@@ -710,7 +738,8 @@ LOOM_TEXT_EMBED_EXPORT void loom_text_embed_close(loom_text_embed_t* embed) {
     loom_serve_model_configuration_deinitialize(&embed->resolved);
   }
   loom_serve_model_configuration_deinitialize(&embed->configuration);
-  if (embed->host) loom_runtime_host_release(embed->host);
+  if (embed->host)
+    loom_runtime_host_release(embed->host);
   loom_text_embed_remove_card(embed);
   free(embed->package_dir);
   iree_allocator_free(embed->allocator, embed);
@@ -743,53 +772,77 @@ LOOM_TEXT_EMBED_EXPORT void loom_text_embed_info(
                    : 0;
 }
 
-// Removes the top-level `"logits": <value>` member from the request body (in place; the body is a NUL-terminated copy owned by the request).
-// This loom (hrx-system v0.1.0) validates the top-level chat fields against a closed set and rejects `logits` ("unsupported chat field"),
-// while the flag is the embed layer's own: it is applied to the bound sampling record instead (loom_text_embed_apply_logits_flag).
-static void loom_text_embed_strip_logits(char* body, size_t* size, iree_string_view_t value) {
-  if (!value.data || value.data < body || value.data + value.size > body + *size) return;
+// Removes the top-level `"logits": <value>` member from the request body (in
+// place; the body is a NUL-terminated copy owned by the request). This loom
+// (hrx-system v0.1.0) validates the top-level chat fields against a closed set
+// and rejects `logits` ("unsupported chat field"), while the flag is the embed
+// layer's own: it is applied to the bound sampling record instead
+// (loom_text_embed_apply_logits_flag).
+static void loom_text_embed_strip_logits(char* body, size_t* size,
+                                         iree_string_view_t value) {
+  if (!value.data || value.data < body ||
+      value.data + value.size > body + *size)
+    return;
   char* end = (char*)value.data + value.size;
   char* key_end = (char*)value.data;
-  while (key_end > body && isspace((unsigned char)key_end[-1])) --key_end;
-  if (key_end == body || key_end[-1] != ':') return;
+  while (key_end > body && isspace((unsigned char)key_end[-1]))
+    --key_end;
+  if (key_end == body || key_end[-1] != ':')
+    return;
   --key_end;
-  while (key_end > body && isspace((unsigned char)key_end[-1])) --key_end;
+  while (key_end > body && isspace((unsigned char)key_end[-1]))
+    --key_end;
   static const char kKey[] = "\"logits\"";
   const size_t key_length = sizeof(kKey) - 1;
-  if ((size_t)(key_end - body) < key_length || memcmp(key_end - key_length, kKey, key_length) != 0) return;
+  if ((size_t)(key_end - body) < key_length ||
+      memcmp(key_end - key_length, kKey, key_length) != 0)
+    return;
   char* start = key_end - key_length;
   char* tail = end;
-  while (tail < body + *size && isspace((unsigned char)*tail)) ++tail;
+  while (tail < body + *size && isspace((unsigned char)*tail))
+    ++tail;
   if (tail < body + *size && *tail == ',') {
-    end = tail + 1;                               // a following comma goes with the member
-    while (end < body + *size && isspace((unsigned char)*end)) ++end;
+    end = tail + 1;  // a following comma goes with the member
+    while (end < body + *size && isspace((unsigned char)*end))
+      ++end;
   } else {
     char* before = start;
-    while (before > body && isspace((unsigned char)before[-1])) --before;
-    if (before > body && before[-1] == ',') start = before - 1;   // else the preceding comma
+    while (before > body && isspace((unsigned char)before[-1]))
+      --before;
+    if (before > body && before[-1] == ',')
+      start = before - 1;  // else the preceding comma
   }
   memmove(start, end, (size_t)(body + *size - end) + 1);
   *size -= (size_t)(end - start);
 }
 
-// Sets bit 30 of the bound sampling record's top_k (control.loom: the per-span export flag of the package). The record the package
-// returned is replaced by a patched copy of the whole record: its length depends on the package (16 bytes: temperature, top_p,
-// top_k, seed/nonce; 32 bytes when the package also takes presence/frequency/repeat penalties and min_p). Copying a fixed
-// 16-byte prefix would drop the preset's penalty defaults, and some packages ignore a short record altogether.
-static iree_status_t loom_text_embed_apply_logits_flag(loom_text_embed_t* embed, loom_text_embed_request_t* request) {
+// Sets bit 30 of the bound sampling record's top_k (control.loom: the per-span
+// export flag of the package). The record the package returned is replaced by a
+// patched copy of the whole record: its length depends on the package (16
+// bytes: temperature, top_p, top_k, seed/nonce; 32 bytes when the package also
+// takes presence/frequency/repeat penalties and min_p). Copying a fixed 16-byte
+// prefix would drop the preset's penalty defaults, and some packages ignore a
+// short record altogether.
+static iree_status_t loom_text_embed_apply_logits_flag(
+    loom_text_embed_t* embed, loom_text_embed_request_t* request) {
   iree_vm_buffer_t* options = request->chat.options;
-  if (!options) return iree_ok_status();
+  if (!options)
+    return iree_ok_status();
   iree_host_size_t length = iree_vm_buffer_length(options);
   if (length < 4 * sizeof(uint32_t)) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT, "sampling record is %" PRIhsz " bytes; expected at least 16", length);
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "sampling record is %" PRIhsz " bytes; expected at least 16", length);
   }
   iree_const_byte_span_t span;
   IREE_RETURN_IF_ERROR(iree_vm_buffer_map_read(options, 0, length, &span));
   iree_vm_buffer_t* patched = NULL;
-  IREE_RETURN_IF_ERROR(iree_vm_buffer_clone(IREE_VM_BUFFER_ACCESS_FLAG_READ | IREE_VM_BUFFER_ACCESS_FLAG_WRITE, span, 1,
-                                            embed->allocator, &patched));
+  IREE_RETURN_IF_ERROR(iree_vm_buffer_clone(
+      IREE_VM_BUFFER_ACCESS_FLAG_READ | IREE_VM_BUFFER_ACCESS_FLAG_WRITE, span,
+      1, embed->allocator, &patched));
   iree_byte_span_t top_k;
-  iree_status_t status = iree_vm_buffer_map_write(patched, 2 * sizeof(uint32_t), sizeof(uint32_t), &top_k);
+  iree_status_t status = iree_vm_buffer_map_write(patched, 2 * sizeof(uint32_t),
+                                                  sizeof(uint32_t), &top_k);
   if (!iree_status_is_ok(status)) {
     iree_vm_buffer_release(patched);
     return status;
@@ -808,11 +861,13 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_chat_prepare(
     int32_t* tokens, size_t capacity, size_t* out_count,
     loom_text_embed_request_t** out_request) {
   *out_count = 0;
-  if (out_request) *out_request = NULL;
+  if (out_request)
+    *out_request = NULL;
   loom_text_embed_request_t* request = NULL;
   iree_status_t status = iree_allocator_malloc(
       embed->allocator, sizeof(*request) + body_size + 1, (void**)&request);
-  if (!iree_status_is_ok(status)) EMBED_RETURN(embed, status);
+  if (!iree_status_is_ok(status))
+    EMBED_RETURN(embed, status);
   memset(request, 0, sizeof(*request));
   request->embed = embed;
   request->serial = embed->request_serial + 1;
@@ -827,7 +882,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_chat_prepare(
         iree_make_string_view(request->body, body_size), IREE_SV("logits"),
         &value);
     if (iree_status_is_ok(lookup)) {
-      request->logits = value.data && iree_string_view_equal(value, IREE_SV("true"));
+      request->logits =
+          value.data && iree_string_view_equal(value, IREE_SV("true"));
       loom_text_embed_strip_logits(request->body, &body_size, value);
     } else {
       iree_status_ignore(lookup);
@@ -841,7 +897,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_chat_prepare(
       /*default_max_tokens=*/1, embed->allocator, &request->chat);
   if (iree_status_is_ok(status) && request->logits) {
     status = loom_text_embed_apply_logits_flag(embed, request);
-    if (!iree_status_is_ok(status)) loom_serve_text_chat_deinitialize(&request->chat);
+    if (!iree_status_is_ok(status))
+      loom_serve_text_chat_deinitialize(&request->chat);
   }
   if (iree_status_is_ok(status)) {
     loom_serve_text_media_span_t* media = NULL;
@@ -905,7 +962,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_chat_prepare(
 
 LOOM_TEXT_EMBED_EXPORT void loom_text_embed_request_free(
     loom_text_embed_request_t* request) {
-  if (!request) return;
+  if (!request)
+    return;
   if (request->media) {
     if (request->embed->projector) {
       while (!loom_serve_text_media_projector_cancel(request->embed->projector,
@@ -916,7 +974,8 @@ LOOM_TEXT_EMBED_EXPORT void loom_text_embed_request_free(
         loom_text_embed_pause(100);
       }
     }
-    iree_status_ignore(loom_serve_text_media_request_take_status(request->media));
+    iree_status_ignore(
+        loom_serve_text_media_request_take_status(request->media));
     loom_serve_text_media_request_free(request->media);
   }
   if (request->has_input) {
@@ -939,13 +998,14 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_tokenize(
       .token_ids = tokens ? tokens : scratch,
   };
   iree_host_size_t count = 0;
-  iree_tokenizer_encode_flags_t flags = IREE_TOKENIZER_ENCODE_FLAG_AT_INPUT_START;
+  iree_tokenizer_encode_flags_t flags =
+      IREE_TOKENIZER_ENCODE_FLAG_AT_INPUT_START;
   if (!match_special) {
     flags |= IREE_TOKENIZER_ENCODE_FLAG_NO_SPECIAL_TOKEN_MATCHING;
   }
-  iree_status_t status = iree_tokenizer_encode(
-      tokenizer, iree_make_string_view(text, text_size), flags, output,
-      embed->allocator, &count);
+  iree_status_t status =
+      iree_tokenizer_encode(tokenizer, iree_make_string_view(text, text_size),
+                            flags, output, embed->allocator, &count);
   *out_count = count;
   if (!tokens && iree_status_is_resource_exhausted(status)) {
     iree_status_ignore(status);
@@ -954,9 +1014,11 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_tokenize(
   EMBED_RETURN(embed, status);
 }
 
-LOOM_TEXT_EMBED_EXPORT int loom_text_embed_detokenize(
-    loom_text_embed_t* embed, const int32_t* tokens, size_t count, char* text,
-    size_t capacity, size_t* out_size) {
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_detokenize(loom_text_embed_t* embed,
+                                                      const int32_t* tokens,
+                                                      size_t count, char* text,
+                                                      size_t capacity,
+                                                      size_t* out_size) {
   const iree_tokenizer_t* tokenizer =
       loom_serve_text_model_tokenizer(embed->model);
   char scratch[1];
@@ -1003,14 +1065,16 @@ static iree_status_t loom_text_embed_set_logit_row(
         "request asks for logits but this handle was opened without them");
   }
   const uint8_t flag = request->logits ? 1 : 0;
-  if (embed->logit_flag[row] != flag) embed->logit_valid[row] = 0;
+  if (embed->logit_flag[row] != flag)
+    embed->logit_valid[row] = 0;
   embed->logit_flag[row] = flag;
   return iree_ok_status();
 }
 
 static void loom_text_embed_clear_logit_row(loom_text_embed_t* embed,
                                             uint32_t row) {
-  if (row >= embed->rows) return;
+  if (row >= embed->rows)
+    return;
   embed->logit_flag[row] = 0;
   embed->logit_valid[row] = 0;
 }
@@ -1022,11 +1086,11 @@ static void loom_text_embed_clear_logit_row(loom_text_embed_t* embed,
 static iree_status_t loom_text_embed_collect_logits(loom_text_embed_t* embed,
                                                     const uint32_t* rows,
                                                     size_t count) {
-  if (!embed->logits_enabled) return iree_ok_status();
+  if (!embed->logits_enabled)
+    return iree_ok_status();
   loom_serve_text_state_t* state = &embed->model->state;
-  iree_hal_buffer_t* outputs =
-      *loom_serve_text_state_allocation(state,
-                                        LOOM_TEXT_EMBED_OUTPUTS_ALLOCATION);
+  iree_hal_buffer_t* outputs = *loom_serve_text_state_allocation(
+      state, LOOM_TEXT_EMBED_OUTPUTS_ALLOCATION);
   iree_hal_transfer_operation_t operations[64];
   uint32_t targets[64];
   // One contiguous slot per row (HAL reads the geometry during the call).
@@ -1057,7 +1121,8 @@ static iree_status_t loom_text_embed_collect_logits(loom_text_embed_t* embed,
     if (!drained) {
       status = loom_runtime_execution_drain(state->execution);
       drained = true;
-      if (!iree_status_is_ok(status)) break;
+      if (!iree_status_is_ok(status))
+        break;
     }
     embed->logit_valid[row] = 0;
     operations[pending] = (iree_hal_transfer_operation_t){
@@ -1071,7 +1136,7 @@ static iree_status_t loom_text_embed_collect_logits(loom_text_embed_t* embed,
     if (pending == IREE_ARRAYSIZE(operations)) {
       uint64_t completion = 0;
       status = loom_runtime_execution_transfer(state->execution, pending,
-                                             operations, &completion);
+                                               operations, &completion);
       for (iree_host_size_t k = 0; k < pending; ++k) {
         embed->logit_valid[targets[k]] = iree_status_is_ok(status);
       }
@@ -1081,13 +1146,14 @@ static iree_status_t loom_text_embed_collect_logits(loom_text_embed_t* embed,
   if (iree_status_is_ok(status) && pending) {
     uint64_t completion = 0;
     status = loom_runtime_execution_transfer(state->execution, pending,
-                                           operations, &completion);
+                                             operations, &completion);
     for (iree_host_size_t k = 0; k < pending; ++k) {
       embed->logit_valid[targets[k]] = iree_status_is_ok(status);
     }
   }
   if (drained) {
-    status = iree_status_join(status, loom_runtime_execution_drain(state->execution));
+    status = iree_status_join(status,
+                              loom_runtime_execution_drain(state->execution));
   }
   return status;
 }
@@ -1111,16 +1177,17 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_is_logit(
   return row < embed->rows && embed->logit_flag[row];
 }
 
-LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_logits(
-    loom_text_embed_t* embed, uint32_t row, float* out, size_t capacity,
-    size_t* out_count) {
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_logits(loom_text_embed_t* embed,
+                                                      uint32_t row, float* out,
+                                                      size_t capacity,
+                                                      size_t* out_count) {
   *out_count = 0;
   if (row >= embed->rows || !embed->logit_flag[row] ||
       !embed->logit_valid[row]) {
-    EMBED_RETURN(embed, iree_make_status(
-                            IREE_STATUS_FAILED_PRECONDITION,
-                            "row %u has no logits for its pending selection",
-                            row));
+    EMBED_RETURN(embed,
+                 iree_make_status(
+                     IREE_STATUS_FAILED_PRECONDITION,
+                     "row %u has no logits for its pending selection", row));
   }
   if (capacity < embed->logits_width) {
     EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
@@ -1153,8 +1220,10 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_begin(
       handle,
       fresh ? LOOM_SERVE_TEXT_RESERVE_FRESH : LOOM_SERVE_TEXT_RESERVE_CONTINUE,
       NULL, (iree_host_size_t)extent, &admitted);
-  if (iree_status_is_ok(status) && !admitted) return 1;
-  if (iree_status_is_ok(status)) embed->extents[row] = extent;
+  if (iree_status_is_ok(status) && !admitted)
+    return 1;
+  if (iree_status_is_ok(status))
+    embed->extents[row] = extent;
   if (iree_status_is_ok(status) && request) {
     status = loom_text_embed_set_logit_row(embed, row, request);
     if (iree_status_is_ok(status)) {
@@ -1196,12 +1265,14 @@ LOOM_TEXT_EMBED_EXPORT void loom_text_embed_row_end(loom_text_embed_t* embed,
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_reset(loom_text_embed_t* embed,
                                                      uint32_t row) {
   loom_text_embed_clear_logit_row(embed, row);
-  EMBED_RETURN(embed, loom_serve_text_row_reset(loom_text_embed_row(embed, row)));
+  EMBED_RETURN(embed,
+               loom_serve_text_row_reset(loom_text_embed_row(embed, row)));
 }
 
-LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill(
-    loom_text_embed_t* embed, uint32_t row, const int32_t* tokens,
-    size_t count) {
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill(loom_text_embed_t* embed,
+                                                       uint32_t row,
+                                                       const int32_t* tokens,
+                                                       size_t count) {
   loom_serve_text_row_t* handle = loom_text_embed_row(embed, row);
   iree_status_t status = iree_ok_status();
   for (size_t offset = 0; offset < count && iree_status_is_ok(status);) {
@@ -1227,8 +1298,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_decode(loom_text_embed_t* embed,
   EMBED_RETURN(embed, status);
 }
 
-LOOM_TEXT_EMBED_EXPORT int32_t loom_text_embed_row_token(
-    loom_text_embed_t* embed, uint32_t row) {
+LOOM_TEXT_EMBED_EXPORT int32_t
+loom_text_embed_row_token(loom_text_embed_t* embed, uint32_t row) {
   return loom_serve_text_row_token(loom_text_embed_row(embed, row));
 }
 
@@ -1253,15 +1324,16 @@ static bool loom_text_embed_fits(const loom_text_embed_t* embed,
 
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_decode_batch(
     loom_text_embed_t* embed, const uint32_t* rows, size_t count) {
-  if (count == 1) return loom_text_embed_row_decode(embed, rows[0]);
+  if (count == 1)
+    return loom_text_embed_row_decode(embed, rows[0]);
   if (count > LOOM_TEXT_EMBED_MAX_BATCH) {
     EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                                          "decode batch too wide"));
   }
   if (!loom_text_embed_fits(embed, count, count)) {
-    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                         "%zu decode spans exceed the epoch budget",
-                                         count));
+    EMBED_RETURN(embed, iree_make_status(
+                            IREE_STATUS_OUT_OF_RANGE,
+                            "%zu decode spans exceed the epoch budget", count));
   }
   int32_t pending[LOOM_TEXT_EMBED_MAX_BATCH];
   loom_serve_text_span_t spans[LOOM_TEXT_EMBED_MAX_BATCH];
@@ -1290,9 +1362,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_decode_batch_tokens(
                                          "decode batch of %zu rows", count));
   }
   if (!loom_text_embed_fits(embed, count, count)) {
-    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                         "%zu decode spans exceed the epoch budget",
-                                         count));
+    EMBED_RETURN(embed, iree_make_status(
+                            IREE_STATUS_OUT_OF_RANGE,
+                            "%zu decode spans exceed the epoch budget", count));
   }
   int32_t input[LOOM_TEXT_EMBED_MAX_BATCH];
   loom_serve_text_span_t spans[LOOM_TEXT_EMBED_MAX_BATCH];
@@ -1338,11 +1410,13 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_verify_batch_drafts(
                                          "drafting is unavailable"));
   }
   iree_host_size_t total = 0;
-  for (size_t i = 0; i < count; ++i) total += limits[i] ? width : 1;
+  for (size_t i = 0; i < count; ++i)
+    total += limits[i] ? width : 1;
   if (!loom_text_embed_fits(embed, count, total)) {
-    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                         "%zu drafted spans exceed the epoch budget",
-                                         count));
+    EMBED_RETURN(
+        embed,
+        iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                         "%zu drafted spans exceed the epoch budget", count));
   }
   // Per span: the pending selection, then the caller's proposals (padded
   // to the verifier's width; the output limit stops acceptance before the
@@ -1438,7 +1512,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_decoder_feed(
         (iree_tokenizer_token_id_list_t){count - fed, tokens + fed},
         iree_make_mutable_string_view(text + *out_size, capacity - *out_size),
         &consumed, &written);
-    if (!iree_status_is_ok(status)) EMBED_RETURN(decoder->embed, status);
+    if (!iree_status_is_ok(status))
+      EMBED_RETURN(decoder->embed, status);
     fed += consumed;
     *out_size += written;
     if (!consumed && !written) {
@@ -1459,8 +1534,10 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_decoder_reset(
 
 LOOM_TEXT_EMBED_EXPORT void loom_text_embed_decoder_free(
     loom_text_embed_decoder_t* decoder) {
-  if (!decoder) return;
-  if (decoder->state) iree_tokenizer_decode_state_deinitialize(decoder->state);
+  if (!decoder)
+    return;
+  if (decoder->state)
+    iree_tokenizer_decode_state_deinitialize(decoder->state);
   iree_allocator_free(decoder->embed->allocator, decoder);
 }
 
@@ -1482,7 +1559,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_output_feed(
     int final, char* out, size_t capacity, size_t* out_size) {
   loom_text_embed_t* embed = request->embed;
   *out_size = 0;
-  if (request->finished) return 0;
+  if (request->finished)
+    return 0;
   iree_status_t status = iree_string_builder_append_string(
       &request->response, iree_make_string_view(text, text_size));
   const iree_string_view_t response =
@@ -1494,8 +1572,10 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_output_feed(
     loom_serve_text_chat_output_t output = {0};
     status = loom_serve_text_chat_output_next(&request->chat, response, phase,
                                               embed->allocator, &output);
-    if (!iree_status_is_ok(status) || !output.advanced) break;
-    if (output.kind == LOOM_SERVE_TEXT_CHAT_OUTPUT_HIDDEN) continue;
+    if (!iree_status_is_ok(status) || !output.advanced)
+      break;
+    if (output.kind == LOOM_SERVE_TEXT_CHAT_OUTPUT_HIDDEN)
+      continue;
     const bool reasoning = output.kind == LOOM_SERVE_TEXT_CHAT_OUTPUT_REASONING;
     if (output.text.size) {
       const size_t begin = (size_t)(output.text.data - response.data);
@@ -1520,8 +1600,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_output_feed(
   }
   if (iree_status_is_ok(status) && final) {
     if (request->reasoning_open) {
-      status = loom_text_embed_append(out, capacity, out_size,
-                                      IREE_SV("</think>"));
+      status =
+          loom_text_embed_append(out, capacity, out_size, IREE_SV("</think>"));
       request->reasoning_open = false;
     }
   }
@@ -1532,15 +1612,16 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_output_close(
     loom_text_embed_request_t* request, char* out, size_t capacity,
     size_t* out_size) {
   *out_size = 0;
-  if (!request->closed) return 0;
+  if (!request->closed)
+    return 0;
   const iree_string_view_t response =
       iree_string_builder_view(&request->response);
-  EMBED_RETURN(request->embed,
-               loom_text_embed_append(
-                   out, capacity, out_size,
-                   iree_make_string_view(
-                       response.data + request->close_begin,
-                       request->close_end - request->close_begin)));
+  EMBED_RETURN(
+      request->embed,
+      loom_text_embed_append(
+          out, capacity, out_size,
+          iree_make_string_view(response.data + request->close_begin,
+                                request->close_end - request->close_begin)));
 }
 
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_output_tools(
@@ -1581,7 +1662,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_pin(
   iree_status_t status =
       loom_serve_text_row_try_pin(loom_text_embed_row(embed, row), &checkpoint);
   *out_checkpoint = (loom_text_embed_checkpoint_t*)checkpoint;
-  if (iree_status_is_ok(status) && !checkpoint) return 1;
+  if (iree_status_is_ok(status) && !checkpoint)
+    return 1;
   EMBED_RETURN(embed, status);
 }
 
@@ -1602,10 +1684,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_restore(
 LOOM_TEXT_EMBED_EXPORT void loom_text_embed_checkpoint_release(
     loom_text_embed_t* embed, loom_text_embed_checkpoint_t* checkpoint) {
   (void)embed;
-  loom_serve_text_checkpoint_release(
-      (loom_serve_text_checkpoint_t*)checkpoint);
+  loom_serve_text_checkpoint_release((loom_serve_text_checkpoint_t*)checkpoint);
 }
-
 
 //===----------------------------------------------------------------------===//
 // Checkpoint images: a checkpoint's retained state as portable host bytes.
@@ -1622,7 +1702,8 @@ typedef struct loom_text_embed_image_plan_t {
   loom_runtime_snapshot_range_t* image;
 } loom_text_embed_image_plan_t;
 
-static loom_serve_text_state_t* loom_text_embed_state(loom_text_embed_t* embed) {
+static loom_serve_text_state_t* loom_text_embed_state(
+    loom_text_embed_t* embed) {
   return &embed->model->state;
 }
 
@@ -1689,11 +1770,11 @@ static iree_status_t loom_text_embed_image_plan(
   iree_host_size_t merged_count = 0;
   loom_runtime_snapshot_range_t* merged = NULL;
   const loom_serve_text_storage_blocks_t block_span = {.count = block_count,
-                                                      .values = blocks};
+                                                       .values = blocks};
   IREE_RETURN_IF_ERROR(loom_serve_text_storage_plan_snapshot(
       storage, state->row_count + checkpoint_index, views, true,
-      block_count ? 1 : 0, &block_span,
-      state->host_allocator, &merged_count, &merged));
+      block_count ? 1 : 0, &block_span, state->host_allocator, &merged_count,
+      &merged));
   const iree_host_size_t fixed_count =
       (views[TEXT_RECURRENT - TEXT_CONTROL] ? 1 : 0) +
       (storage->carry_stride ? 1 : 0);
@@ -1711,10 +1792,9 @@ static iree_status_t loom_text_embed_image_plan(
                              "snapshot plan has no fixed ranges")
           : iree_ok_status();
   if (iree_status_is_ok(status)) {
-    status = iree_allocator_malloc_array(state->host_allocator,
-                                         2 * out_plan->count,
-                                         sizeof(*out_plan->device),
-                                         (void**)&out_plan->device);
+    status = iree_allocator_malloc_array(
+        state->host_allocator, 2 * out_plan->count, sizeof(*out_plan->device),
+        (void**)&out_plan->device);
   }
   if (!iree_status_is_ok(status)) {
     iree_allocator_free(state->host_allocator, merged);
@@ -1725,8 +1805,8 @@ static iree_status_t loom_text_embed_image_plan(
   uint64_t fixed = 0;
   for (iree_host_size_t i = 0; i < fixed_count; ++i) {
     out_plan->device[i] = merged[i];
-    out_plan->image[i] = (loom_runtime_snapshot_range_t){0, fixed,
-                                                         merged[i].length};
+    out_plan->image[i] =
+        (loom_runtime_snapshot_range_t){0, fixed, merged[i].length};
     fixed += merged[i].length;
   }
   // Logical order: per region and plane, blocks in order.
@@ -1770,11 +1850,10 @@ static iree_status_t loom_text_embed_image_plan(
   return status;
 }
 
-static void loom_text_embed_image_plan_free(loom_serve_text_state_t* state,
-                                            loom_text_embed_image_plan_t* plan) {
+static void loom_text_embed_image_plan_free(
+    loom_serve_text_state_t* state, loom_text_embed_image_plan_t* plan) {
   iree_allocator_free(state->host_allocator, plan->device);
 }
-
 
 typedef struct {
   const loom_text_embed_image_plan_t* plan;
@@ -1787,14 +1866,15 @@ static void* loom_fastexport_run(void* arg) {
   loom_fastexport_job_t* j = (loom_fastexport_job_t*)arg;
   for (iree_host_size_t i = j->begin; i < j->end; ++i) {
     const loom_runtime_snapshot_range_t* d = &j->plan->device[i];
-    memcpy(j->image + j->plan->image[i].offset, j->bases[d->buffer_index] + d->offset, d->length);
+    memcpy(j->image + j->plan->image[i].offset,
+           j->bases[d->buffer_index] + d->offset, d->length);
   }
   return NULL;
 }
 
-static bool loom_text_embed_fast_export(loom_serve_text_state_t* state,
-                                        const loom_text_embed_image_plan_t* plan,
-                                        uint8_t* image) {
+static bool loom_text_embed_fast_export(
+    loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
+    uint8_t* image) {
   iree_hal_buffer_mapping_t maps[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
   const uint8_t* bases[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
   bool mapped[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT] = {0};
@@ -1802,10 +1882,19 @@ static bool loom_text_embed_fast_export(loom_serve_text_state_t* state,
   bool ok = iree_status_is_ok(loom_runtime_execution_drain(state->execution));
   for (iree_host_size_t i = 0; ok && i < plan->count; ++i) {
     const uint32_t b = plan->device[i].buffer_index;
-    if (mapped[b]) continue;
+    if (mapped[b])
+      continue;
     iree_hal_buffer_t* buf = *loom_serve_text_state_allocation(state, b);
-    iree_status_t st = iree_hal_buffer_map_range(buf, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ, IREE_HAL_BUFFER_MAP_FLAG_NONE, 0, IREE_HAL_WHOLE_BUFFER, &maps[b]);
-    if (!iree_status_is_ok(st)) { fprintf(stderr, "FASTEXPORT map fail buf %u: ", (unsigned)b); iree_status_fprint(stderr, st); iree_status_ignore(st); ok = false; break; }
+    iree_status_t st = iree_hal_buffer_map_range(
+        buf, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ,
+        IREE_HAL_BUFFER_MAP_FLAG_NONE, 0, IREE_HAL_WHOLE_BUFFER, &maps[b]);
+    if (!iree_status_is_ok(st)) {
+      fprintf(stderr, "FASTEXPORT map fail buf %u: ", (unsigned)b);
+      iree_status_fprint(stderr, st);
+      iree_status_ignore(st);
+      ok = false;
+      break;
+    }
     mapped[b] = true;
     bases[b] = maps[b].contents.data;
   }
@@ -1816,14 +1905,22 @@ static bool loom_text_embed_fast_export(loom_serve_text_state_t* state,
     const iree_host_size_t per = (plan->count + kThreads - 1) / kThreads;
     int started[kThreads] = {0};
     for (int t = 0; t < kThreads; ++t) {
-      jobs[t] = (loom_fastexport_job_t){plan, image, bases, per * t < plan->count ? per * t : plan->count, per * (t + 1) < plan->count ? per * (t + 1) : plan->count};
-      started[t] = pthread_create(&th[t], NULL, loom_fastexport_run, &jobs[t]) == 0;
-      if (!started[t]) loom_fastexport_run(&jobs[t]);
+      jobs[t] = (loom_fastexport_job_t){
+          plan, image, bases, per * t < plan->count ? per * t : plan->count,
+          per * (t + 1) < plan->count ? per * (t + 1) : plan->count};
+      started[t] =
+          pthread_create(&th[t], NULL, loom_fastexport_run, &jobs[t]) == 0;
+      if (!started[t])
+        loom_fastexport_run(&jobs[t]);
     }
-    for (int t = 0; t < kThreads; ++t) if (started[t]) pthread_join(th[t], NULL);
+    for (int t = 0; t < kThreads; ++t)
+      if (started[t])
+        pthread_join(th[t], NULL);
   }
-  for (iree_host_size_t b = 0; b < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++b)
-    if (mapped[b]) iree_hal_buffer_unmap_range(&maps[b]);
+  for (iree_host_size_t b = 0; b < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT;
+       ++b)
+    if (mapped[b])
+      iree_hal_buffer_unmap_range(&maps[b]);
   return ok;
 }
 
@@ -1843,9 +1940,12 @@ static void* loom_stage_run(void* arg) {
   return NULL;
 }
 
-static bool loom_text_embed_direct_export(loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan, uint8_t* image) {
+static bool loom_text_embed_direct_export(
+    loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
+    uint8_t* image) {
   iree_device_size_t total = 0;
-  for (iree_host_size_t i = 0; i < plan->count; ++i) total += plan->image[i].length;
+  for (iree_host_size_t i = 0; i < plan->count; ++i)
+    total += plan->image[i].length;
   static uint8_t* cached_ptr;
   static iree_device_size_t cached_len;
   static iree_hal_buffer_t* cached_imp;
@@ -1857,11 +1957,23 @@ static bool loom_text_embed_direct_export(loom_serve_text_state_t* state, const 
   if (cached_imp && cached_ptr == image && cached_len == want) {
     imp = cached_imp;
   } else {
-    if (cached_imp) { iree_hal_buffer_release(cached_imp); cached_imp = NULL; }
+    if (cached_imp) {
+      iree_hal_buffer_release(cached_imp);
+      cached_imp = NULL;
+    }
     st = loom_nx_import_host(image, want, &imp);
-    if (iree_status_is_ok(st)) { cached_imp = imp; cached_ptr = image; cached_len = want; }
+    if (iree_status_is_ok(st)) {
+      cached_imp = imp;
+      cached_ptr = image;
+      cached_len = want;
+    }
   }
-  if (!iree_status_is_ok(st)) { fprintf(stderr, "DIRECT import: "); iree_status_fprint(stderr, st); iree_status_ignore(st); return false; }
+  if (!iree_status_is_ok(st)) {
+    fprintf(stderr, "DIRECT import: ");
+    iree_status_fprint(stderr, st);
+    iree_status_ignore(st);
+    return false;
+  }
   clock_gettime(CLOCK_MONOTONIC, &tb);
   iree_hal_transfer_operation_t ops[64];
   iree_hal_transfer_region_t regs[64];
@@ -1870,33 +1982,56 @@ static bool loom_text_embed_direct_export(loom_serve_text_state_t* state, const 
   st = loom_runtime_execution_drain(state->execution);
   for (iree_host_size_t i = 0; i < plan->count && iree_status_is_ok(st); ++i) {
     const loom_runtime_snapshot_range_t* d = &plan->device[i];
-    regs[n] = (iree_hal_transfer_region_t){.row_length = d->length, .row_count = 1, .slice_count = 1};
-    ops[n] = (iree_hal_transfer_operation_t){.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
-        .copy = {.source_buffer = *loom_serve_text_state_allocation(state, d->buffer_index), .source_offset = d->offset,
-                 .target_buffer = imp, .target_offset = plan->image[i].offset, .region = &regs[n]}};
-    if (++n == 64) { st = loom_runtime_execution_transfer(state->execution, n, ops, &comp); n = 0; }
+    regs[n] = (iree_hal_transfer_region_t){
+        .row_length = d->length, .row_count = 1, .slice_count = 1};
+    ops[n] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
+        .copy = {.source_buffer =
+                     *loom_serve_text_state_allocation(state, d->buffer_index),
+                 .source_offset = d->offset,
+                 .target_buffer = imp,
+                 .target_offset = plan->image[i].offset,
+                 .region = &regs[n]}};
+    if (++n == 64) {
+      st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
+      n = 0;
+    }
   }
-  if (iree_status_is_ok(st) && n) st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
+  if (iree_status_is_ok(st) && n)
+    st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
   st = iree_status_join(st, loom_runtime_execution_drain(state->execution));
   clock_gettime(CLOCK_MONOTONIC, &tc);
-  if (!iree_status_is_ok(st)) { fprintf(stderr, "DIRECT copy: "); iree_status_fprint(stderr, st); iree_status_ignore(st); return false; }
-  fprintf(stderr, "DIRECT import %.2f ms copy %.2f ms\n", (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6, (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
+  if (!iree_status_is_ok(st)) {
+    fprintf(stderr, "DIRECT copy: ");
+    iree_status_fprint(stderr, st);
+    iree_status_ignore(st);
+    return false;
+  }
+  fprintf(stderr, "DIRECT import %.2f ms copy %.2f ms\n",
+          (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6,
+          (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
   return true;
 }
 
-static bool loom_text_embed_stage_export(loom_serve_text_state_t* state,
-                                         const loom_text_embed_image_plan_t* plan,
-                                         uint8_t* image) {
+static bool loom_text_embed_stage_export(
+    loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
+    uint8_t* image) {
   iree_hal_buffer_t* arena = NULL;
   iree_device_size_t alen = 0;
   int ai = -1;
   for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
     iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
-    if (bb && iree_hal_buffer_byte_length(bb) > alen) { alen = iree_hal_buffer_byte_length(bb); arena = bb; ai = bi; }
+    if (bb && iree_hal_buffer_byte_length(bb) > alen) {
+      alen = iree_hal_buffer_byte_length(bb);
+      arena = bb;
+      ai = bi;
+    }
   }
   iree_device_size_t total = 0;
-  for (iree_host_size_t i = 0; i < plan->count; ++i) total += plan->image[i].length;
-  if (ai < 0 || alen < total + 4096) return false;
+  for (iree_host_size_t i = 0; i < plan->count; ++i)
+    total += plan->image[i].length;
+  if (ai < 0 || alen < total + 4096)
+    return false;
   const iree_device_size_t stage = alen - total - 4096;
   iree_hal_transfer_operation_t ops[64];
   iree_hal_transfer_region_t regs[64];
@@ -1907,33 +2042,59 @@ static bool loom_text_embed_stage_export(loom_serve_text_state_t* state,
   iree_status_t st = loom_runtime_execution_drain(state->execution);
   for (iree_host_size_t i = 0; i < plan->count && iree_status_is_ok(st); ++i) {
     const loom_runtime_snapshot_range_t* d = &plan->device[i];
-    regs[n] = (iree_hal_transfer_region_t){.row_length = d->length, .row_count = 1, .slice_count = 1};
-    ops[n] = (iree_hal_transfer_operation_t){.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
-        .copy = {.source_buffer = *loom_serve_text_state_allocation(state, d->buffer_index), .source_offset = d->offset,
-                 .target_buffer = arena, .target_offset = stage + plan->image[i].offset, .region = &regs[n]}};
-    if (++n == 64) { st = loom_runtime_execution_transfer(state->execution, n, ops, &comp); n = 0; }
+    regs[n] = (iree_hal_transfer_region_t){
+        .row_length = d->length, .row_count = 1, .slice_count = 1};
+    ops[n] = (iree_hal_transfer_operation_t){
+        .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
+        .copy = {.source_buffer =
+                     *loom_serve_text_state_allocation(state, d->buffer_index),
+                 .source_offset = d->offset,
+                 .target_buffer = arena,
+                 .target_offset = stage + plan->image[i].offset,
+                 .region = &regs[n]}};
+    if (++n == 64) {
+      st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
+      n = 0;
+    }
   }
-  if (iree_status_is_ok(st) && n) st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
+  if (iree_status_is_ok(st) && n)
+    st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
   st = iree_status_join(st, loom_runtime_execution_drain(state->execution));
-  if (!iree_status_is_ok(st)) { iree_status_ignore(st); return false; }
+  if (!iree_status_is_ok(st)) {
+    iree_status_ignore(st);
+    return false;
+  }
   clock_gettime(CLOCK_MONOTONIC, &tb);
   iree_hal_buffer_mapping_t map;
-  st = iree_hal_buffer_map_range(arena, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ, IREE_HAL_BUFFER_MAP_FLAG_NONE, stage, total, &map);
-  if (!iree_status_is_ok(st)) { iree_status_ignore(st); return false; }
+  st = iree_hal_buffer_map_range(
+      arena, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_READ,
+      IREE_HAL_BUFFER_MAP_FLAG_NONE, stage, total, &map);
+  if (!iree_status_is_ok(st)) {
+    iree_status_ignore(st);
+    return false;
+  }
   enum { kThreads = 32 };
   pthread_t th[kThreads];
   loom_stage_job_t jobs[kThreads];
   const iree_host_size_t per = (plan->count + kThreads - 1) / kThreads;
   int started[kThreads] = {0};
   for (int t = 0; t < kThreads; ++t) {
-    jobs[t] = (loom_stage_job_t){plan, image, map.contents.data, per * t < plan->count ? per * t : plan->count, per * (t + 1) < plan->count ? per * (t + 1) : plan->count};
+    jobs[t] = (loom_stage_job_t){
+        plan, image, map.contents.data,
+        per * t < plan->count ? per * t : plan->count,
+        per * (t + 1) < plan->count ? per * (t + 1) : plan->count};
     started[t] = pthread_create(&th[t], NULL, loom_stage_run, &jobs[t]) == 0;
-    if (!started[t]) loom_stage_run(&jobs[t]);
+    if (!started[t])
+      loom_stage_run(&jobs[t]);
   }
-  for (int t = 0; t < kThreads; ++t) if (started[t]) pthread_join(th[t], NULL);
+  for (int t = 0; t < kThreads; ++t)
+    if (started[t])
+      pthread_join(th[t], NULL);
   iree_hal_buffer_unmap_range(&map);
   clock_gettime(CLOCK_MONOTONIC, &tc);
-  fprintf(stderr, "STAGE copy %.2f ms cpu %.2f ms\n", (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6, (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
+  fprintf(stderr, "STAGE copy %.2f ms cpu %.2f ms\n",
+          (tb.tv_sec - ta.tv_sec) * 1e3 + (tb.tv_nsec - ta.tv_nsec) / 1e6,
+          (tc.tv_sec - tb.tv_sec) * 1e3 + (tc.tv_nsec - tb.tv_nsec) / 1e6);
   return true;
 }
 
@@ -1945,55 +2106,96 @@ static iree_status_t loom_text_embed_image_transfer(
   if (!upload && getenv("LOOM_BIGTEST")) {
     for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
       iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
-      if (!bb) continue;
+      if (!bb)
+        continue;
       iree_device_size_t blen = iree_hal_buffer_byte_length(bb);
-      if (blen < (64u << 20)) continue;
+      if (blen < (64u << 20))
+        continue;
       iree_device_size_t len = blen < (256u << 20) ? blen : (256u << 20);
       uint8_t* scratch = (uint8_t*)malloc(len);
       memset(scratch, 1, len);
-      iree_hal_transfer_region_t reg = {.row_length = len, .row_count = 1, .slice_count = 1};
-      iree_hal_transfer_operation_t op = {.type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD, .download = {.source_buffer = bb, .source_offset = 0, .target = scratch, .region = &reg}};
+      iree_hal_transfer_region_t reg = {
+          .row_length = len, .row_count = 1, .slice_count = 1};
+      iree_hal_transfer_operation_t op = {
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+          .download = {.source_buffer = bb,
+                       .source_offset = 0,
+                       .target = scratch,
+                       .region = &reg}};
       uint64_t comp = 0;
       struct timespec a, b2;
       clock_gettime(CLOCK_MONOTONIC, &a);
-      iree_status_t st2 = loom_runtime_execution_transfer(state->execution, 1, &op, &comp);
-      st2 = iree_status_join(st2, loom_runtime_execution_drain(state->execution));
+      iree_status_t st2 =
+          loom_runtime_execution_transfer(state->execution, 1, &op, &comp);
+      st2 =
+          iree_status_join(st2, loom_runtime_execution_drain(state->execution));
       clock_gettime(CLOCK_MONOTONIC, &b2);
-      fprintf(stderr, "BIGTEST buf %d len %llu MB: %.2f ms (%s)\n", bi, (unsigned long long)(len >> 20), (b2.tv_sec - a.tv_sec) * 1e3 + (b2.tv_nsec - a.tv_nsec) / 1e6, iree_status_is_ok(st2) ? "ok" : "err");
+      fprintf(stderr, "BIGTEST buf %d len %llu MB: %.2f ms (%s)\n", bi,
+              (unsigned long long)(len >> 20),
+              (b2.tv_sec - a.tv_sec) * 1e3 + (b2.tv_nsec - a.tv_nsec) / 1e6,
+              iree_status_is_ok(st2) ? "ok" : "err");
       iree_status_ignore(st2);
       free(scratch);
     }
   }
   if (!upload && getenv("LOOM_COPYTEST")) {
-    iree_hal_buffer_t* arena = NULL; iree_device_size_t alen = 0; int ai = -1;
+    iree_hal_buffer_t* arena = NULL;
+    iree_device_size_t alen = 0;
+    int ai = -1;
     for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
       iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
-      if (bb && iree_hal_buffer_byte_length(bb) > alen) { alen = iree_hal_buffer_byte_length(bb); arena = bb; ai = bi; }
+      if (bb && iree_hal_buffer_byte_length(bb) > alen) {
+        alen = iree_hal_buffer_byte_length(bb);
+        arena = bb;
+        ai = bi;
+      }
     }
-    fprintf(stderr, "COPYTEST arena idx %d len %llu\n", ai, (unsigned long long)alen);
+    fprintf(stderr, "COPYTEST arena idx %d len %llu\n", ai,
+            (unsigned long long)alen);
     const iree_device_size_t stage = alen - (271ull << 20) - 4096;
     for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
       iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
-      if (!bb || bi == ai) continue;
+      if (!bb || bi == ai)
+        continue;
       iree_device_size_t blen = iree_hal_buffer_byte_length(bb);
-      if (blen < (64u << 20)) continue;
+      if (blen < (64u << 20))
+        continue;
       iree_device_size_t len = blen < (256u << 20) ? blen : (256u << 20);
-      iree_hal_transfer_region_t reg = {.row_length = len, .row_count = 1, .slice_count = 1};
-      iree_hal_transfer_operation_t op = {.type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY, .copy = {.source_buffer = bb, .source_offset = 0, .target_buffer = arena, .target_offset = stage, .region = &reg}};
+      iree_hal_transfer_region_t reg = {
+          .row_length = len, .row_count = 1, .slice_count = 1};
+      iree_hal_transfer_operation_t op = {
+          .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
+          .copy = {.source_buffer = bb,
+                   .source_offset = 0,
+                   .target_buffer = arena,
+                   .target_offset = stage,
+                   .region = &reg}};
       uint64_t comp = 0;
       struct timespec a, b2;
       clock_gettime(CLOCK_MONOTONIC, &a);
-      iree_status_t st2 = loom_runtime_execution_transfer(state->execution, 1, &op, &comp);
-      st2 = iree_status_join(st2, loom_runtime_execution_drain(state->execution));
+      iree_status_t st2 =
+          loom_runtime_execution_transfer(state->execution, 1, &op, &comp);
+      st2 =
+          iree_status_join(st2, loom_runtime_execution_drain(state->execution));
       clock_gettime(CLOCK_MONOTONIC, &b2);
-      fprintf(stderr, "COPYTEST buf %d len %llu MB: %.2f ms (%s)\n", bi, (unsigned long long)(len >> 20), (b2.tv_sec - a.tv_sec) * 1e3 + (b2.tv_nsec - a.tv_nsec) / 1e6, iree_status_is_ok(st2) ? "ok" : "err");
-      if (!iree_status_is_ok(st2)) iree_status_fprint(stderr, st2);
+      fprintf(stderr, "COPYTEST buf %d len %llu MB: %.2f ms (%s)\n", bi,
+              (unsigned long long)(len >> 20),
+              (b2.tv_sec - a.tv_sec) * 1e3 + (b2.tv_nsec - a.tv_nsec) / 1e6,
+              iree_status_is_ok(st2) ? "ok" : "err");
+      if (!iree_status_is_ok(st2))
+        iree_status_fprint(stderr, st2);
       iree_status_ignore(st2);
     }
   }
-  if (!upload && getenv("LOOM_DIRECTEXPORT") && loom_text_embed_direct_export(state, plan, image)) return iree_ok_status();
-  if (!upload && getenv("LOOM_STAGEEXPORT") && loom_text_embed_stage_export(state, plan, image)) return iree_ok_status();
-  if (!upload && getenv("LOOM_FASTEXPORT") && loom_text_embed_fast_export(state, plan, image)) return iree_ok_status();
+  if (!upload && getenv("LOOM_DIRECTEXPORT") &&
+      loom_text_embed_direct_export(state, plan, image))
+    return iree_ok_status();
+  if (!upload && getenv("LOOM_STAGEEXPORT") &&
+      loom_text_embed_stage_export(state, plan, image))
+    return iree_ok_status();
+  if (!upload && getenv("LOOM_FASTEXPORT") &&
+      loom_text_embed_fast_export(state, plan, image))
+    return iree_ok_status();
   iree_hal_buffer_t* buffers[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT];
   for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(buffers); ++i) {
     buffers[i] = *loom_serve_text_state_allocation(state, i);
@@ -2012,35 +2214,41 @@ static iree_status_t loom_text_embed_image_transfer(
         .row_length = device->length, .row_count = 1, .slice_count = 1};
     const iree_hal_transfer_region_t* region = &regions[operation_count];
     operations[operation_count++] =
-        upload ? (iree_hal_transfer_operation_t){
-                     .type = IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD,
-                     .upload = {.source = bytes,
-                                .target_buffer = buffers[device->buffer_index],
-                                .target_offset = device->offset,
-                                .region = region}}
-               : (iree_hal_transfer_operation_t){
-                     .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
-                     .download = {.source_buffer = buffers[device->buffer_index],
-                                  .source_offset = device->offset,
-                                  .target = bytes,
-                                  .region = region}};
+        upload
+            ? (iree_hal_transfer_operation_t){.type =
+                                                  IREE_HAL_TRANSFER_OPERATION_TYPE_UPLOAD,
+                                              .upload =
+                                                  {.source = bytes,
+                                                   .target_buffer = buffers
+                                                       [device->buffer_index],
+                                                   .target_offset =
+                                                       device->offset,
+                                                   .region = region}}
+            : (iree_hal_transfer_operation_t){
+                  .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
+                  .download = {.source_buffer = buffers[device->buffer_index],
+                               .source_offset = device->offset,
+                               .target = bytes,
+                               .region = region}};
     if (operation_count == IREE_ARRAYSIZE(operations)) {
-      status = loom_runtime_execution_transfer(state->execution, operation_count,
-                                             operations, &completion);
+      status = loom_runtime_execution_transfer(
+          state->execution, operation_count, operations, &completion);
       operation_count = 0;
     }
   }
   if (iree_status_is_ok(status) && operation_count) {
     status = loom_runtime_execution_transfer(state->execution, operation_count,
-                                           operations, &completion);
+                                             operations, &completion);
   }
-  return iree_status_join(status, loom_runtime_execution_drain(state->execution));
+  return iree_status_join(status,
+                          loom_runtime_execution_drain(state->execution));
 }
 
 static iree_device_size_t loom_text_embed_image_size(
     const loom_text_embed_image_plan_t* plan) {
   iree_device_size_t size = 0;
-  for (iree_host_size_t i = 0; i < plan->count; ++i) size += plan->image[i].length;
+  for (iree_host_size_t i = 0; i < plan->count; ++i)
+    size += plan->image[i].length;
   return size;
 }
 
@@ -2065,7 +2273,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export(
   iree_status_t status = loom_text_embed_image_plan(
       state, (iree_host_size_t)(endpoint - state->checkpoints.values),
       endpoint->recurrent_slot, endpoint->block_count, endpoint->blocks, &plan);
-  if (!iree_status_is_ok(status)) EMBED_RETURN(embed, status);
+  if (!iree_status_is_ok(status))
+    EMBED_RETURN(embed, status);
   const iree_device_size_t size = loom_text_embed_image_size(&plan);
   *out_size = size;
   if (size > capacity) {
@@ -2080,16 +2289,21 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export(
           .row_length = 16384, .row_count = 1, .slice_count = 1};
       iree_hal_transfer_operation_t operation = {
           .type = IREE_HAL_TRANSFER_OPERATION_TYPE_DOWNLOAD,
-          .download = {.source_buffer = *loom_serve_text_state_allocation(state, 0),
-                       .source_offset = (iree_device_size_t)embed->last_residual_row * 16384,
-                       .target = image + size,
-                       .region = &region}};
+          .download = {
+              .source_buffer = *loom_serve_text_state_allocation(state, 0),
+              .source_offset =
+                  (iree_device_size_t)embed->last_residual_row * 16384,
+              .target = image + size,
+              .region = &region}};
       uint64_t completion = 0;
       status = loom_runtime_execution_drain(state->execution);
       if (iree_status_is_ok(status))
-        status = loom_runtime_execution_transfer(state->execution, 1, &operation, &completion);
-      status = iree_status_join(status, loom_runtime_execution_drain(state->execution));
-      if (iree_status_is_ok(status)) *out_size = size + 16384;
+        status = loom_runtime_execution_transfer(state->execution, 1,
+                                                 &operation, &completion);
+      status = iree_status_join(status,
+                                loom_runtime_execution_drain(state->execution));
+      if (iree_status_is_ok(status))
+        *out_size = size + 16384;
     }
   }
   loom_text_embed_image_plan_free(state, &plan);
@@ -2103,9 +2317,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
   *out_checkpoint = NULL;
   loom_serve_text_state_t* state = loom_text_embed_state(embed);
   if (!state->memory.buffers[1]) {
-    EMBED_RETURN(embed,
-                 iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                                  "checkpoint images need elastic pooled state"));
+    EMBED_RETURN(
+        embed, iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                                "checkpoint images need elastic pooled state"));
   }
   if (info->position == 0 || info->position > state->storage.blocks_per_row *
                                                   state->storage.block_size) {
@@ -2130,7 +2344,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
       const uint32_t previous_capacity = pages->capacity;
       iree_status_t status =
           loom_runtime_block_pool_grow(pages, (uint32_t)capacity);
-      if (!iree_status_is_ok(status)) EMBED_RETURN(embed, status);
+      if (!iree_status_is_ok(status))
+        EMBED_RETURN(embed, status);
       loom_serve_text_state_backing_extend(state, previous_capacity,
                                            state->recurrent.pool.capacity);
     }
@@ -2145,7 +2360,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
   uint32_t* blocks = NULL;
   iree_status_t status = iree_allocator_malloc_array_uninitialized(
       state->host_allocator, needed, sizeof(*blocks), (void**)&blocks);
-  if (!iree_status_is_ok(status)) EMBED_RETURN(embed, status);
+  if (!iree_status_is_ok(status))
+    EMBED_RETURN(embed, status);
   uint32_t index = 0;
   loom_runtime_block_pool_acquire(&state->checkpoints.pool, 1, &index);
   loom_serve_text_state_checkpoint_t* endpoint =
@@ -2156,7 +2372,7 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
   loom_runtime_block_pool_acquire(&state->cache.pool, needed, endpoint->blocks);
   endpoint->block_count = needed;
   loom_runtime_block_pool_acquire(&state->recurrent.pool, 1,
-                                &endpoint->recurrent_slot);
+                                  &endpoint->recurrent_slot);
   // The slot's recurrent view, created as Loom does when a slot is first used.
   const uint32_t slot = endpoint->recurrent_slot;
   const loom_serve_text_storage_t* storage = &state->storage;
@@ -2172,19 +2388,20 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
     }
   }
   loom_text_embed_image_plan_t plan;
-  status = loom_text_embed_image_plan(
-      state, index, endpoint->recurrent_slot, needed, endpoint->blocks, &plan);
+  status = loom_text_embed_image_plan(state, index, endpoint->recurrent_slot,
+                                      needed, endpoint->blocks, &plan);
   bool admitted = false;
   if (iree_status_is_ok(status) && loom_text_embed_image_size(&plan) != size) {
-    status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "checkpoint image is %zu bytes, expected %" PRIu64,
-                              size, (uint64_t)loom_text_embed_image_size(&plan));
+    status =
+        iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                         "checkpoint image is %zu bytes, expected %" PRIu64,
+                         size, (uint64_t)loom_text_embed_image_size(&plan));
   }
   loom_runtime_memory_range_t* commitments = NULL;
   if (iree_status_is_ok(status)) {
-    status = iree_allocator_malloc_array(state->host_allocator, plan.count + 1,
-                                         sizeof(*commitments),
-                                         (void**)&commitments);
+    status =
+        iree_allocator_malloc_array(state->host_allocator, plan.count + 1,
+                                    sizeof(*commitments), (void**)&commitments);
   }
   if (iree_status_is_ok(status)) {
     iree_host_size_t count = 0;
@@ -2200,8 +2417,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
     // published edits.
     loom_runtime_memory_admission_t admission;
     loom_runtime_memory_operation_t* operation = NULL;
-    status = loom_runtime_memory_pool_commit_async(
-        state->memory.pool, count, commitments, NULL, 0, &admission, &operation);
+    status = loom_runtime_memory_pool_commit_async(state->memory.pool, count,
+                                                   commitments, NULL, 0,
+                                                   &admission, &operation);
     if (iree_status_is_ok(status)) {
       admitted = admission == LOOM_RUNTIME_MEMORY_ADMISSION_AVAILABLE;
       loom_runtime_memory_operation_await(operation);
@@ -2214,12 +2432,15 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
   }
   iree_allocator_free(state->host_allocator, commitments);
   if (iree_status_is_ok(status) && admitted) {
-    status = loom_text_embed_image_transfer(state, &plan, (uint8_t*)image, true);
+    status =
+        loom_text_embed_image_transfer(state, &plan, (uint8_t*)image, true);
   }
-  if (plan.device) loom_text_embed_image_plan_free(state, &plan);
+  if (plan.device)
+    loom_text_embed_image_plan_free(state, &plan);
   if (!iree_status_is_ok(status) || !admitted) {
     loom_serve_text_state_checkpoint_release(endpoint);
-    if (!iree_status_is_ok(status)) EMBED_RETURN(embed, status);
+    if (!iree_status_is_ok(status))
+      EMBED_RETURN(embed, status);
     return 1;
   }
   loom_serve_text_state_backing_checkpoint_changed(endpoint);
@@ -2237,7 +2458,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
 LOOM_TEXT_EMBED_EXPORT size_t loom_text_embed_request_media(
     const loom_text_embed_request_t* request, uint32_t* offsets,
     uint32_t* counts, size_t capacity) {
-  if (!request->has_input) return 0;
+  if (!request->has_input)
+    return 0;
   const iree_host_size_t count = request->input.media_span_count;
   for (iree_host_size_t i = 0; i < count && i < capacity; ++i) {
     offsets[i] = request->input.media_spans[i].input_offset;
@@ -2249,19 +2471,21 @@ LOOM_TEXT_EMBED_EXPORT size_t loom_text_embed_request_media(
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_request_project(
     loom_text_embed_request_t* request) {
   loom_text_embed_t* embed = request->embed;
-  if (!request->has_input || request->media) return 0;
+  if (!request->has_input || request->media)
+    return 0;
   // Prepare the image component on first use.
   loom_service_finite_model_t* image_model = NULL;
   iree_status_t status = iree_ok_status();
   for (;;) {
     status = loom_service_finite_component_prepare(embed->image, &image_model);
-    if (!iree_status_is_ok(status) || image_model) break;
+    if (!iree_status_is_ok(status) || image_model)
+      break;
     loom_service_finite_component_advance(embed->image, false);
     loom_text_embed_pause(200);
   }
   if (iree_status_is_ok(status) && !embed->projector) {
-    loom_runtime_host_t* host = loom_runtime_device_host(
-        loom_serve_text_model_device(embed->model));
+    loom_runtime_host_t* host =
+        loom_runtime_device_host(loom_serve_text_model_device(embed->model));
     iree_async_proactor_t* proactor = NULL;
     status = iree_async_proactor_pool_get(loom_runtime_host_proactor_pool(host),
                                           0, &proactor);
@@ -2270,8 +2494,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_request_project(
           embed->rows *
           loom_serve_text_model_chat_policy(embed->model)->images.maximum_count;
       status = loom_serve_text_media_projector_allocate(
-          image_model, capacity ? capacity : 1, loom_runtime_host_executor(host),
-          proactor, (loom_runtime_wake_callback_t){loom_text_embed_wake, NULL},
+          image_model, capacity ? capacity : 1,
+          loom_runtime_host_executor(host), proactor,
+          (loom_runtime_wake_callback_t){loom_text_embed_wake, NULL},
           embed->allocator, &embed->projector);
     }
   }
@@ -2284,7 +2509,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_request_project(
   bool offered = false;
   while (iree_status_is_ok(status)) {
     status = loom_serve_text_media_request_take_status(request->media);
-    if (!iree_status_is_ok(status)) break;
+    if (!iree_status_is_ok(status))
+      break;
     if (loom_serve_text_media_request_bind(request->media, &request->input, 0))
       break;
     if (!offered) {
@@ -2293,10 +2519,11 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_request_project(
       loom_serve_text_media_projector_start(embed->projector);
     }
     bool progress = false;
-    status = loom_serve_text_media_projector_advance(embed->projector, 0,
-                                                     &progress);
+    status =
+        loom_serve_text_media_projector_advance(embed->projector, 0, &progress);
     loom_service_finite_component_advance(embed->image, false);
-    if (!progress) loom_text_embed_pause(100);
+    if (!progress)
+      loom_text_embed_pause(100);
   }
   if (iree_status_is_ok(status)) {
     loom_serve_text_media_request_begin(request->media);
@@ -2312,9 +2539,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill_request(
                                          "request input range"));
   }
   if (!loom_text_embed_fits(embed, 1, count)) {
-    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                         "%zu input tokens exceed the epoch budget",
-                                         count));
+    EMBED_RETURN(embed, iree_make_status(
+                            IREE_STATUS_OUT_OF_RANGE,
+                            "%zu input tokens exceed the epoch budget", count));
   }
   const loom_serve_text_span_t span = {
       .row_index = row,
@@ -2326,8 +2553,7 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill_request(
                    ? loom_serve_text_media_request_input(request->media)
                    : NULL,
   };
-  iree_status_t status =
-      loom_serve_text_model_epoch(embed->model, 1, &span);
+  iree_status_t status = loom_serve_text_model_epoch(embed->model, 1, &span);
   if (iree_status_is_ok(status) && request->media) {
     loom_serve_text_media_request_consume(request->media, offset + count);
   }
@@ -2352,7 +2578,8 @@ static amdf_status_t loom_text_embed_query_endpoint(
   if (amdf_status_code(status) == AMDF_STATUS_CODE_BUFFER_TOO_SMALL) {
     status = AMDF_STATUS_OK;
   }
-  if (!amdf_status_is_ok(status) || count == 0) return status;
+  if (!amdf_status_is_ok(status) || count == 0)
+    return status;
   amdf_endpoint_summary_t* summaries =
       (amdf_endpoint_summary_t*)calloc(count, sizeof(*summaries));
   if (!summaries) {
@@ -2383,7 +2610,8 @@ static amdf_status_t loom_text_embed_query_endpoint(
     }
   }
   free(summaries);
-  if (!endpoint) return status;
+  if (!endpoint)
+    return status;
   {
     snprintf(out_gpu->target, sizeof(out_gpu->target), "gfx%u%u%x",
              info.gfx_ip.major, info.gfx_ip.minor, info.gfx_ip.stepping);
@@ -2404,7 +2632,8 @@ static amdf_status_t loom_text_embed_query_endpoint(
       FILE* file = fopen(path, "r");
       if (file) {
         unsigned long long bytes = 0;
-        if (fscanf(file, "%llu", &bytes) == 1) out_gpu->memory_bytes = bytes;
+        if (fscanf(file, "%llu", &bytes) == 1)
+          out_gpu->memory_bytes = bytes;
         fclose(file);
       }
     }
@@ -2419,12 +2648,12 @@ static amdf_status_t loom_text_embed_query_endpoint(
             gpu_api->device_create(endpoint, &create_info, &device))) {
       amdf_memory_scope_t* scopes[8] = {0};
       uint32_t scope_count = 0;
-      amdf_status_t scope_status = api->device_enumerate_memory_scopes(
-          device, 8, scopes, &scope_count);
-      if (amdf_status_code(scope_status) ==
-          AMDF_STATUS_CODE_BUFFER_TOO_SMALL) {
+      amdf_status_t scope_status =
+          api->device_enumerate_memory_scopes(device, 8, scopes, &scope_count);
+      if (amdf_status_code(scope_status) == AMDF_STATUS_CODE_BUFFER_TOO_SMALL) {
         scope_status = AMDF_STATUS_OK;
-        if (scope_count > 8) scope_count = 8;
+        if (scope_count > 8)
+          scope_count = 8;
       }
       for (uint32_t i = 0; amdf_status_is_ok(scope_status) && i < scope_count;
            ++i) {
@@ -2432,7 +2661,8 @@ static amdf_status_t loom_text_embed_query_endpoint(
             .type = AMDF_STRUCTURE_TYPE_MEMORY_SCOPE_INFO,
             .structure_size = sizeof(scope),
         };
-        if (amdf_status_is_ok(api->memory_scope_query_info(scopes[i], &scope)) &&
+        if (amdf_status_is_ok(
+                api->memory_scope_query_info(scopes[i], &scope)) &&
             scope.kind == AMDF_MEMORY_SCOPE_KIND_LOCAL &&
             scope.capacity_byte_length > out_gpu->memory_bytes) {
           out_gpu->memory_bytes = scope.capacity_byte_length;
@@ -2455,9 +2685,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_query_gpu(
   amdf_status_t status =
       amdf_query_api(AMDF_ABI_VERSION_LATEST, AMDF_ABI_VERSION_LATEST, &api);
   if (amdf_status_is_ok(status)) {
-    status = api->query_extension(AMDF_EXTENSION_GPU,
-                                  AMDF_GPU_EXTENSION_VERSION_1,
-                                  AMDF_GPU_EXTENSION_VERSION_LATEST, &extension);
+    status =
+        api->query_extension(AMDF_EXTENSION_GPU, AMDF_GPU_EXTENSION_VERSION_1,
+                             AMDF_GPU_EXTENSION_VERSION_LATEST, &extension);
   }
   if (amdf_status_is_ok(status)) {
     const amdf_instance_create_info_t create_info = {
@@ -2471,7 +2701,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_query_gpu(
         api, (const amdf_gpu_api_t*)extension, instance, out_gpu);
     api->instance_destroy(instance);
   }
-  if (amdf_status_is_ok(status)) return 0;
+  if (amdf_status_is_ok(status))
+    return 0;
   if (error && error_size) {
     snprintf(error, error_size, "libamdf status domain %u code %u",
              (unsigned)amdf_status_domain(status),
@@ -2488,14 +2719,18 @@ static iree_hal_buffer_t* loom_weights_root_buffer;
 static iree_hal_external_storage_t loom_weights_export_storage;
 static bool loom_weights_exported;
 
-LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_export(int* out_fd, uint64_t* out_offset,
-                                   uint64_t* out_length, uint64_t* out_total) {
-  if (!loom_weights_root_buffer) return 1;
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_export(int* out_fd,
+                                                          uint64_t* out_offset,
+                                                          uint64_t* out_length,
+                                                          uint64_t* out_total) {
+  if (!loom_weights_root_buffer)
+    return 1;
   if (!loom_weights_exported) {
     const iree_hal_external_storage_class_t cls = {
         IREE_HAL_EXTERNAL_STORAGE_TYPE_DMA_BUF_FD, {0, 0}};
     iree_hal_buffer_range_t lr;
-    memset(&loom_weights_export_storage, 0, sizeof(loom_weights_export_storage));
+    memset(&loom_weights_export_storage, 0,
+           sizeof(loom_weights_export_storage));
     iree_status_t st = iree_hal_buffer_export(
         loom_weights_root_buffer,
         iree_hal_make_buffer_range(
@@ -2530,9 +2765,12 @@ static loom_weights_map_entry_t* loom_weights_map;
 static size_t loom_weights_map_count;
 #endif
 
-LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_map(
-    size_t index, const char** key, uint64_t* offset, uint64_t* length) {
-  if (index >= loom_weights_map_count) return 1;
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_map(size_t index,
+                                                       const char** key,
+                                                       uint64_t* offset,
+                                                       uint64_t* length) {
+  if (index >= loom_weights_map_count)
+    return 1;
   *key = loom_weights_map[index].key;
   *offset = loom_weights_map[index].offset;
   *length = loom_weights_map[index].length;
@@ -2552,7 +2790,8 @@ static bool loom_weights_root_exported[16];
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_export_root(
     size_t index, int* out_fd, uint64_t* out_offset, uint64_t* out_length,
     uint64_t* out_total) {
-  if (index >= loom_weights_root_count || !loom_weights_roots[index]) return 1;
+  if (index >= loom_weights_root_count || !loom_weights_roots[index])
+    return 1;
   iree_hal_buffer_t* buffer = loom_weights_roots[index];
   if (!loom_weights_root_exported[index]) {
     const iree_hal_external_storage_class_t cls = {
