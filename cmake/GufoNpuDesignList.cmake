@@ -9,7 +9,7 @@ gufo_npu_design(qwen3pre VARIANTS 256 512 1024
   OUTPUTS qwen3pre_256.xclbin qwen3pre_256.bin qwen3pre_256_plan.txt
           qwen3pre_512.xclbin qwen3pre_512.bin qwen3pre_512_plan.txt
           qwen3pre_1024.xclbin qwen3pre_1024.bin qwen3pre_1024_plan.txt)
-gufo_npu_design(bfpgemm PROGRAMS bfpgemm bfpgemm_s)
+gufo_npu_design(bfpgemm PROGRAMS bfpgemm bfpgemm_s bfpgemm_rows)
 
 if(GUFO_NPU_DESIGNS_AVAILABLE)
   get_property(artifacts GLOBAL PROPERTY GUFO_NPU_ARTIFACTS)

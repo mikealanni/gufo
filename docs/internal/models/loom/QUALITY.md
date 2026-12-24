@@ -61,3 +61,14 @@ aggregate decode). Gufo / loom-serve: the same package, preset and flags under l
 | `loom-fun/unsloth-gemma-4-26B-A4B-it-qat-loom` | DevLab | 29/29 |  |  |  |  |  |
 | `loom-fun/unsloth-gemma-4-31B-it-qat-loom` | DevLab | 29/29 |  |  |  |  |  |
 | `loom-fun/ggml-org-Flint-loom` | DevLab | 29/29 |  |  |  |  |  |
+
+## NemoChonk GDN projection on XDNA 2
+
+On 2026-12-24, the direct and staged Gufo plugins produced identical bits
+for all 2,558,787,584 BF16 outputs with deterministic synthetic inputs and
+real weights. The comparison covered 4,608 rows on all 32 layers plus
+1,024, 3,088, 16 and 4,592 rows on layers 0, 1, 2 and 4 respectively.
+Against double-precision dot products at 4,096 positions per case, relative
+L2 error ranged from 1.23% to 1.31% on full layers 0, 19 and 39 and the
+four shorter cases. The device test also passed exact signed gathers across
+reused buffers and rejected a destination one row too small.

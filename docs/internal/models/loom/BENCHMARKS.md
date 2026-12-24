@@ -35,3 +35,28 @@ tg128 215.9 tok/s.
 Windows runs 86-89% of the Linux figures; the two hosts differ in OS, memory
 configuration and driver, so this is not a controlled comparison. On Windows,
 libamdf submits through WDDM kernel queues (Linux uses KFD user queues).
+
+## NemoChonk GDN projection on XDNA 2
+
+On 2026-12-24, Linux gfx1151, release build at `bbf9c7c52` with the staged
+and direct Gufo plugins, same NemoChonk Nano 95B A7B Preview UD-Q4_K_XL
+package. Both used two 5,632-row banks, 36 NPU tiles (8 for unsplit
+prefill), prefix cache disabled and `NXP_SPLIT=2` for staged output.
+We ran `gufo bench -p 2048,11264,22528 -n 128 -r 2` in that order.
+
+| Prompt tokens | Staged prefill (tok/s) | Direct prefill (tok/s) | Staged decode (tok/s) | Direct decode (tok/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 3,018.29 | 3,018.59 | 210.03 | 213.01 |
+| 11,264 | 3,465.86 | 3,502.22 | 200.86 | 199.80 |
+| 22,528 | 3,298.38 | 3,329.45 | 198.87 | 198.52 |
+
+Each full job projects 4,608 rows from 3,072 inputs to 16,384 outputs.
+The two 64-call groups at 11,264 tokens averaged 23.67 and 23.94 ms per
+job with staging, 19.14 and 19.11 ms with direct output. The last two
+64-call groups at 22,528 tokens averaged 27.28 and 27.75 ms with staging,
+23.69 and 24.23 ms with direct output. These figures use Loom's NPU busy
+time. GPU work overlaps it. Two repetitions give limited evidence for the
+small changes in total throughput.
+
+In isolation, rotating the same 32 layer weights with synthetic BF16 inputs,
+64 calls after three warmups averaged 17.58 ms staged and 15.56 ms direct.

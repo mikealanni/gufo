@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <memory>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 #include <vector>
 
 #include "src/platform/npu/bfp_gemm.hpp"
+#include "src/platform/npu/host_ops.hpp"
 
 namespace {
 
@@ -34,6 +36,7 @@ struct State {
   int cap{};
   int cols{};
   int width{};
+  bool direct{};
 };
 
 std::unique_ptr<State> g_state;
@@ -54,17 +57,36 @@ void flush(const std::uint8_t* at, std::size_t bytes) {
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) int nxp_open(
-    std::uint8_t* tail, std::uint64_t) {
+    std::uint8_t* tail, std::uint64_t tail_bytes) {
   try {
     const std::string weights = required("LOOM_NPU_WEIGHTS");
     auto state = std::make_unique<State>();
     state->tail = tail;
-    state->cap = std::atoi(required("NXG_TILES")) * 128;
+    const int tiles = std::stoi(required("NXG_TILES"));
+    if (tiles < 1 || tiles > 44)
+      throw std::runtime_error("expected 1 to 44 NPU row tiles");
+    state->cap = tiles * 128;
     if (!(std::ifstream(weights + "/shape") >> state->cols >> state->width) ||
         state->cols <= 0 || state->width <= 0)
       throw std::runtime_error("no shape file in the weights directory");
-    state->gemm =
-        npu::BfpGemm::Open(state->device, required("LOOM_NPU_DESIGN"), kArena);
+    const auto padded = std::size_t((state->cap + 511) / 512) * 512;
+    const auto capacity = padded * state->cols * sizeof(std::uint16_t);
+    if (kAAt + std::size_t(state->cap) * state->width * 2 > kCAt ||
+        kCAt + capacity > tail_bytes)
+      throw std::runtime_error("projection exceeds the Loom exchange buffer");
+    const std::filesystem::path design = required("LOOM_NPU_DESIGN");
+    state->direct =
+        state->cols == 16384 && state->width == 3072 &&
+        std::filesystem::is_regular_file(design / "bfpgemm_rows.xclbin");
+    if (state->direct) {
+      // Loom flushes the exchange before open. Only the NPU and the GPU
+      // touch C until the exchange is torn down.
+      auto* out = reinterpret_cast<std::byte*>(tail + kCAt);
+      state->gemm = npu::BfpGemm::OpenRows(state->device, design, kArena,
+                                           {out, capacity});
+    } else {
+      state->gemm = npu::BfpGemm::Open(state->device, design, kArena);
+    }
     std::vector<std::uint16_t> w(std::size_t(state->cols) * state->width);
     int layers = 0;
     for (int l = 0; l < kLayers; ++l) {
@@ -82,8 +104,10 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
     }
     if (!layers)
       throw std::runtime_error("no layer weights");
-    std::fprintf(stderr, "nxp: %d layers, up to %d rows, weights %zu MB\n",
-                 layers, state->cap, state->gemm.arena_used() >> 20);
+    std::fprintf(stderr,
+                 "nxp: %d layers, up to %d rows, weights %zu MB, %s output\n",
+                 layers, state->cap, state->gemm.arena_used() >> 20,
+                 state->direct ? "direct" : "staged");
     g_state = std::move(state);
     return 0;
   } catch (const std::exception& e) {
@@ -102,37 +126,44 @@ extern "C" __attribute__((visibility("default"))) int nxp_kick(int code) {
     std::uint8_t* a = g_state->tail + kAAt;
     std::uint16_t* c = reinterpret_cast<std::uint16_t*>(g_state->tail + kCAt);
     const auto t0 = std::chrono::steady_clock::now();
-    flush(a, std::size_t(rows) * width_in * sizeof(std::uint16_t));
+    npu::host::ParallelFor(rows, 32, [&](std::size_t lo, std::size_t hi) {
+      flush(a + lo * width_in * 2, (hi - lo) * width_in * 2);
+    });
     const auto t1 = std::chrono::steady_clock::now();
-    const char* split = std::getenv("NXP_SPLIT");
-    const int parts = split ? std::atoi(split) : 1;
-    const int step = (rows + parts - 1) / parts / 512 * 512 + 512;
-    const auto run = [&](int first) {
-      const int count = std::min(step, rows - first);
-      const npu::BfpGemm::Epilogue store = [c, first, cols](
-                                               int r0, int n, int n0, int width,
-                                               const std::uint16_t* tile) {
-        for (int i = 0; i < n; ++i) {
-          auto* out = reinterpret_cast<__m128i*>(
-              c + std::size_t(first + r0 + i) * cols + n0);
-          const auto* in = reinterpret_cast<const __m128i*>(
-              tile + std::size_t(i) * kTileWidth);
-          for (int j = 0; j < width / 8; ++j)
-            _mm_stream_si128(out + j, _mm_loadu_si128(in + j));
-        }
-        _mm_sfence();
+    if (g_state->direct) {
+      g_state->gemm.Run({g_state->id[layer], nullptr, rows, nullptr,
+                         reinterpret_cast<const std::uint16_t*>(a)});
+    } else {
+      const char* split = std::getenv("NXP_SPLIT");
+      const int parts = split ? std::clamp(std::atoi(split), 1, rows) : 1;
+      const int step = (rows + parts - 1) / parts / 512 * 512 + 512;
+      const auto run = [&](int first) {
+        const int count = std::min(step, rows - first);
+        const npu::BfpGemm::Epilogue store =
+            [c, first, cols](int r0, int n, int n0, int width,
+                             const std::uint16_t* tile) {
+              for (int i = 0; i < n; ++i) {
+                auto* out = reinterpret_cast<__m128i*>(
+                    c + std::size_t(first + r0 + i) * cols + n0);
+                const auto* in = reinterpret_cast<const __m128i*>(
+                    tile + std::size_t(i) * kTileWidth);
+                for (int j = 0; j < width / 8; ++j)
+                  _mm_stream_si128(out + j, _mm_loadu_si128(in + j));
+              }
+              _mm_sfence();
+            };
+        g_state->gemm.Run({g_state->id[layer], nullptr, count, nullptr,
+                           reinterpret_cast<const std::uint16_t*>(a) +
+                               std::size_t(first) * width_in,
+                           &store});
       };
-      g_state->gemm.Run({g_state->id[layer], nullptr, count, nullptr,
-                         reinterpret_cast<const std::uint16_t*>(a) +
-                             std::size_t(first) * width_in,
-                         &store});
-    };
-    std::vector<std::thread> others;
-    for (int first = step; first < rows; first += step)
-      others.emplace_back(run, first);
-    run(0);
-    for (auto& t : others)
-      t.join();
+      std::vector<std::thread> others;
+      for (int first = step; first < rows; first += step)
+        others.emplace_back(run, first);
+      run(0);
+      for (auto& t : others)
+        t.join();
+    }
     if (std::getenv("NXP_TIME")) {
       const auto t2 = std::chrono::steady_clock::now();
       std::fprintf(stderr, "nxp: rows %d flush %.1f run %.1f ms\n", rows,

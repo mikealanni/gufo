@@ -140,8 +140,8 @@ struct BfpGemm::Impl {
     std::vector<std::uint32_t> words;
     std::vector<Instructions::Patch> patches[3];
   };
-  // One program: bfpgemm (512-row bands) or bfpgemm_s (128-row bands). Both
-  // read the same weight arena and staging buffers.
+  // Each program reads the same packed weights. The row-major program uses
+  // the large band's input layout and drains to a caller-owned buffer.
   struct Mode {
     Program program;
     DispatchLibrary generate;
@@ -151,7 +151,20 @@ struct BfpGemm::Impl {
     bool loaded{};
   };
   Mode modes[2];
+  void LoadMode(Device& device, const std::filesystem::path& dir,
+                const std::string& name, int i) {
+    Mode& md = modes[i];
+    md.program = Program::Load(device, dir / (name + ".xclbin"));
+    md.generate = DispatchLibrary::Open(
+        dir / (name + "_dispatch" + std::string(platform::ModuleFileSuffix())),
+        kScalars);
+    md.band = kBands[i];
+    md.strip = std::size_t(kBands[i] / 4) * kKc / 8 * 9 / 4;
+    md.loaded = true;
+  }
+
   Buffer arena;
+  Buffer row_output;
   // Switching programs costs about 2.3 ms, so bfpgemm_s takes over only after
   // kSmallStreak consecutive short Runs and hands back at the first long one.
   std::mutex mode_mutex;
@@ -765,6 +778,58 @@ struct BfpGemm::Impl {
       std::rethrow_exception(error);
   }
 
+  // The row-major program writes each band at its final pitch. Prepare
+  // the next band while the current one runs. Both the instructions and
+  // the input must stay live until that band's run completes.
+  void RunRows(std::span<const Call> calls,
+               const std::vector<Matrix>& resolved) {
+    if (calls.size() != 1 || !calls[0].x16 || calls[0].y || calls[0].epilogue ||
+        calls[0].rows <= 0 || !arena)
+      throw Error("BfpGemm: expected one bf16 input for device output");
+    Mode& md = modes[0];
+    const Matrix& m = resolved[0];
+    const int bands = 1 + (calls[0].rows - 1) / md.band;
+    const int kc = m.kp / kKc, kb = m.kp / kKb;
+    if (m.n % kGroup || m.groups > std::min(kMaxRepeat, kMaxWrap / kb) ||
+        std::size_t(bands) * md.band * m.n * 2 > row_output.size())
+      throw Error("BfpGemm: incompatible device output shape");
+
+    std::lock_guard lock(lane_mutex);
+    gufo::npu::Run pending;
+    struct Busy {
+      Impl& owner;
+      bool started{};
+      ~Busy() {
+        if (started)
+          owner.End();
+      }
+    } busy{*this};
+    for (int i = 0; i < bands; ++i) {
+      Lane& lane = lanes[i % 2];
+      const int r0 = i * md.band;
+      const int rows = std::min(md.band, calls[0].rows - r0);
+      Dispatch d;
+      d.blocks.push_back(Block{{BandSrc{0, r0, rows}}, kc, 0});
+      Pack(md, lane, d, calls, resolved);
+      const int ng = m.groups;
+      Stream(
+          md, lane.ins[0],
+          {ng, 1, kb, ng, kc, ng * kb, 0, 0, int(kc * md.strip), int(m.b_words),
+           int(ng * kb * kTileWords), r0 * (m.n / 2), m.n / 2, ng, ng, ng});
+      if (profile && !busy.started) {
+        Begin();
+        busy.started = true;
+      }
+      auto next = md.program.Start(lane.ins[0], {&lane.a, &arena, &row_output});
+      // Submit before waiting to keep the device queue fed. Only reuse
+      // this lane two iterations later, after the explicit completion.
+      if (pending)
+        pending.Wait();
+      pending = std::move(next);
+    }
+    pending.Wait();
+  }
+
   void Run(std::span<const Call> calls) {
     std::vector<Matrix> resolved;
     {
@@ -772,6 +837,8 @@ struct BfpGemm::Impl {
       for (const Call& call : calls)
         resolved.push_back(Resolve(call.id));
     }
+    if (row_output)
+      return RunRows(calls, resolved);
     int max_rows = 0;
     for (const Call& call : calls)
       max_rows = std::max(max_rows, call.rows);
@@ -887,14 +954,7 @@ BfpGemm BfpGemm::Open(Device& device, const std::filesystem::path& dir,
     const std::string name = i == 0 ? "bfpgemm" : "bfpgemm_s";
     if (i == 1 && !std::filesystem::is_regular_file(dir / (name + ".xclbin")))
       break;
-    Impl::Mode& md = m.modes[i];
-    md.program = Program::Load(device, dir / (name + ".xclbin"));
-    md.generate = DispatchLibrary::Open(
-        dir / (name + "_dispatch" + std::string(platform::ModuleFileSuffix())),
-        kScalars);
-    md.band = kBands[i];
-    md.strip = std::size_t(kBands[i] / 4) * kKc / 8 * 9 / 4;
-    md.loaded = true;
+    m.LoadMode(device, dir, name, i);
   }
   for (Lane& lane : m.lanes) {
     for (int i = 0; i < 2; ++i)
@@ -905,6 +965,25 @@ BfpGemm BfpGemm::Open(Device& device, const std::filesystem::path& dir,
   if (arena_bytes > kMaxArenaBytes)
     throw Error("BfpGemm: the weight arena exceeds the design's 2 GiB");
   m.arena = m.modes[0].program.Allocate(arena_bytes, kArgW);
+  return g;
+}
+
+BfpGemm BfpGemm::OpenRows(Device& device, const std::filesystem::path& dir,
+                          std::size_t arena_bytes,
+                          std::span<std::byte> output) {
+  if (arena_bytes > kMaxArenaBytes || output.size() > (std::size_t(256) << 20))
+    throw Error("BfpGemm: buffer exceeds the design limit");
+  BfpGemm g;
+  g.impl_ = std::make_unique<Impl>();
+  auto& m = *g.impl_;
+  m.LoadMode(device, dir, "bfpgemm_rows", 0);
+  auto& md = m.modes[0];
+  m.row_output = md.program.Import(output, kArgC);
+  m.arena = md.program.Allocate(arena_bytes, kArgW);
+  for (int i = 0; i < 2; ++i) {
+    m.lanes[i].a = md.program.Allocate(kABytes, kArgA);
+    m.lanes[i].ins[0] = md.program.AllocateInstructions(kLaneWords);
+  }
   return g;
 }
 

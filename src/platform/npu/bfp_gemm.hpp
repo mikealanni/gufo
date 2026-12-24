@@ -11,9 +11,9 @@
 // few consecutive Runs have at most 128 rows: switching programs costs about
 // 2.3 ms. For one or a few rows Q8Gemm is faster.
 //
-// Run is thread-safe: up to four threads stage their products at once, so one
-// thread's host work (packing, unpacking, its own CPU operators) overlaps the
-// other's NPU work.
+// With Open, Run is thread-safe: up to four threads stage their products at
+// once, so one thread's host work (packing, unpacking, its own CPU operators)
+// overlaps the other's NPU work.
 
 #include <cstddef>
 #include <cstdint>
@@ -54,6 +54,14 @@ public:
   /// most 2 GiB (the design's weight tensor).
   static BfpGemm Open(Device& device, const std::filesystem::path& dir,
                       std::size_t arena_bytes = std::size_t(1) << 30);
+
+  /// Stream full groups of 1024 outputs directly to a device consumer.
+  /// Run takes one bf16 input call with null y and epilogue. The row-major
+  /// bf16 destination must cover rows rounded up to 512, in whole pages,
+  /// and outlive this instance. The caller owns cache maintenance and must
+  /// finish reading the output before starting the next Run.
+  static BfpGemm OpenRows(Device& device, const std::filesystem::path& dir,
+                          std::size_t arena_bytes, std::span<std::byte> output);
 
   BfpGemm();
   ~BfpGemm();

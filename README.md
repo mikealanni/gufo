@@ -323,18 +323,19 @@ single-request speed each. Details: [docs/models/raon1](docs/models/raon1/README
 Loom package, on a copy of the package with `src/models/loom/npu/nc_patch_expert_stage.py` and
 `nc_patch_hc_state.py` applied. The GPU + NPU column also moves the GDN q/k/v projection to the NPU:
 `nc_pack_gdn.py` packs the weights, `nc_patch_gdn.py`, `nc_patch_two_bank.py` and
-`nc_patch_gdn_small.py` patch the copy, and `LOOM_NPU_PLUGIN` names `libgufo_loom_npu_job.so`
-(36 NPU tiles, 8 in the unsplit command, 5,632-row banks, `NXG_MIN=3072`, `NXP_SPLIT=2`).
+`nc_patch_gdn_small.py` patch the copy, `LOOM_NPU_PLUGIN` names `libgufo_loom_npu_job.so` and
+`LOOM_NPU_DESIGN` the built `bfpgemm` NPU design directory
+(44 NPU tiles, 8 in the unsplit command, 5,632-row banks, `NXG_MIN=3072`, `NXP_SPLIT=2`).
 The GPU-only column was measured 2026-12-23, the NPU column 2026-12-24.
 
 | Prefill, tok/s | GPU only | GPU + NPU |
 | --- | --- | --- |
-| `-p 4096` | 3,074 | **3,248** (+5.7%) |
-| `-p 8192` | 3,062 | **3,405** (+11.2%) |
-| `-p 16384` | 3,042 | **3,381** (+11.1%) |
-| `-p 32768` | 2,990 | **3,263** (+9.1%) |
-| `-p 65536` | 2,911 | **3,233** (+11.1%) |
-| `-p 131072` | 2,825 | **2,999** (+6.2%) |
+| `-p 4096` | 3,074 | **3,227** (+5.0%) |
+| `-p 8192` | 3,062 | **3,389** (+10.7%) |
+| `-p 16384` | 3,042 | **3,456** (+13.6%) |
+| `-p 32768` | 2,990 | **3,342** (+11.8%) |
+| `-p 65536` | 2,911 | **3,309** (+13.7%) |
+| `-p 131072` | 2,825 | **3,048** (+7.9%) |
 
 | Decode, tok/s (greedy, MTP, GPU) | prose | code | JSON |
 | --- | --- | --- | --- |

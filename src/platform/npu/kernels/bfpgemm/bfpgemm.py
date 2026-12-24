@@ -7,7 +7,7 @@ config1, bfpgemm.cc), with A pre-encoded to bfp16ebs8 by the host as config3
 does, so each core's A stream carries 9 bytes per 8 values instead of 16 and
 the cores skip the conversion. W is bfp16ebs8; C accumulates and leaves as
 bf16. Each core owns an M_T x 128 C tile; a group is 1024 outputs (8 core
-columns x 128). Two programs: bfpgemm (M_T = 128, bands of 512 rows) and
+columns x 128). Band sizes: bfpgemm (M_T = 128, bands of 512 rows) and
 bfpgemm_s (M_T = 32, bands of 128 rows, for short products). Shapes are set at
 dispatch time, so one xclbin serves every matrix.
 
@@ -29,7 +29,9 @@ drain: all, or 1 when those columns have no outputs; they then only pass A
 and B along).
 Instruction streams of several jobs concatenate into one dispatch; the cores
 restart at every barrier.
-Usage: bfpgemm.py <out dir>: writes bfpgemm.xclbin, bfpgemm_s.xclbin and their
+bfpgemm_rows streams one band at a time into a shared row-major buffer.
+It requires complete output groups. c_col supplies the row stride in words.
+Usage: bfpgemm.py <out dir>: writes the three programs and their
 dispatch libraries, the files gufo::npu::BfpGemm::Open loads
 (src/platform/npu/bfp_gemm.hpp). Needs an mlir-aie (IRON) Python with Peano.
 """
@@ -58,7 +60,7 @@ def tap(total, offset, sizes, strides):
     return TensorAccessPattern((total,), offset, sizes, strides)
 
 
-def design(M_T):
+def design(M_T, row_major=False):
     """The design for C tiles of M_T rows per core (128: 512-row bands; 32:
     128-row bands for short inputs, the `bfpgemm_s` program)."""
     SUBS = M_T // 32                          # 32-row A sub-tiles per k block
@@ -161,8 +163,15 @@ def design(M_T):
                 bh[c].fill(W, tap(W_WORDS, b_base + b_col * c, [nb, ngkb, 9, B_TILE_WORDS // 9], [b_rep, B_TILE_WORDS, B_TILE_WORDS // 9, 1]),
                            group=tg)
             for c in range(COLS):
-                ch[c].drain(C, tap(C_WORDS, c_base + c_col * c, [1, active[c], ROWS * M_T, N_T // 2], [0, ROWS * M_T * N_T // 2, N_T // 2, 1]),
-                            wait=True, group=tg)
+                if row_major:
+                    # Consecutive groups are 1024 bf16 apart along a row. Each
+                    # column writes its 128 outputs directly at their final pitch.
+                    dst = tap(C_WORDS, c_base + c * (N_T // 2), [1, ng, ROWS * M_T, N_T // 2],
+                              [0, COLS * N_T // 2, c_col, 1])
+                else:
+                    dst = tap(C_WORDS, c_base + c_col * c, [1, active[c], ROWS * M_T, N_T // 2],
+                              [0, ROWS * M_T * N_T // 2, N_T // 2, 1])
+                ch[c].drain(C, dst, wait=True, group=tg)
             tg.finish()
 
         rt = Runtime(sequence, [a_ty, w_ty, c_ty, ng, nb, kb, tiles, nbkc, ngkb, b_rep, a_base, a_row, b_base, b_col, c_base,
@@ -179,10 +188,10 @@ if __name__ == "__main__":
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     iron.set_current_device(from_name("npu2", n_cols=None))
-    for name, m_t in (("bfpgemm", 128), ("bfpgemm_s", 32)):
+    for name, m_t in (("bfpgemm", 128), ("bfpgemm_s", 32), ("bfpgemm_rows", 128)):
         if len(sys.argv) > 2 and name != sys.argv[2]:
             continue
-        p = design(m_t).specialize()
+        p = design(m_t, row_major=name == "bfpgemm_rows").specialize()
         p.compile(xclbin_path=os.path.join(out, name + ".xclbin"))
         lib = p.get_dispatch_lib_path()
         shutil.copyfile(lib, os.path.join(out, name + "_dispatch" + os.path.splitext(lib)[1]))
