@@ -320,20 +320,21 @@ single-request speed each. Details: [docs/models/raon1](docs/models/raon1/README
 
 ### NemoChonk-Nano 95B-A7B Preview
 
-Loom package, measured 2026-12-23 on a copy of the package with
-`src/models/loom/npu/nc_patch_expert_stage.py` and `nc_patch_hc_state.py` applied. The GPU + NPU column also
-moves the GDN projection to the NPU with a local plugin that is not in this repository yet, so only the
-GPU-only column can be reproduced from here.
+Loom package, on a copy of the package with `src/models/loom/npu/nc_patch_expert_stage.py` and
+`nc_patch_hc_state.py` applied. The GPU + NPU column also moves the GDN q/k/v projection to the NPU:
+`nc_pack_gdn.py` packs the weights, `nc_patch_gdn.py`, `nc_patch_two_bank.py` and
+`nc_patch_gdn_small.py` patch the copy, and `LOOM_NPU_PLUGIN` names `libgufo_loom_npu_job.so`
+(36 NPU tiles, 8 in the unsplit command, 5,632-row banks, `NXG_MIN=3072`, `NXP_SPLIT=2`).
+The GPU-only column was measured 2026-12-23, the NPU column 2026-12-24.
 
 | Prefill, tok/s | GPU only | GPU + NPU |
 | --- | --- | --- |
-| `-p 4096` | 3,074 | **3,198** (+4.0%) |
-| `-p 8192` | 3,062 | **3,222** (+5.2%) |
-| `-p 16384` | 3,042 | **3,449** (+13.4%) |
-| `-p 32768` | 2,990 | **3,375** (+12.9%) |
-| `-p 65536` | 2,911 | **3,245** (+11.5%) |
-| `-p 131072` | 2,825 | **3,087** (+9.3%) |
-| `-p 262144` (two runs) | 2,647 | **2,767** (+4.5%) |
+| `-p 4096` | 3,074 | **3,248** (+5.7%) |
+| `-p 8192` | 3,062 | **3,405** (+11.2%) |
+| `-p 16384` | 3,042 | **3,381** (+11.1%) |
+| `-p 32768` | 2,990 | **3,263** (+9.1%) |
+| `-p 65536` | 2,911 | **3,233** (+11.1%) |
+| `-p 131072` | 2,825 | **2,999** (+6.2%) |
 
 | Decode, tok/s (greedy, MTP, GPU) | prose | code | JSON |
 | --- | --- | --- | --- |

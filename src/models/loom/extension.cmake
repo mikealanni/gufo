@@ -24,6 +24,18 @@ if(TARGET gufo_loom)
   target_compile_definitions(gufo_loom PRIVATE
     "GUFO_LOOM_BUILD_LIBRARY=\"${GUFO_LOOM_LIBRARY}\"")
 
+  if(TARGET gufo_npu AND NOT WIN32)
+    add_library(gufo_loom_npu_job MODULE ${GUFO_EXTENSION_BUILD_ROOT}/npu/nx_job.cpp)
+    target_include_directories(gufo_loom_npu_job PRIVATE ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/include)
+    target_link_libraries(gufo_loom_npu_job PRIVATE gufo_npu)
+    set_target_properties(gufo_npu gufo_platform PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_link_options(gufo_loom_npu_job PRIVATE "LINKER:-Bsymbolic" "LINKER:--no-undefined"
+      "LINKER:--version-script=${GUFO_EXTENSION_BUILD_ROOT}/npu/nx_job.map")
+    set_target_properties(gufo_loom_npu_job PROPERTIES CXX_VISIBILITY_PRESET hidden)
+    add_dependencies(gufo_loom gufo_loom_npu_job)
+    install(TARGETS gufo_loom_npu_job LIBRARY DESTINATION lib/gufo)
+  endif()
+
   install(FILES "${GUFO_EXTENSION_BUILD_ROOT}/LICENSE"
     DESTINATION share/licenses/gufo/extensions/loom)
 endif()
