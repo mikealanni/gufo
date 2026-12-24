@@ -238,7 +238,20 @@ static void loom_text_embed_raise_memlock(void) {
 }
 
 loom_runtime_pool_t* loom_npu_pool2 = NULL;
+#if defined(GUFO_LOOM_NPU)
 void loom_nx_early(iree_hal_device_group_t* grp);
+iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len,
+                                  iree_hal_buffer_t** out);
+#else
+static void loom_nx_early(iree_hal_device_group_t* grp) { (void)grp; }
+static iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len,
+                                         iree_hal_buffer_t** out) {
+  (void)ptr;
+  (void)len;
+  *out = NULL;
+  return iree_make_status(IREE_STATUS_UNAVAILABLE);
+}
+#endif
 
 static iree_status_t loom_text_embed_open_devices(
     loom_text_embed_t* embed, const loom_text_embed_options_t* options,
@@ -1830,8 +1843,6 @@ static void* loom_stage_run(void* arg) {
   return NULL;
 }
 
-extern iree_status_t loom_nx_import_host(void* ptr, iree_device_size_t len, iree_hal_buffer_t** out);
-
 static bool loom_text_embed_direct_export(loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan, uint8_t* image) {
   iree_device_size_t total = 0;
   for (iree_host_size_t i = 0; i < plan->count; ++i) total += plan->image[i].length;
@@ -2469,7 +2480,11 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_query_gpu(
   return 2;
 }
 
+#if defined(GUFO_LOOM_NPU)
 extern iree_hal_buffer_t* loom_weights_root_buffer;
+#else
+static iree_hal_buffer_t* loom_weights_root_buffer;
+#endif
 static iree_hal_external_storage_t loom_weights_export_storage;
 static bool loom_weights_exported;
 
@@ -2507,8 +2522,13 @@ typedef struct loom_weights_map_entry_t {
   uint64_t offset;
   uint64_t length;
 } loom_weights_map_entry_t;
+#if defined(GUFO_LOOM_NPU)
 extern loom_weights_map_entry_t* loom_weights_map;
 extern size_t loom_weights_map_count;
+#else
+static loom_weights_map_entry_t* loom_weights_map;
+static size_t loom_weights_map_count;
+#endif
 
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_map(
     size_t index, const char** key, uint64_t* offset, uint64_t* length) {
@@ -2519,8 +2539,13 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_weights_map(
   return 0;
 }
 
+#if defined(GUFO_LOOM_NPU)
 extern iree_hal_buffer_t* loom_weights_roots[16];
 extern size_t loom_weights_root_count;
+#else
+static iree_hal_buffer_t* loom_weights_roots[16];
+static size_t loom_weights_root_count;
+#endif
 static iree_hal_external_storage_t loom_weights_root_storage[16];
 static bool loom_weights_root_exported[16];
 
