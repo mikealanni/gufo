@@ -1,0 +1,181 @@
+amdgpu.target<gfx11-generic> @nc_bank_wave32 {subgroup_size = 32}
+
+config.decl @qwen38.packet_capacity : %value: index where [range(%value, 2, 2147483646), multiple_of(%value, 2)]
+
+func.decl @qwen38_packet_selection_origin(%capacity: index) -> (offset)
+func.decl @qwen38_packet_options_origin(%capacity: index) -> (offset)
+func.decl @qwen38_packet_eos_origin(%capacity: index) -> (offset)
+func.decl @qwen38_packet_policy_origin(%capacity: index) -> (offset)
+func.decl @qwen38_packet_identity_origin(%capacity: index) -> (offset)
+
+kernel.def target(@nc_bank_wave32) @nc_bank_split() {
+  %c1 = index.constant 1 : index
+  %c32 = index.constant 32 : index
+  kernel.launch.config workgroups(%c1, %c1, %c1) workgroup_size(%c32, %c1, %c1) : index
+} launch(%epoch_arg: buffer, %in_tok_arg: buffer, %ep_a_arg: buffer, %in_a_arg: buffer, %ep_b_arg: buffer, %in_b_arg: buffer) {
+  %epoch, %in_tok, %ep_a, %in_a, %ep_b, %in_b = buffer.assume.noalias %epoch_arg, %in_tok_arg, %ep_a_arg, %in_a_arg, %ep_b_arg, %in_b_arg : buffer, buffer, buffer, buffer, buffer, buffer
+  %tid = kernel.workitem.id<x> : index
+  %c0 = index.constant 0 : index
+  %is0 = index.cmp eq, %tid, %c0 : index
+  scf.if %is0 {
+    %cap_raw = config.get @qwen38.packet_capacity : index
+    %cap = index.assume %cap_raw [range(%cap_raw, 5632, 32768)] : index
+    %c1 = index.constant 1 : index
+    %c2 = index.constant 2 : index
+    %c3 = index.constant 3 : index
+    %c4 = index.constant 4 : index
+    %c5 = index.constant 5 : index
+    %c6 = index.constant 6 : index
+    %bank = index.constant 5632 : index
+    %o0 = index.constant 0 : offset
+    %o12 = index.constant 12 : offset
+    %z32 = scalar.constant 0 : i32
+    %one32 = scalar.constant 1 : i32
+    %neg1 = scalar.constant -1 : i32
+    %bank32 = scalar.constant 5632 : i32
+
+    %sel_off = func.call @qwen38_packet_selection_origin(%cap) : (index) -> (offset)
+    %opt_off = func.call @qwen38_packet_options_origin(%cap) : (index) -> (offset)
+    %eos_off = func.call @qwen38_packet_eos_origin(%cap) : (index) -> (offset)
+    %pol_off = func.call @qwen38_packet_policy_origin(%cap) : (index) -> (offset)
+    %id_off = func.call @qwen38_packet_identity_origin(%cap) : (index) -> (offset)
+
+    %hdr_in = buffer.view %epoch[%o0] : buffer -> view<3xi32>
+    %desc_in = buffer.view %epoch[%o12] : buffer -> view<[%cap]x6xi32>
+    %sel_in = buffer.view %epoch[%sel_off] : buffer -> view<[%cap]xi32>
+    %opt_in = buffer.view %epoch[%opt_off] : buffer -> view<[%cap]x2xi32>
+    %eos_in = buffer.view %epoch[%eos_off] : buffer -> view<1xi32>
+    %pol_in = buffer.view %epoch[%pol_off] : buffer -> view<[%cap]x6xi32>
+    %id_in = buffer.view %epoch[%id_off] : buffer -> view<[%cap]x2xi32>
+    %tok_in = buffer.view %in_tok[%o0] : buffer -> view<[%cap]xi32>
+
+    %hdr_a = buffer.view %ep_a[%o0] : buffer -> view<3xi32>
+    %desc_a = buffer.view %ep_a[%o12] : buffer -> view<[%cap]x6xi32>
+    %opt_a = buffer.view %ep_a[%opt_off] : buffer -> view<[%cap]x2xi32>
+    %eos_a = buffer.view %ep_a[%eos_off] : buffer -> view<1xi32>
+    %tok_a = buffer.view %in_a[%o0] : buffer -> view<[%cap]xi32>
+
+    %hdr_b = buffer.view %ep_b[%o0] : buffer -> view<3xi32>
+    %desc_b = buffer.view %ep_b[%o12] : buffer -> view<[%cap]x6xi32>
+    %sel_b = buffer.view %ep_b[%sel_off] : buffer -> view<[%cap]xi32>
+    %opt_b = buffer.view %ep_b[%opt_off] : buffer -> view<[%cap]x2xi32>
+    %eos_b = buffer.view %ep_b[%eos_off] : buffer -> view<1xi32>
+    %pol_b = buffer.view %ep_b[%pol_off] : buffer -> view<[%cap]x6xi32>
+    %id_b = buffer.view %ep_b[%id_off] : buffer -> view<[%cap]x2xi32>
+    %tok_b = buffer.view %in_b[%o0] : buffer -> view<[%cap]xi32>
+
+    %len_i = view.load %desc_in[%c0, %c0] : view<[%cap]x6xi32> -> i32
+    %pos_i = view.load %desc_in[%c0, %c1] : view<[%cap]x6xi32> -> i32
+    %beg_i = view.load %desc_in[%c0, %c2] : view<[%cap]x6xi32> -> i32
+    %row_i = view.load %desc_in[%c0, %c3] : view<[%cap]x6xi32> -> i32
+    %own_i = view.load %desc_in[%c0, %c4] : view<[%cap]x6xi32> -> i32
+    %sel_i = view.load %desc_in[%c0, %c5] : view<[%cap]x6xi32> -> i32
+    %mode_i = view.load %opt_in[%c0, %c0] : view<[%cap]x2xi32> -> i32
+    %cred_i = view.load %opt_in[%c0, %c1] : view<[%cap]x2xi32> -> i32
+    %n_out = view.load %hdr_in[2] : view<3xi32> -> i32
+    %eos_v = view.load %eos_in[0] : view<1xi32> -> i32
+
+    %rest_i = scalar.subi %len_i, %bank32 : i32
+    %pos_b = scalar.addi %pos_i, %bank32 : i32
+
+    view.store %bank32, %hdr_a[0] : i32, view<3xi32>
+    view.store %one32, %hdr_a[1] : i32, view<3xi32>
+    view.store %z32, %hdr_a[2] : i32, view<3xi32>
+    view.store %rest_i, %hdr_b[0] : i32, view<3xi32>
+    view.store %one32, %hdr_b[1] : i32, view<3xi32>
+    view.store %n_out, %hdr_b[2] : i32, view<3xi32>
+
+    view.store %bank32, %desc_a[%c0, %c0] : i32, view<[%cap]x6xi32>
+    view.store %pos_i, %desc_a[%c0, %c1] : i32, view<[%cap]x6xi32>
+    view.store %z32, %desc_a[%c0, %c2] : i32, view<[%cap]x6xi32>
+    view.store %row_i, %desc_a[%c0, %c3] : i32, view<[%cap]x6xi32>
+    view.store %own_i, %desc_a[%c0, %c4] : i32, view<[%cap]x6xi32>
+    view.store %neg1, %desc_a[%c0, %c5] : i32, view<[%cap]x6xi32>
+    view.store %z32, %desc_a[%c1, %c0] : i32, view<[%cap]x6xi32>
+
+    %has_sel = scalar.cmpi sge, %sel_i, %z32 : i32
+    %new_sel = scf.select %has_sel, %z32, %sel_i : i32
+    view.store %rest_i, %desc_b[%c0, %c0] : i32, view<[%cap]x6xi32>
+    view.store %pos_b, %desc_b[%c0, %c1] : i32, view<[%cap]x6xi32>
+    view.store %z32, %desc_b[%c0, %c2] : i32, view<[%cap]x6xi32>
+    view.store %row_i, %desc_b[%c0, %c3] : i32, view<[%cap]x6xi32>
+    view.store %own_i, %desc_b[%c0, %c4] : i32, view<[%cap]x6xi32>
+    view.store %new_sel, %desc_b[%c0, %c5] : i32, view<[%cap]x6xi32>
+    view.store %z32, %desc_b[%c1, %c0] : i32, view<[%cap]x6xi32>
+
+    view.store %mode_i, %opt_a[%c0, %c0] : i32, view<[%cap]x2xi32>
+    view.store %cred_i, %opt_a[%c0, %c1] : i32, view<[%cap]x2xi32>
+    view.store %mode_i, %opt_b[%c0, %c0] : i32, view<[%cap]x2xi32>
+    view.store %cred_i, %opt_b[%c0, %c1] : i32, view<[%cap]x2xi32>
+    view.store %eos_v, %eos_a[0] : i32, view<1xi32>
+    view.store %eos_v, %eos_b[0] : i32, view<1xi32>
+
+    scf.for %j = [%c0 to %bank step %c1] {
+      %t = index.assume %j [ge(%j, 0), lt(%j, %cap)] : index
+      %v = view.load %tok_in[%t] : view<[%cap]xi32> -> i32
+      view.store %v, %tok_a[%t] : i32, view<[%cap]xi32>
+    }
+    %len_u = index.cast %len_i : i32 to index
+    %rest = index.sub %len_u, %bank : index
+    scf.for %j = [%c0 to %rest step %c1] {
+      %src_t = index.add %bank, %j : index
+      %s = index.assume %src_t [ge(%src_t, 0), lt(%src_t, %cap)] : index
+      %d = index.assume %j [ge(%j, 0), lt(%j, %cap)] : index
+      %v = view.load %tok_in[%s] : view<[%cap]xi32> -> i32
+      view.store %v, %tok_b[%d] : i32, view<[%cap]xi32>
+    }
+
+    scf.if %has_sel {
+      %n_u = index.cast %n_out : i32 to index
+      %sel_u = index.cast %sel_i : i32 to index
+      scf.for %j = [%c0 to %n_u step %c1] {
+        %so_r = index.add %sel_u, %j : index
+        %so = index.assume %so_r [ge(%so_r, 0), lt(%so_r, %cap)] : index
+        %d = index.assume %j [ge(%j, 0), lt(%j, %cap)] : index
+        %orig = view.load %sel_in[%so] : view<[%cap]xi32> -> i32
+        %rel = scalar.subi %orig, %beg_i : i32
+        %moved = scalar.subi %rel, %bank32 : i32
+        view.store %moved, %sel_b[%d] : i32, view<[%cap]xi32>
+        %o_own = view.load %id_in[%so, %c0] : view<[%cap]x2xi32> -> i32
+        %o_pos = view.load %id_in[%so, %c1] : view<[%cap]x2xi32> -> i32
+        view.store %o_own, %id_b[%d, %c0] : i32, view<[%cap]x2xi32>
+        view.store %o_pos, %id_b[%d, %c1] : i32, view<[%cap]x2xi32>
+        %ow_u = index.cast %o_own : i32 to index
+        %ow = index.assume %ow_u [ge(%ow_u, 0), lt(%ow_u, %cap)] : index
+        scf.for %pw = [%c0 to %c6 step %c1] {
+          %pv = view.load %pol_in[%ow, %pw] : view<[%cap]x6xi32> -> i32
+          view.store %pv, %pol_b[%ow, %pw] : i32, view<[%cap]x6xi32>
+        }
+      }
+    }
+  }
+  kernel.return
+}
+
+kernel.def target(@nc_bank_wave32) @nc_bank_copy(%n_tokens: index) {
+  %c256 = index.constant 256 : index
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%n_tokens, %c1, %c1) workgroup_size(%c256, %c1, %c1) : index
+} launch(%src_arg: buffer, %dst_arg: buffer) {
+  %src, %dst = buffer.assume.noalias %src_arg, %dst_arg : buffer, buffer
+  %tok_raw = kernel.workgroup.id<x> : index
+  %n_tokens = kernel.workgroup.count<x> : index
+  %tid_raw = kernel.workitem.id<x> : index
+  %tok = index.assume %tok_raw [ge(%tok_raw, 0), lt(%tok_raw, %n_tokens)] : index
+  %tid = index.assume %tid_raw [range(%tid_raw, 0, 255)] : index
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c12 = index.constant 12 : index
+  %c256 = index.constant 256 : index
+  %o0 = index.constant 0 : offset
+  %o_at = index.constant 69206016 : offset
+  %s_v = buffer.view %src[%o0] : buffer -> view<[%n_tokens]x3072xf32>
+  %d_v = buffer.view %dst[%o_at] : buffer -> view<[%n_tokens]x3072xf32>
+  scf.for %k = [%c0 to %c12 step %c1] {
+    %d_r = index.madd %k, %c256, %tid : index
+    %d = index.assume %d_r [range(%d_r, 0, 3071)] : index
+    %v = view.load %s_v[%tok, %d] : view<[%n_tokens]x3072xf32> -> f32
+    view.store %v, %d_v[%tok, %d] : f32, view<[%n_tokens]x3072xf32>
+  }
+  kernel.return
+}
