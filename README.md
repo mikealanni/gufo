@@ -318,6 +318,35 @@ Above 16K tokens attention is block-sparse, with the system prompt and tool defi
 attended while decoding. Two simultaneous requests (`JOBS=2`) run at about two thirds of the
 single-request speed each. Details: [docs/models/raon1](docs/models/raon1/README.md)
 
+### NemoChonk-Nano 95B-A7B Preview
+
+Loom package, measured 2026-12-23 on a copy of the package with
+`src/models/loom/npu/nc_patch_expert_stage.py` and `nc_patch_hc_state.py` applied. The GPU + NPU column also
+moves the GDN projection to the NPU with a local plugin that is not in this repository yet, so only the
+GPU-only column can be reproduced from here.
+
+| Prefill, tok/s | GPU only | GPU + NPU |
+| --- | --- | --- |
+| `-p 4096` | 3,074 | **3,198** (+4.0%) |
+| `-p 8192` | 3,062 | **3,222** (+5.2%) |
+| `-p 16384` | 3,042 | **3,449** (+13.4%) |
+| `-p 32768` | 2,990 | **3,375** (+12.9%) |
+| `-p 65536` | 2,911 | **3,245** (+11.5%) |
+| `-p 131072` | 2,825 | **3,087** (+9.3%) |
+| `-p 262144` (two runs) | 2,647 | **2,767** (+4.5%) |
+
+| Decode, tok/s (greedy, MTP, GPU) | prose | code | JSON |
+| --- | --- | --- | --- |
+| 4K depth | 72.2 | 75.1 | 93.8 |
+| 8K depth | 74.1 | 77.4 | 84.2 |
+| 16K depth | 72.1 | 77.0 | 80.3 |
+| 32K depth | 74.2 | 73.8 | 76.8 |
+| 64K depth | 69.9 | 76.2 | 79.5 |
+| 128K depth | 69.5 | 76.2 | 73.0 |
+| 256K depth | 59.2 | 75.2 | 75.8 |
+
+Each decode cell is one request of 256 tokens, so differences of a few tok/s are noise.
+
 ## Quality
 
 Output is exact by default, with two documented exceptions, and the NPU is
