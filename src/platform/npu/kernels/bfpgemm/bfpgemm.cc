@@ -5,14 +5,11 @@
 //
 //===----------------------------------------------------------------------===//
 
-// ATB microkernel, bf16 A / bfp16ebs8 B / bf16 C variant. A is converted to
-// bfp16ebs8 in a stack staging buffer first (sizeof(bfp16ebs8) == 1 on Peano,
-// so all bfp16ebs8* arithmetic below is byte arithmetic), then the MAC loop
-// streams A and B as 576-bit blocks while C is plain bf16 load/store.
-// Register placement uses DM-bank annotations: A -> bank A, B -> bank B,
-// C -> bank C, raw A input -> bank D.
+// The MAC loop streams pre-encoded A and B as 576-bit blocks and loads and
+// stores C as bf16. sizeof(bfp16ebs8) == 1 on Peano, so bfp16ebs8* arithmetic
+// below counts bytes. DM-bank annotations assign A, B and C separate banks.
 //
-// Compute structure: per call, 2 block rows x 8 blocks of 16x16; each block
+// Each call handles 2 or 4 block rows x 8 blocks of 16x16. Each block
 // runs 8 expanded k-steps (2 A pops + 2 B pops + 4 8x8x8 MACs, B-first at
 // fill steps 0 and 4) in a post-RA-pipelined blk loop with next-block C
 // prefetch. Measured II=42, NS=2.
@@ -27,13 +24,16 @@ template <typename T, unsigned N, aie_dm_resource R>
 using OutBufStream = aie::block_vector_output_buffer_stream<T, N, R>;
 
 // Per-core L1 C tile is (m, n); the L1 A sub-tile is (m/rho, k). The kernel
-// is invoked rho times per (A-sub-tile, B-tile) pair and rotates over the
-// rho C stripes (m/rho rows each) via g_counter.
+// is invoked rho times per B tile with successive A sub-tiles and rotates over
+// the rho C stripes (m/rho rows each) via g_counter.
 #ifndef BFP_ROWS
-#define BFP_ROWS 128  // C tile rows per core: 128 (rho 4) or 32 (rho 1)
+#define BFP_ROWS 128
+#endif
+#ifndef BFP_SUB_ROWS
+#define BFP_SUB_ROWS 32
 #endif
 constexpr int m = BFP_ROWS;
-constexpr int rho = m / 32;
+constexpr int rho = m / BFP_SUB_ROWS;
 constexpr int k = 64;
 constexpr int n = 128;
 constexpr int m_a = m / rho;
@@ -45,7 +45,8 @@ constexpr int r = 8; // MAC rows (A/C)
 constexpr int s = 8; // MAC reduction step (k-columns per MAC)
 constexpr int t = 8; // MAC columns (B/C)
 
-static_assert(m / rho == 32 && k == 64 && n == 128);
+static_assert((m_a == 32 || m_a == 64) && m_a * rho == m && k == 64 &&
+              n == 128);
 
 extern "C" {
 

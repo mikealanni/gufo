@@ -60,3 +60,31 @@ small changes in total throughput.
 
 In isolation, rotating the same 32 layer weights with synthetic BF16 inputs,
 64 calls after three warmups averaged 17.58 ms staged and 15.56 ms direct.
+
+## Muse Glimmer 1.5 30B hybrid prefill
+
+On 2026-12-24, a local Strix Halo in performance mode ran the experimental
+UD-Q4_K_XL Loom package with 16,384 SwiGLU columns on XDNA 2. Both builds
+used the same release server, a 65,536-token context, an 8,192-token prefill
+capacity and draft depth 7. Each used the two-bank schedule, packed inputs,
+seven weight arenas and groups of 32 output tiles. The GPU handled attention
+gates and the int4 down projection. Each fresh process received a 155-token
+warmup, then the two uncached greedy HTTP requests in the order shown.
+The original and optimized builds alternated twice. Values follow run order.
+
+| Prompt | Generated tokens | Before (tok/s) | After (tok/s) | Before (mJ/token) | After (mJ/token) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Field notes, 8,526 tokens | 128 | 992.0 / 980.9 | 1,024.6 / 1,020.5 | 130.18 / 132.31 | 125.81 / 126.74 |
+| Code, 36,131 tokens | 8 | 905.5 / 897.0 | 935.3 / 928.7 | 132.90 / 133.92 | 128.74 / 129.55 |
+
+The client counted all prompt tokens through the first streamed reasoning
+or content text. For prefill alone the optimized server reported 1,060.0
+and 1,055.7 tok/s on field notes, then 942.9 and 936.2 tok/s on code.
+Energy estimates use the time-weighted mean of the amdgpu PPT sensor
+sampled every 25 ms over the client interval, including idle power. They
+exclude server startup and subsequent decode. The sensor measures package
+power, so these figures exclude other system loads at the wall.
+
+On the field notes request, NPU jobs occupied 3.45 s and 3.47 s in the second
+4,096-token chunk. Even perfect overlap needs that below 3.15 s to sustain
+1,300 tok/s. See the [numerical checks](QUALITY.md#muse-glimmer-15-30b-hybrid-prefill).

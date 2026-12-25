@@ -6,9 +6,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -24,19 +26,56 @@ namespace {
 
 namespace npu = gufo::npu;
 
-constexpr int kLayers = 64, kTileWidth = 128;
-constexpr std::size_t kAAt = std::size_t(4) << 20, kCAt = std::size_t(40) << 20;
+constexpr int kLayers = 64, kModelLayers = 52, kTileWidth = 128;
+constexpr std::size_t kAAt = std::size_t(4) << 20, kCAt = std::size_t(136)
+                                                          << 20;
+constexpr std::size_t kABank = std::size_t(64) << 20;
+constexpr std::size_t kCBank = std::size_t(256) << 20;
+constexpr std::size_t kExchange = std::size_t(1) << 30;
+float from_bf16(std::uint16_t v) {
+  const std::uint32_t bits = std::uint32_t(v) << 16;
+  float f;
+  std::memcpy(&f, &bits, sizeof f);
+  return f;
+}
+
+void check_output(const std::uint16_t* a, const std::uint16_t* c,
+                  const std::vector<std::uint16_t>& w, int layer, int rows,
+                  int cols, int width) {
+  double error = 0, norm = 0, input = 0;
+  for (const int r : {0, rows / 2, rows - 1})
+    for (int n = 0; n < cols; n += 61) {
+      double sum = 0;
+      for (int k = 0; k < width; ++k)
+        sum += double(from_bf16(a[std::size_t(r) * width + k])) *
+               from_bf16(w[std::size_t(n) * width + k]);
+      const double got = from_bf16(c[std::size_t(r) * cols + n]);
+      error += (got - sum) * (got - sum);
+      norm += sum * sum;
+    }
+  for (int k = 0; k < width; ++k)
+    input += std::abs(from_bf16(a[k]));
+  std::fprintf(stderr,
+               "nxp check layer %d rows %d relL2 %.4f |y| %.3g |x0| %.3g\n",
+               layer, rows, std::sqrt(error / (norm + 1e-30)), std::sqrt(norm),
+               input / width);
+}
+
 constexpr std::size_t kArena = std::size_t(1900) << 20;
 
 struct State {
   npu::Device device = npu::Device::Open();
-  npu::BfpGemm gemm;
+  std::vector<npu::BfpGemm> gemms;
   int id[kLayers];
+  int gate_id[kLayers];
+  int gate_cols{};
   std::uint8_t* tail{};
   int cap{};
   int cols{};
   int width{};
   bool direct{};
+  bool packed{};
+  std::vector<std::uint16_t> check[kLayers];
 };
 
 std::unique_ptr<State> g_state;
@@ -72,20 +111,31 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
     const auto padded = std::size_t((state->cap + 511) / 512) * 512;
     const auto capacity = padded * state->cols * sizeof(std::uint16_t);
     if (kAAt + std::size_t(state->cap) * state->width * 2 > kCAt ||
-        kCAt + capacity > tail_bytes)
+        kCAt + kCBank + capacity > kExchange || kExchange > tail_bytes * 4)
       throw std::runtime_error("projection exceeds the Loom exchange buffer");
     const std::filesystem::path design = required("LOOM_NPU_DESIGN");
     state->direct =
-        state->cols == 16384 && state->width == 3072 &&
+        state->cols % 1024 == 0 && !std::getenv("NXP_STAGED") &&
+        !std::filesystem::exists(weights + "/gate") &&
         std::filesystem::is_regular_file(design / "bfpgemm_rows.xclbin");
-    if (state->direct) {
-      // Loom flushes the exchange before open. Only the NPU and the GPU
-      // touch C until the exchange is torn down.
-      auto* out = reinterpret_cast<std::byte*>(tail + kCAt);
-      state->gemm = npu::BfpGemm::OpenRows(state->device, design, kArena,
-                                           {out, capacity});
-    } else {
-      state->gemm = npu::BfpGemm::Open(state->device, design, kArena);
+    state->packed = std::getenv("NXP_PACKED") != nullptr;
+    if (state->packed && (!state->direct || state->width != 6656))
+      throw std::runtime_error("packed input needs direct output");
+    const char* arenas = std::getenv("NXP_ARENAS");
+    state->gemms.resize(arenas ? std::clamp(std::stoi(arenas), 1, 8) : 1);
+    for (npu::BfpGemm& gemm : state->gemms) {
+      if (state->direct) {
+        // Loom flushes the exchange before open. Only the NPU and the GPU
+        // touch C until the exchange is torn down.
+        auto* out = reinterpret_cast<std::byte*>(tail + kCAt);
+        gemm = npu::BfpGemm::OpenRows(state->device, design, kArena,
+                                      {out, kCBank + capacity});
+        if (state->packed)
+          gemm.ImportRows(
+              {reinterpret_cast<std::byte*>(tail + kAAt), 2 * kABank});
+      } else {
+        gemm = npu::BfpGemm::Open(state->device, design, kArena);
+      }
     }
     std::vector<std::uint16_t> w(std::size_t(state->cols) * state->width);
     int layers = 0;
@@ -99,14 +149,39 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
       f.read(reinterpret_cast<char*>(w.data()), bytes);
       if (f.gcount() != bytes)
         throw std::runtime_error("short weight file");
-      state->id[l] = state->gemm.UploadBf16(state->cols, state->width, w);
+      state->id[l] =
+          state->gemms[l * state->gemms.size() / kModelLayers].UploadBf16(
+              state->cols, state->width, w);
+      if (std::getenv("NXP_CHECK"))
+        state->check[l] = w;
       ++layers;
     }
     if (!layers)
       throw std::runtime_error("no layer weights");
+    std::fill_n(state->gate_id, kLayers, -1);
+    int gate_width = 0;
+    if (std::ifstream(weights + "/gate/shape") >> state->gate_cols >>
+        gate_width) {
+      if (gate_width != state->width || state->gate_cols > state->cols)
+        throw std::runtime_error("gate weights do not fit the job");
+      std::vector<std::uint16_t> g(std::size_t(state->gate_cols) * gate_width);
+      for (int l = 0; l < kLayers; ++l) {
+        std::ifstream f(weights + "/gate/" + std::to_string(l) + ".bf16",
+                        std::ios::binary);
+        if (!f)
+          continue;
+        const auto bytes = std::streamsize(g.size() * sizeof(std::uint16_t));
+        f.read(reinterpret_cast<char*>(g.data()), bytes);
+        if (f.gcount() != bytes)
+          throw std::runtime_error("short gate weight file");
+        state->gate_id[l] =
+            state->gemms[l * state->gemms.size() / kModelLayers].UploadBf16(
+                state->gate_cols, gate_width, g);
+      }
+    }
     std::fprintf(stderr,
                  "nxp: %d layers, up to %d rows, weights %zu MB, %s output\n",
-                 layers, state->cap, state->gemm.arena_used() >> 20,
+                 layers, state->cap, state->gemms[0].arena_used() >> 20,
                  state->direct ? "direct" : "staged");
     g_state = std::move(state);
     return 0;
@@ -118,21 +193,46 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
 
 extern "C" __attribute__((visibility("default"))) int nxp_kick(int code) {
   const int layer = code & (kLayers - 1);
-  const int rows = std::min((code >> 9) * 16, g_state->cap);
+  const bool gate = (code >> 6) & 1;
+  const int bank = (code >> 7) & 1;
+  const int rows = (code >> 9) * 16;
   try {
-    if (rows <= 0 || g_state->id[layer] < 0)
+    const int id = gate ? g_state->gate_id[layer] : g_state->id[layer];
+    if (rows <= 0 || id < 0)
       throw std::runtime_error("no job");
-    const int cols = g_state->cols, width_in = g_state->width;
-    std::uint8_t* a = g_state->tail + kAAt;
-    std::uint16_t* c = reinterpret_cast<std::uint16_t*>(g_state->tail + kCAt);
+    if (rows > g_state->cap)
+      throw std::runtime_error("more rows than NXG_TILES covers");
+    const int cols = gate ? g_state->gate_cols : g_state->cols,
+              width_in = g_state->width;
+    npu::BfpGemm& gemm =
+        g_state->gemms[layer * g_state->gemms.size() / kModelLayers];
+    std::uint8_t* a = g_state->tail + kAAt + bank * kABank;
+    std::uint16_t* c =
+        reinterpret_cast<std::uint16_t*>(g_state->tail + kCAt + bank * kCBank);
     const auto t0 = std::chrono::steady_clock::now();
-    npu::host::ParallelFor(rows, 32, [&](std::size_t lo, std::size_t hi) {
-      flush(a + lo * width_in * 2, (hi - lo) * width_in * 2);
-    });
+    npu::host::ParallelFor(
+        g_state->packed ? 0 : rows, 32, [&](std::size_t lo, std::size_t hi) {
+          flush(a + lo * width_in * 2, (hi - lo) * width_in * 2);
+        });
     const auto t1 = std::chrono::steady_clock::now();
-    if (g_state->direct) {
-      g_state->gemm.Run({g_state->id[layer], nullptr, rows, nullptr,
-                         reinterpret_cast<const std::uint16_t*>(a)});
+    if (const char* dump = std::getenv("NXP_DUMP");
+        dump && !gate && !bank && layer % 10 == 1) {
+      const std::string path =
+          std::string(dump) + std::to_string(layer) + ".bf16";
+      if (FILE* file = std::fopen(path.c_str(), "wx")) {
+        std::fwrite(a, 2 * width_in, std::min(rows, 1024), file);
+        std::fclose(file);
+      }
+    }
+    if (g_state->direct && !gate) {
+      npu::BfpGemm::Call call{id, nullptr, rows, nullptr,
+                              reinterpret_cast<const std::uint16_t*>(a)};
+      call.output_offset = bank * kCBank;
+      if (g_state->packed) {
+        call.x16 = nullptr;
+        call.input_offset = bank * kABank;
+      }
+      gemm.Run(call);
     } else {
       const char* split = std::getenv("NXP_SPLIT");
       const int parts = split ? std::clamp(std::atoi(split), 1, rows) : 1;
@@ -152,10 +252,10 @@ extern "C" __attribute__((visibility("default"))) int nxp_kick(int code) {
               }
               _mm_sfence();
             };
-        g_state->gemm.Run({g_state->id[layer], nullptr, count, nullptr,
-                           reinterpret_cast<const std::uint16_t*>(a) +
-                               std::size_t(first) * width_in,
-                           &store});
+        gemm.Run({id, nullptr, count, nullptr,
+                  reinterpret_cast<const std::uint16_t*>(a) +
+                      std::size_t(first) * width_in,
+                  &store});
       };
       std::vector<std::thread> others;
       for (int first = step; first < rows; first += step)
@@ -164,11 +264,22 @@ extern "C" __attribute__((visibility("default"))) int nxp_kick(int code) {
       for (auto& t : others)
         t.join();
     }
+    if (!gate && !g_state->check[layer].empty())
+      check_output(reinterpret_cast<const std::uint16_t*>(a), c,
+                   g_state->check[layer], layer, rows, cols, width_in);
+    if (const char* delay = std::getenv("NXP_DELAY"))
+      std::this_thread::sleep_for(std::chrono::milliseconds(std::atoi(delay)));
     if (std::getenv("NXP_TIME")) {
       const auto t2 = std::chrono::steady_clock::now();
-      std::fprintf(stderr, "nxp: rows %d flush %.1f run %.1f ms\n", rows,
-                   std::chrono::duration<double, std::milli>(t1 - t0).count(),
-                   std::chrono::duration<double, std::milli>(t2 - t1).count());
+      std::fprintf(
+          stderr,
+          "nxp: at %.1f job %d rows %d flush %.1f run %.1f busy %.1f ms\n",
+          std::chrono::duration<double, std::milli>(t0.time_since_epoch())
+              .count(),
+          code & 511, rows,
+          std::chrono::duration<double, std::milli>(t1 - t0).count(),
+          std::chrono::duration<double, std::milli>(t2 - t1).count(),
+          gemm.TakeBusyMs());
     }
     return 0;
   } catch (const std::exception& e) {

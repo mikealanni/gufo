@@ -63,7 +63,10 @@ def tap(total, offset, sizes, strides):
 def design(M_T, row_major=False):
     """The design for C tiles of M_T rows per core (128: 512-row bands; 32:
     128-row bands for short inputs, the `bfpgemm_s` program)."""
-    SUBS = M_T // 32                          # 32-row A sub-tiles per k block
+    # The row-major design consumes two adjacent 32-row strips per call.
+    # Their row pairs are contiguous already, so the host layout stays fixed.
+    sub_rows = 64 if row_major else 32
+    SUBS = M_T // sub_rows
     A_CHUNK_WORDS = M_T * MTK // 8 * 9 // 4   # one core row's (M_T, 512) bfp16 A chunk
 
     @iron.jit(aiecc_flags=["--dynamic-objFifos"])
@@ -74,9 +77,9 @@ def design(M_T, row_major=False):
                 c_col: DispatchTime[np.int32], t1: DispatchTime[np.int32], t2: DispatchTime[np.int32],
                 t3: DispatchTime[np.int32]):
         # A comes pre-encoded as bfp16 sub-tiles in the cores' order ([k block]
-        # [32-row sub-tile]), so the memtile forwards it without reordering.
+        # [row pair]), so the memtile forwards it without reordering.
         a_l2_ty = np.ndarray[(M_T, MTK // 8), np.dtype[v8bfp16ebs8]]
-        a_l1_ty = np.ndarray[(32, K_T // 8), np.dtype[v8bfp16ebs8]]
+        a_l1_ty = np.ndarray[(sub_rows, K_T // 8), np.dtype[v8bfp16ebs8]]
         b_ty = np.ndarray[(K_T, N_T // 8), np.dtype[v8bfp16ebs8]]
         c_l2_ty = np.ndarray[(ROWS * M_T, N_T), np.dtype[bfloat16]]
         c_l1_ty = np.ndarray[(M_T, N_T), np.dtype[bfloat16]]
@@ -86,7 +89,7 @@ def design(M_T, row_major=False):
         zero = kernels.zero((M_T, N_T), bfloat16)
         matmul = ExternalFunction("matmul_vectorized_different_datatypes", source_file=os.path.join(HERE, "bfpgemm.cc"),
                                   arg_types=[a_l1_ty, b_ty, c_l1_ty], object_file_name=f"bfpgemm_{M_T}.o",
-                                  compile_flags=[f"-I{inc}", f"-DBFP_ROWS={M_T}"])
+                                  compile_flags=[f"-I{inc}", f"-DBFP_ROWS={M_T}", f"-DBFP_SUB_ROWS={sub_rows}"])
 
         a_fifos, a_l1 = [], []
         for row in range(ROWS):

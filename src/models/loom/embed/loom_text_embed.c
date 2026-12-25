@@ -274,7 +274,7 @@ static iree_status_t loom_text_embed_open_devices(
       8, NULL, &compiler_options, embed->allocator, &embed->host));
   const char* uri = options->device_uri && options->device_uri[0]
                         ? options->device_uri
-                        : "amdgpu://?completion_spin_ns=4294967295";
+                        : "amdgpu://?completion_spin_ns=0";
   IREE_RETURN_IF_ERROR(loom_serve_device_configuration_initialize_uri(
       iree_make_cstring_view(uri), embed->allocator, &embed->devices));
   if (getenv("LOOM_WITH_XDNA")) {

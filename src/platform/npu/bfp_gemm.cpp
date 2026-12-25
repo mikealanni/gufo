@@ -165,6 +165,7 @@ struct BfpGemm::Impl {
 
   Buffer arena;
   Buffer row_output;
+  Buffer row_input;
   // Switching programs costs about 2.3 ms, so bfpgemm_s takes over only after
   // kSmallStreak consecutive short Runs and hands back at the first long one.
   std::mutex mode_mutex;
@@ -783,15 +784,16 @@ struct BfpGemm::Impl {
   // the input must stay live until that band's run completes.
   void RunRows(std::span<const Call> calls,
                const std::vector<Matrix>& resolved) {
-    if (calls.size() != 1 || !calls[0].x16 || calls[0].y || calls[0].epilogue ||
-        calls[0].rows <= 0 || !arena)
+    if (calls.size() != 1 || (!calls[0].x16 && !row_input) || calls[0].y ||
+        calls[0].epilogue || calls[0].rows <= 0 || !arena)
       throw Error("BfpGemm: expected one bf16 input for device output");
     Mode& md = modes[0];
     const Matrix& m = resolved[0];
     const int bands = 1 + (calls[0].rows - 1) / md.band;
     const int kc = m.kp / kKc, kb = m.kp / kKb;
-    if (m.n % kGroup || m.groups > std::min(kMaxRepeat, kMaxWrap / kb) ||
-        std::size_t(bands) * md.band * m.n * 2 > row_output.size())
+    if (m.n % kGroup || kb > kMaxWrap || calls[0].output_offset % 4096 ||
+        calls[0].output_offset + std::size_t(bands) * md.band * m.n * 2 >
+            row_output.size())
       throw Error("BfpGemm: incompatible device output shape");
 
     std::lock_guard lock(lane_mutex);
@@ -810,17 +812,46 @@ struct BfpGemm::Impl {
       const int rows = std::min(md.band, calls[0].rows - r0);
       Dispatch d;
       d.blocks.push_back(Block{{BandSrc{0, r0, rows}}, kc, 0});
-      Pack(md, lane, d, calls, resolved);
-      const int ng = m.groups;
-      Stream(
-          md, lane.ins[0],
-          {ng, 1, kb, ng, kc, ng * kb, 0, 0, int(kc * md.strip), int(m.b_words),
-           int(ng * kb * kTileWords), r0 * (m.n / 2), m.n / 2, ng, ng, ng});
+      const bool staged = !calls[0].x16;
+      if (!staged)
+        Pack(md, lane, d, calls, resolved);
+      const std::size_t a_words =
+          staged ? calls[0].input_offset / 4 +
+                       std::size_t(i) * 4 * std::size_t(kc) * md.strip
+                 : 0;
+      // In the row-major program the weight DMA shape is [1, ng*kb, 9, 256].
+      // The two inner wraps are fixed. The transfer length encodes ng*kb,
+      // so only the activation repeat count limits the group batch.
+      static_assert(kMaxRepeat * kMaxWrap * kTileWords <= UINT32_MAX);
+      std::vector<std::int32_t> scalars;
+      for (int g0 = 0; g0 < m.groups; g0 += kMaxRepeat) {
+        const int ng = std::min(kMaxRepeat, m.groups - g0);
+        const std::int32_t set[kScalars] = {
+            ng,
+            1,
+            kb,
+            ng,
+            kc,
+            ng * kb,
+            0,
+            int(a_words),
+            int(kc * md.strip),
+            int(m.b_words + std::size_t(g0) * kb * kTileWords),
+            int(m.groups * kb * kTileWords),
+            int(calls[0].output_offset / 4) + r0 * (m.n / 2) + g0 * kGroup / 2,
+            m.n / 2,
+            ng,
+            ng,
+            ng};
+        scalars.insert(scalars.end(), set, set + kScalars);
+      }
+      Stream(md, lane.ins[0], scalars);
       if (profile && !busy.started) {
         Begin();
         busy.started = true;
       }
-      auto next = md.program.Start(lane.ins[0], {&lane.a, &arena, &row_output});
+      auto next = md.program.Start(
+          lane.ins[0], {staged ? &row_input : &lane.a, &arena, &row_output});
       // Submit before waiting to keep the device queue fed. Only reuse
       // this lane two iterations later, after the explicit completion.
       if (pending)
@@ -971,7 +1002,7 @@ BfpGemm BfpGemm::Open(Device& device, const std::filesystem::path& dir,
 BfpGemm BfpGemm::OpenRows(Device& device, const std::filesystem::path& dir,
                           std::size_t arena_bytes,
                           std::span<std::byte> output) {
-  if (arena_bytes > kMaxArenaBytes || output.size() > (std::size_t(256) << 20))
+  if (arena_bytes > kMaxArenaBytes || output.size() > (std::size_t(1) << 30))
     throw Error("BfpGemm: buffer exceeds the design limit");
   BfpGemm g;
   g.impl_ = std::make_unique<Impl>();
@@ -985,6 +1016,13 @@ BfpGemm BfpGemm::OpenRows(Device& device, const std::filesystem::path& dir,
     m.lanes[i].ins[0] = md.program.AllocateInstructions(kLaneWords);
   }
   return g;
+}
+
+void BfpGemm::ImportRows(std::span<std::byte> memory) {
+  auto& m = *impl_;
+  if (!m.row_output)
+    throw Error("BfpGemm: staged rows need OpenRows");
+  m.row_input = m.modes[0].program.Import(memory, kArgA);
 }
 
 BfpGemm::BfpGemm() = default;

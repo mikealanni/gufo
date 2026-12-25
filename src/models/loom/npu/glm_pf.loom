@@ -1,0 +1,419 @@
+amdgpu.target<gfx11-generic> @nxl_wave32 {subgroup_size = 32}
+
+kernel.def target(@nxl_wave32) @nxl_pack(%rows: index) {
+  %c1 = index.constant 1 : index
+  %size = index.constant 832 : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%x: buffer, %scales: buffer, %a_o: offset, %arena: buffer) {
+  %c0 = index.constant 0 : index
+  %c1 = index.constant 1 : index
+  %c8 = index.constant 8 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %c6656 = index.constant 6656 : index
+  %c16384 = index.constant 16384 : index
+  %tile = index.constant 1703936 : index
+  %two = index.constant 2 : offset
+  %eight = index.constant 8 : offset
+  %four = index.constant 4 : offset
+  %r = kernel.workgroup.id<x> : index
+  %t = kernel.workitem.id<x> : index
+  %col = index.mul %t, %c8 : index
+  %rt = index.div %r, %c256 : index
+  %rr = index.rem %r, %c256 : index
+  %step = index.div %col, %c64 : index
+  %k = index.rem %col, %c64 : index
+  %base = index.mul %rt, %tile : index
+  %in_step = index.madd %step, %c16384, %base : index
+  %in_row = index.madd %rr, %c64, %in_step : index
+  %in_el = index.add %in_row, %k : index
+  %in_at = index.scale %in_el, %two : index, offset -> offset
+  %xv = buffer.view %x[%in_at] : buffer -> view<8xf16>
+  %h = vector.load %xv[%c0] : view<8xf16> -> vector<8xf16>
+  %s_el = index.scale %r, %eight : index, offset -> offset
+  %s_at = index.add %s_el, %four : offset
+  %sv = buffer.view %scales[%s_at] : buffer -> view<1xf32>
+  %inv = view.load %sv[%c0] : view<1xf32> -> f32
+  %invs = vector.splat %inv : vector<8xf32>
+  %wide = vector.extf %h : vector<8xf16> to vector<8xf32>
+  %scaled = vector.mulf %wide, %invs : vector<8xf32>
+  %b = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+  %el = index.madd %r, %c6656, %col : index
+  %rel = index.scale %el, %two : index, offset -> offset
+  %at = index.add %a_o, %rel : offset
+  %av = buffer.view %arena[%at] : buffer -> view<8xbf16>
+  vector.store %b, %av[%c0] : vector<8xbf16>, view<8xbf16>
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_unpack(%rows: index, %slice: index) {
+  %c1 = index.constant 1 : index
+  %c2048 = index.constant 2048 : index
+  %size = index.constant 256 : index
+  %parts = index.div %slice, %c2048 : index
+  kernel.launch.config workgroups(%rows, %parts, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%slice_arg: index, %first_arg: index, %c_o: offset, %y: buffer, %arena: buffer) {
+  %c0 = index.constant 0 : index
+  %c2 = index.constant 2 : index
+  %c8 = index.constant 8 : index
+  %c64 = index.constant 64 : index
+  %c256 = index.constant 256 : index
+  %c16384 = index.constant 16384 : index
+  %tile = index.constant 5111808 : index
+  %two = index.constant 2 : offset
+  %r = kernel.workgroup.id<x> : index
+  %t = kernel.workitem.id<x> : index
+  %part = kernel.workgroup.id<y> : index
+  %c256_items = index.constant 256 : index
+  %item = index.madd %part, %c256_items, %t : index
+  %j = index.mul %item, %c8 : index
+  %width = index.mul %slice_arg, %c2 : index
+  %g_el = index.madd %r, %width, %j : index
+  %u_el = index.add %g_el, %slice_arg : index
+  %g_rel = index.scale %g_el, %two : index, offset -> offset
+  %u_rel = index.scale %u_el, %two : index, offset -> offset
+  %g_at = index.add %c_o, %g_rel : offset
+  %u_at = index.add %c_o, %u_rel : offset
+  %gv = buffer.view %arena[%g_at] : buffer -> view<8xbf16>
+  %uv = buffer.view %arena[%u_at] : buffer -> view<8xbf16>
+  %g16 = vector.load %gv[%c0] : view<8xbf16> -> vector<8xbf16>
+  %u16 = vector.load %uv[%c0] : view<8xbf16> -> vector<8xbf16>
+  %g = vector.extf %g16 : vector<8xbf16> to vector<8xf32>
+  %u = vector.extf %u16 : vector<8xbf16> to vector<8xf32>
+  %sg = vector.siluf<afn> %g : vector<8xf32>
+  %v = vector.mulf %sg, %u : vector<8xf32>
+  %out = vector.fptrunc %v : vector<8xf32> to vector<8xf16>
+  %col = index.add %first_arg, %j : index
+  %rt = index.div %r, %c256 : index
+  %rr = index.rem %r, %c256 : index
+  %step = index.div %col, %c64 : index
+  %k = index.rem %col, %c64 : index
+  %base = index.mul %rt, %tile : index
+  %in_step = index.madd %step, %c16384, %base : index
+  %in_row = index.madd %rr, %c64, %in_step : index
+  %y_el = index.add %in_row, %k : index
+  %y_at = index.scale %y_el, %two : index, offset -> offset
+  %yv = buffer.view %y[%y_at] : buffer -> view<8xf16>
+  vector.store %out, %yv[%c0] : vector<8xf16>, view<8xf16>
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_ring(%active: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%active, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%door_o: offset, %base_o: offset, %arena: buffer) {
+  %word = buffer.view %arena[%base_o] : buffer -> view<32xi32>
+  %value = index.cast %door_o : offset to index
+  %door = index.cast %value : index to i32
+  buffer.fence scope(system) ordering(release)
+  view.atomic.store %door, %word[0] {ordering = relaxed, scope = system} : i32, view<32xi32>
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_copy(%groups: index) {
+  %c1 = index.constant 1 : index
+  %size = index.constant 256 : index
+  kernel.launch.config workgroups(%groups, %c1, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%src: buffer, %src_o: offset, %dst: buffer, %dst_o: offset) {
+  %c0 = index.constant 0 : index
+  %c256 = index.constant 256 : index
+  %sixteen = index.constant 16 : offset
+  %g = kernel.workgroup.id<x> : index
+  %t = kernel.workitem.id<x> : index
+  %item = index.madd %g, %c256, %t : index
+  %rel = index.scale %item, %sixteen : index, offset -> offset
+  %from = index.add %src_o, %rel : offset
+  %to = index.add %dst_o, %rel : offset
+  %sv = buffer.view %src[%from] : buffer -> view<4xi32>
+  %dv = buffer.view %dst[%to] : buffer -> view<4xi32>
+  %v = vector.load %sv[%c0] : view<4xi32> -> vector<4xi32>
+  vector.store %v, %dv[%c0] : vector<4xi32>, view<4xi32>
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_wait(%active: index) {
+  %c1 = index.constant 1 : index
+  kernel.launch.config workgroups(%active, %c1, %c1) workgroup_size(%c1, %c1, %c1) : index
+} launch(%door_o: offset, %next_o: offset, %base_o: offset, %arena: buffer) {
+  %word = buffer.view %arena[%base_o] : buffer -> view<32xi32>
+  %value = index.cast %door_o : offset to index
+  %want = index.cast %value : index to i32
+  %next_value = index.cast %next_o : offset to index
+  %after = index.cast %next_value : index to i32
+  %c0 = scalar.constant 0 : i32
+  %c1i = scalar.constant 1 : i32
+  %cap = scalar.constant 8388608 : i32
+  %seen, %spins = scf.while(%state = %c0 : i32, %count = %c0 : i32) -> (i32, i32) {
+    %not_want = scalar.cmpi ne, %state, %want : i32
+    %not_after = scalar.cmpi ne, %state, %after : i32
+    %waiting = scalar.andi %not_want, %not_after : i1
+    %under = scalar.cmpi ult, %count, %cap : i32
+    %go = scalar.andi %waiting, %under : i1
+    scf.condition %go, %state, %count : i1, i32, i32
+  } do(%state: i32, %count: i32) {
+    %observed = view.atomic.load %word[16] {ordering = relaxed, scope = system} : view<32xi32> -> i32
+    %next = scalar.addi %count, %c1i : i32
+    scf.yield %observed, %next : i32, i32
+  }
+  %miss_want = scalar.cmpi ne, %seen, %want : i32
+  %miss_after = scalar.cmpi ne, %seen, %after : i32
+  %late = scalar.andi %miss_want, %miss_after : i1
+  scf.if %late {
+    view.atomic.store %want, %word[19] {ordering = relaxed, scope = system} : i32, view<32xi32>
+  }
+  buffer.fence scope(system) ordering(acquire)
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_ones(%rows: index) {
+  %c1 = index.constant 1 : index
+  %size = index.constant 512 : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%y: buffer) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c4096 = index.constant 4096 : index
+  %four = index.constant 4 : offset
+  %one = scalar.constant 1.0e2 : f32
+  %v = vector.splat %one : vector<8xf32>
+  %r = kernel.workgroup.id<x> : index
+  %t = kernel.workitem.id<x> : index
+  %col = index.mul %t, %c8 : index
+  %el = index.madd %r, %c4096, %col : index
+  %at = index.scale %el, %four : index, offset -> offset
+  %yv = buffer.view %y[%at] : buffer -> view<8xf32>
+  vector.store %v, %yv[%c0] : vector<8xf32>, view<8xf32>
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_gate(%rows: index) {
+  %c1 = index.constant 1 : index
+  %size = index.constant 512 : index
+  kernel.launch.config workgroups(%rows, %c1, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%c_o: offset, %y: buffer, %arena: buffer) {
+  %c0 = index.constant 0 : index
+  %c8 = index.constant 8 : index
+  %c4096 = index.constant 4096 : index
+  %two = index.constant 2 : offset
+  %four = index.constant 4 : offset
+  %r = kernel.workgroup.id<x> : index
+  %t = kernel.workitem.id<x> : index
+  %col = index.mul %t, %c8 : index
+  %el = index.madd %r, %c4096, %col : index
+  %c_rel = index.scale %el, %two : index, offset -> offset
+  %c_at = index.add %c_o, %c_rel : offset
+  %cv = buffer.view %arena[%c_at] : buffer -> view<8xbf16>
+  %g16 = vector.load %cv[%c0] : view<8xbf16> -> vector<8xbf16>
+  %g = vector.extf %g16 : vector<8xbf16> to vector<8xf32>
+  %s = vector.logisticf<afn> %g : vector<8xf32>
+  %y_at = index.scale %el, %four : index, offset -> offset
+  %yv = buffer.view %y[%y_at] : buffer -> view<8xf32>
+  %o = vector.load %yv[%c0] : view<8xf32> -> vector<8xf32>
+  %scaled = vector.mulf %o, %s : vector<8xf32>
+  vector.store %scaled, %yv[%c0] : vector<8xf32>, view<8xf32>
+  kernel.return
+}
+
+kernel.def target(@nxl_wave32) @nxl_pack_ebs(%groups: index) {
+  %c1 = index.constant 1 : index
+  %c104 = index.constant 104 : index
+  %size = index.constant 64 : index
+  kernel.launch.config workgroups(%groups, %c104, %c1) workgroup_size(%size, %c1, %c1) : index
+} launch(%x: buffer, %scales: buffer, %a_o: offset, %arena: buffer) {
+  %c0 = index.constant 0 : index
+  %c1i = index.constant 1 : index
+  %c4 = index.constant 4 : index
+  %c8 = index.constant 8 : index
+  %c13 = index.constant 13 : index
+  %c16 = index.constant 16 : index
+  %c32 = index.constant 32 : index
+  %c64 = index.constant 64 : index
+  %c128 = index.constant 128 : index
+  %c256 = index.constant 256 : index
+  %c512 = index.constant 512 : index
+  %c16384 = index.constant 16384 : index
+  %tile = index.constant 1703936 : index
+  %two = index.constant 2 : offset
+  %four = index.constant 4 : offset
+  %eight = index.constant 8 : offset
+  %nine = index.constant 9 : offset
+  %b72 = index.constant 72 : offset
+  %b144 = index.constant 144 : offset
+  %b2304 = index.constant 2304 : offset
+  %strip = index.constant 73728 : offset
+  %band_bytes = index.constant 3833856 : offset
+  %g = kernel.workgroup.id<x> : index
+  %step = kernel.workgroup.id<y> : index
+  %t = kernel.workitem.id<x> : index
+  %rr = index.div %t, %c8 : index
+  %b = index.rem %t, %c8 : index
+  %g8 = index.mul %g, %c8 : index
+  %row = index.add %g8, %rr : index
+  %rt = index.div %row, %c256 : index
+  %rrow = index.rem %row, %c256 : index
+  %base = index.mul %rt, %tile : index
+  %in_step = index.madd %step, %c16384, %base : index
+  %in_row = index.madd %rrow, %c64, %in_step : index
+  %in_el = index.madd %b, %c8, %in_row : index
+  %in_at = index.scale %in_el, %two : index, offset -> offset
+  %xv = buffer.view %x[%in_at] : buffer -> view<8xf16>
+  %h = vector.load %xv[%c0] : view<8xf16> -> vector<8xf16>
+  %s_el = index.scale %row, %eight : index, offset -> offset
+  %s_at = index.add %s_el, %four : offset
+  %sv = buffer.view %scales[%s_at] : buffer -> view<1xf32>
+  %inv = view.load %sv[%c0] : view<1xf32> -> f32
+  %invs = vector.splat %inv : vector<8xf32>
+  %wide = vector.extf %h : vector<8xf16> to vector<8xf32>
+  %scaled = vector.mulf %wide, %invs : vector<8xf32>
+  %round = vector.fptrunc %scaled : vector<8xf32> to vector<8xbf16>
+  %f = vector.extf %round : vector<8xbf16> to vector<8xf32>
+  %f0 = vector.extract %f[0] : vector<8xf32> -> f32
+  %g0 = scalar.absf %f0 : f32
+  %f1 = vector.extract %f[1] : vector<8xf32> -> f32
+  %g1 = scalar.absf %f1 : f32
+  %f2 = vector.extract %f[2] : vector<8xf32> -> f32
+  %g2 = scalar.absf %f2 : f32
+  %f3 = vector.extract %f[3] : vector<8xf32> -> f32
+  %g3 = scalar.absf %f3 : f32
+  %f4 = vector.extract %f[4] : vector<8xf32> -> f32
+  %g4 = scalar.absf %f4 : f32
+  %f5 = vector.extract %f[5] : vector<8xf32> -> f32
+  %g5 = scalar.absf %f5 : f32
+  %f6 = vector.extract %f[6] : vector<8xf32> -> f32
+  %g6 = scalar.absf %f6 : f32
+  %f7 = vector.extract %f[7] : vector<8xf32> -> f32
+  %g7 = scalar.absf %f7 : f32
+  %p1 = scalar.maxnumf %g0, %g1 : f32
+  %p2 = scalar.maxnumf %p1, %g2 : f32
+  %p3 = scalar.maxnumf %p2, %g3 : f32
+  %p4 = scalar.maxnumf %p3, %g4 : f32
+  %p5 = scalar.maxnumf %p4, %g5 : f32
+  %p6 = scalar.maxnumf %p5, %g6 : f32
+  %p7 = scalar.maxnumf %p6, %g7 : f32
+  %bits = scalar.bitcast %p7 : f32 to i32
+  %s23 = scalar.constant 23 : i32
+  %byte = scalar.constant 255 : i32
+  %up = scalar.shrui %bits, %s23 : i32
+  %e = scalar.andi %up, %byte : i32
+  %c260 = scalar.constant 260 : i32
+  %ne = scalar.subi %c260, %e : i32
+  %ib = scalar.shli %ne, %s23 : i32
+  %scale = scalar.bitcast %ib : i32 to f32
+  %magic = scalar.constant 12582912.0 : f32
+  %low = scalar.constant -128.0 : f32
+  %high = scalar.constant 127.0 : f32
+  %y0 = scalar.mulf %f0, %scale : f32
+  %a0 = scalar.addf %y0, %magic : f32
+  %r0 = scalar.subf %a0, %magic : f32
+  %l0 = scalar.maxnumf %r0, %low : f32
+  %h0c = scalar.minnumf %l0, %high : f32
+  %q0 = scalar.fptosi %h0c : f32 to i32
+  %m0 = scalar.andi %q0, %byte : i32
+  %y1 = scalar.mulf %f1, %scale : f32
+  %a1 = scalar.addf %y1, %magic : f32
+  %r1 = scalar.subf %a1, %magic : f32
+  %l1 = scalar.maxnumf %r1, %low : f32
+  %h1c = scalar.minnumf %l1, %high : f32
+  %q1 = scalar.fptosi %h1c : f32 to i32
+  %m1 = scalar.andi %q1, %byte : i32
+  %y2 = scalar.mulf %f2, %scale : f32
+  %a2 = scalar.addf %y2, %magic : f32
+  %r2 = scalar.subf %a2, %magic : f32
+  %l2 = scalar.maxnumf %r2, %low : f32
+  %h2c = scalar.minnumf %l2, %high : f32
+  %q2 = scalar.fptosi %h2c : f32 to i32
+  %m2 = scalar.andi %q2, %byte : i32
+  %y3 = scalar.mulf %f3, %scale : f32
+  %a3 = scalar.addf %y3, %magic : f32
+  %r3 = scalar.subf %a3, %magic : f32
+  %l3 = scalar.maxnumf %r3, %low : f32
+  %h3c = scalar.minnumf %l3, %high : f32
+  %q3 = scalar.fptosi %h3c : f32 to i32
+  %m3 = scalar.andi %q3, %byte : i32
+  %y4 = scalar.mulf %f4, %scale : f32
+  %a4 = scalar.addf %y4, %magic : f32
+  %r4 = scalar.subf %a4, %magic : f32
+  %l4 = scalar.maxnumf %r4, %low : f32
+  %h4c = scalar.minnumf %l4, %high : f32
+  %q4 = scalar.fptosi %h4c : f32 to i32
+  %m4 = scalar.andi %q4, %byte : i32
+  %y5 = scalar.mulf %f5, %scale : f32
+  %a5 = scalar.addf %y5, %magic : f32
+  %r5 = scalar.subf %a5, %magic : f32
+  %l5 = scalar.maxnumf %r5, %low : f32
+  %h5c = scalar.minnumf %l5, %high : f32
+  %q5 = scalar.fptosi %h5c : f32 to i32
+  %m5 = scalar.andi %q5, %byte : i32
+  %y6 = scalar.mulf %f6, %scale : f32
+  %a6 = scalar.addf %y6, %magic : f32
+  %r6 = scalar.subf %a6, %magic : f32
+  %l6 = scalar.maxnumf %r6, %low : f32
+  %h6c = scalar.minnumf %l6, %high : f32
+  %q6 = scalar.fptosi %h6c : f32 to i32
+  %m6 = scalar.andi %q6, %byte : i32
+  %y7 = scalar.mulf %f7, %scale : f32
+  %a7 = scalar.addf %y7, %magic : f32
+  %r7 = scalar.subf %a7, %magic : f32
+  %l7 = scalar.maxnumf %r7, %low : f32
+  %h7c = scalar.minnumf %l7, %high : f32
+  %q7 = scalar.fptosi %h7c : f32 to i32
+  %m7 = scalar.andi %q7, %byte : i32
+  %s8 = scalar.constant 8 : i32
+  %s16 = scalar.constant 16 : i32
+  %s24 = scalar.constant 24 : i32
+  %lo1 = scalar.shli %m1, %s8 : i32
+  %lo2 = scalar.shli %m2, %s16 : i32
+  %lo3 = scalar.shli %m3, %s24 : i32
+  %loa = scalar.ori %m0, %lo1 : i32
+  %lob = scalar.ori %loa, %lo2 : i32
+  %lo = scalar.ori %lob, %lo3 : i32
+  %hi1 = scalar.shli %m5, %s8 : i32
+  %hi2 = scalar.shli %m6, %s16 : i32
+  %hi3 = scalar.shli %m7, %s24 : i32
+  %hia = scalar.ori %m4, %hi1 : i32
+  %hib = scalar.ori %hia, %hi2 : i32
+  %hi = scalar.ori %hib, %hi3 : i32
+  %lo_up = scalar.shli %lo, %s8 : i32
+  %w0 = scalar.ori %e, %lo_up : i32
+  %lo_top = scalar.shrui %lo, %s24 : i32
+  %hi_up = scalar.shli %hi, %s8 : i32
+  %w1 = scalar.ori %lo_top, %hi_up : i32
+  %w2 = scalar.shrui %hi, %s24 : i32
+  %tail = scalar.trunci %w2 : i32 to i8
+  %band = index.div %row, %c512 : index
+  %i = index.rem %row, %c512 : index
+  %r = index.div %i, %c128 : index
+  %ri = index.rem %i, %c128 : index
+  %sub = index.div %ri, %c32 : index
+  %rs = index.rem %ri, %c32 : index
+  %rp = index.div %rs, %c16 : index
+  %hs = index.rem %rs, %c16 : index
+  %half = index.div %hs, %c8 : index
+  %lane = index.rem %hs, %c8 : index
+  %q = index.div %step, %c8 : index
+  %kb = index.rem %step, %c8 : index
+  %chunk = index.madd %r, %c13, %q : index
+  %obj = index.madd %kb, %c4, %sub : index
+  %part = index.madd %rp, %c16, %half : index
+  %o0 = index.scale %band, %band_bytes : index, offset -> offset
+  %o1 = index.scale %chunk, %strip : index, offset -> offset
+  %o2 = index.scale %obj, %b2304 : index, offset -> offset
+  %o3 = index.scale %part, %b72 : index, offset -> offset
+  %o4 = index.scale %lane, %nine : index, offset -> offset
+  %o5 = index.scale %b, %b144 : index, offset -> offset
+  %p01 = index.add %o0, %o1 : offset
+  %p23 = index.add %o2, %o3 : offset
+  %p45 = index.add %o4, %o5 : offset
+  %pa = index.add %p01, %p23 : offset
+  %pb = index.add %pa, %p45 : offset
+  %at = index.add %a_o, %pb : offset
+  %d0 = buffer.view %arena[%at] : buffer -> view<1xi32>
+  view.store %w0, %d0[%c0] : i32, view<1xi32>
+  %at1 = index.add %at, %four : offset
+  %d1 = buffer.view %arena[%at1] : buffer -> view<1xi32>
+  view.store %w1, %d1[%c0] : i32, view<1xi32>
+  %at2 = index.add %at, %eight : offset
+  %d2 = buffer.view %arena[%at2] : buffer -> view<1xi8>
+  view.store %tail, %d2[%c0] : i8, view<1xi8>
+  kernel.return
+}

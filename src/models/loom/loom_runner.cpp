@@ -29,6 +29,8 @@
 // other request, and every package without the capability, keeps the device
 // path unchanged.
 
+#include <algorithm>
+#include <bit>
 #include <gufo/ext/prompt_lookup.hpp>
 
 #include "loom_cache.hpp"
@@ -39,6 +41,16 @@
 
 namespace gufo::loom {
 namespace {
+
+// Loom runs a prefill step at the next power of two, so a partial step that
+// would pad more than an eighth of it is split.
+std::size_t PrefillPiece(std::size_t count, std::size_t step) {
+  constexpr std::size_t kSmallestPiece = 64;
+  if (count == step || count <= kSmallestPiece)
+    return count;
+  const std::size_t low = std::bit_floor(count);
+  return count * 4 >= low * 7 ? count : low;
+}
 
 // ---------------------------------------------------------------- state ---
 
@@ -1064,7 +1076,8 @@ public:
       const std::size_t step =
           std::max<std::size_t>(model_->info().prefill_capacity, 1);
       for (std::size_t done = 0; done < now;) {
-        const std::size_t chunk = std::min(step, now - done);
+        const std::size_t chunk =
+            PrefillPiece(std::min(step, now - done), step);
         model_->Run(loom_text_embed_row_prefill_request(
                         embed, loom.row(), loom.context->request, offset + done,
                         chunk, 0),
@@ -1084,10 +1097,16 @@ public:
     input.insert(input.end(), prompt.begin() + offset,
                  prompt.begin() + offset + count - (last ? 1 : 0));
     loom.slot->deferred = last ? static_cast<std::int64_t>(prompt.back()) : -1;
-    if (!input.empty())
-      model_->Run(loom_text_embed_row_prefill(embed, loom.row(), input.data(),
-                                              input.size()),
+    const std::size_t step =
+        std::max<std::size_t>(model_->info().prefill_capacity, 1);
+    for (std::size_t done = 0; done < input.size();) {
+      const std::size_t chunk =
+          PrefillPiece(std::min(step, input.size() - done), step);
+      model_->Run(loom_text_embed_row_prefill(embed, loom.row(),
+                                              input.data() + done, chunk),
                   "prefill");
+      done += chunk;
+    }
     loom.slot->position += count;
     return {.consumed_tokens = count, .decode_ready = last};
   }

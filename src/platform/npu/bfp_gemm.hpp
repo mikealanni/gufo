@@ -47,6 +47,11 @@ public:
     float* y;
     const std::uint16_t* x16 = nullptr;
     const Epilogue* epilogue = nullptr;
+    /// OpenRows only: where this call's rows start in the output, in bytes.
+    std::size_t output_offset = 0;
+    /// OpenRows only, with x16 null: the rows are already staged in the
+    /// ImportRows memory at this byte offset, in the layout of RunRows.
+    std::size_t input_offset = 0;
   };
 
   /// Loads `dir`/bfpgemm.xclbin and `dir`/bfpgemm_dispatch.so (.dll on
@@ -62,6 +67,9 @@ public:
   /// finish reading the output before starting the next Run.
   static BfpGemm OpenRows(Device& device, const std::filesystem::path& dir,
                           std::size_t arena_bytes, std::span<std::byte> output);
+
+  /// Lets OpenRows calls read rows the caller staged in `memory`.
+  void ImportRows(std::span<std::byte> memory);
 
   BfpGemm();
   ~BfpGemm();

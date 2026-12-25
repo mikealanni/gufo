@@ -72,3 +72,32 @@ Against double-precision dot products at 4,096 positions per case, relative
 L2 error ranged from 1.23% to 1.31% on full layers 0, 19 and 39 and the
 four shorter cases. The device test also passed exact signed gathers across
 reused buffers and rejected a destination one row too small.
+
+## Muse Glimmer 1.5 30B hybrid prefill
+
+On 2026-12-24, the original and retiled GPU down projections produced
+identical bits for all 27,262,976 FP32 outputs at 4,096 rows, K = 19,968
+and N = 6,656. The 256-row prefix and two copies of the input at 8,192
+rows also matched the corresponding reference outputs. The UD-Q4_K_XL
+file used here has one scale and minimum across each 256-weight block
+in all 52 down projections. This specialization requires that property.
+
+With synthetic inputs (NumPy seed 3), relative L2 error was about 0.000001
+against an independent FP32 product after signed int4 activation rounding
+in groups of 64. Against the same product with the original FP16 inputs,
+both kernels had 10.78% relative L2 error. This measures projection error
+on synthetic inputs only.
+
+On XDNA 2, the 32-row and 64-row input strips gave identical BF16 results
+for all 33,554,432 outputs on 1,024 captured layer 1 rows and 32,768 real
+gate and up rows, K = 6,656. Relative L2 error against double-precision
+dot products at 8,085 positions was 1.09% for both. The BFP device test
+also passed signed gathers through 1,536 rows and rejected undersized output.
+
+Both [timed prompts](BENCHMARKS.md#muse-glimmer-15-30b-hybrid-prefill)
+produced identical greedy completions before and after the change. On
+eight additional uncached corpus excerpts (4,932 to 10,662 tokens), all
+eight next-token top-20 log probability lists matched exactly between
+hybrid builds. Both agreed with the saved stock model's greedy choice on
+six of eight excerpts. The two disagreements at 6,618 and 6,904 tokens
+predate these changes. The sample does not establish stock model parity.
