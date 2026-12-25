@@ -500,9 +500,9 @@ static iree_status_t loom_text_embed_logits_layout(loom_text_embed_t* embed) {
 }
 
 // The KV pool's token positions for `rows` rows of `row_context` (at most the
-// native context), rounded up to a multiple of the source's page size. Page
-// sizes are powers of two dividing the native context, so the largest such
-// divisor up to 4096 is one.
+// native context) plus one spare row for retained checkpoints, rounded up to a
+// multiple of the source's page size. Page sizes are powers of two dividing the
+// native context, so the largest such divisor up to 4096 is one.
 static iree_status_t loom_text_embed_pool_tokens(
     const loom_serve_text_configuration_t* text, uint32_t rows,
     uint64_t row_context, iree_host_size_t* out_tokens) {
@@ -512,7 +512,7 @@ static iree_status_t loom_text_embed_pool_tokens(
     granule = 4096;
   const uint64_t per_row = row_context < context ? row_context : context;
   uint64_t tokens = 0;
-  if (!iree_checked_mul_u64(per_row, rows, &tokens) ||
+  if (!iree_checked_mul_u64(per_row, (uint64_t)rows + 1, &tokens) ||
       tokens > INT64_MAX - granule) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "KV pool of %u rows of %" PRIu64 " tokens", rows,
