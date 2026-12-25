@@ -1,7 +1,8 @@
 // Loom NPU job: C = A x W^T for LOOM_NPU_PLUGIN on gufo's BfpGemm. The kernel
 // writes bf16 A [rows][width] at tail + 4 MiB and reads bf16 C [rows][cols] at
-// tail + 40 MiB. LOOM_NPU_WEIGHTS holds `shape` ("cols width") and one bf16
-// [cols][width] file per layer, <layer>.bf16.
+// tail + 136 MiB. Bank B adds 64 MiB to A and 256 MiB to C. LOOM_NPU_WEIGHTS
+// holds `shape` ("cols width") and one bf16 [cols][width] file per layer,
+// <layer>.bf16.
 #include <emmintrin.h>
 
 #include <algorithm>

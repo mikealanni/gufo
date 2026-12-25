@@ -107,7 +107,7 @@ def patch_verify(verify: str, bell: int, base: int) -> str:
             "one": "index.constant 1 : index",
             "bell": f"index.constant {bell} : offset",
             "a": f"index.constant {base + (4 << 20)} : offset",
-            "c": f"index.constant {base + (40 << 20)} : offset",
+            "c": f"index.constant {base + (136 << 20)} : offset",
             "door": f"index.constant {layer * 8 + 3} : offset",
         }
         out = [f"{pad}{p}_{k} = {v}" for k, v in consts.items()]

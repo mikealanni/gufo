@@ -11,7 +11,8 @@ import pathlib
 import re
 
 BANK, RES_ROW = 5632, 36864
-B_DOOR = 512
+B_DOOR = 1024
+B_SHIFT = {"door": B_DOOR, "a": 64 << 20, "c": 256 << 20}
 
 ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 ap.add_argument('package', type=pathlib.Path)
@@ -160,10 +161,10 @@ tail_b = tail_b[:publish] + tail_b[publish:].replace('%bk_ep_b', '%orig_epoch').
 tail_b = sub(tail_b, '@qwen38_accept_spans(%mixed_in__B, %verif_w__B, %max_tok__B,', '@qwen38_accept_spans(%mixed_in__B, %verif_w__B, %pkt_cap__B,')
 
 def door_b(m: re.Match) -> str:
-    return f'{m[1]}{int(m[2]) + B_DOOR}{m[3]}'
+    return f'{m[1]}{int(m[3]) + B_SHIFT[m[2]]}{m[4]}'
 
 
-layers_b = [re.sub(r'(%nxg\d+_door__B = index\.constant )(\d+)( : offset)', door_b, bank_text(layer, 'b')) for layer in layers]
+layers_b = [re.sub(r'(%nxg\d+_(door|a|c)__B = index\.constant )(\d+)( : offset)', door_b, bank_text(layer, 'b')) for layer in layers]
 out = [prelude, bank_text(preamble, 'a'), bank_text(preamble, 'b')]
 held = ''
 for layer, other in zip(layers, layers_b):
