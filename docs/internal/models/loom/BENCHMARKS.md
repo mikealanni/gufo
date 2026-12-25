@@ -195,3 +195,8 @@ order. Decode is 384 tokens per prompt.
 | 8K | 669 / 661 / 657 | 1,025 / 1,021 / 996 |
 | 16K | 654 / 654 / 656 | 986 / 969 / 978 |
 | 32K | 631 / 636 / 628 | 944 / 956 / 923 |
+
+At a 327,680-token context, one fresh GPU + NPU request per size reached 888, 700 and 525 tok/s at 53,695,
+138,545 and 275,268 prompt tokens. A GPU profile of the unpatched package at about 9K, 35K and 140K tokens
+showed the weight kernels scaling with prompt length and attention on the 13 full-attention layers growing
+from 588 ms to 4,345 ms and 62,870 ms.

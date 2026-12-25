@@ -300,7 +300,16 @@ Each decode cell is one 256-token request, so differences of a few tok/s are noi
 
 Measured 2026-12-25 through `gufo serve` (median of three prompts per prefill size). Uses the Loom package
 rebuilt with draft depth 15. The NPU package also runs the down projection in int4 on 39 layers, so its text
-differs from GPU only. Details: [Loom benchmarks](docs/internal/models/loom/BENCHMARKS.md)
+differs from GPU only.
+
+| At depth, GPU + NPU | prefill | decode code | decode prose | decode JSON |
+| --- | --- | --- | --- | --- |
+| 54K tokens | 888 | 57.4 | 33.0 | 65.3 |
+| 139K tokens | 700 | 50.0 | 26.5 | 55.4 |
+| 275K tokens | 525 | 40.7 | 23.3 | 47.8 |
+
+One run each, fresh prompt, 327,680-token context. Attention is exact, so speed falls as the context grows.
+Details: [Loom benchmarks](docs/internal/models/loom/BENCHMARKS.md)
 
 ## Quality
 
