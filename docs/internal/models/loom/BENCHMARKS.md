@@ -181,3 +181,17 @@ Single buffering the weights instead took 16.88 ms for six and 16.76 ms
 for eight in separate runs. Cold builds took 53.6 and 74.5 s respectively
 with cache reuse around 0.71 s. The wider variants stopped at the device
 benchmark.
+
+## Muse Glimmer 1.5 30B served speed, 2026-12-25
+
+`gufo serve` at a 65,536-token context, greedy, draft depth 15 package. Prefill is prompt tokens over time to
+first text for repository documentation text, three prompts per size (2,149 to 37,937 tokens), values in run
+order. Decode is 384 tokens per prompt.
+
+| Size | GPU only (tok/s) | GPU + NPU (tok/s) |
+| --- | --- | --- |
+| 2K | 645 / 624 / 623 | 870 / 848 / 869 |
+| 4K | 702 / 647 / 634 | 993 / 966 / 942 |
+| 8K | 669 / 661 / 657 | 1,025 / 1,021 / 996 |
+| 16K | 654 / 654 / 656 | 986 / 969 / 978 |
+| 32K | 631 / 636 / 628 | 944 / 956 / 923 |

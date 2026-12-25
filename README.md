@@ -2,51 +2,7 @@
 
 Fast local inference for AMD Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S
 `gfx1151`), with prefill shared between the GPU and the Ryzen AI NPU and
-speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Ling and Raon models. Fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) (MIT).
-
-## What's new
-
-- **Qwen4-35B-A3B** (hybrid gated-DeltaNet and sparse attention, 256 experts, MTP head)
-  on the Flash-Next engine with two-bank NPU prefill: 3,416 tok/s at 4K, 4,011 at 8K,
-  3,799 at 16K and 2,728 for an 8K chunk after 256K of context; GPU only 3,186 at 2K. Served MTP
-  decode is 101 tok/s on JSON, 94 on code and 78 on prose (58 plain), and prompts
-  keep a checkpoint every 8192 tokens so an edit near the end reuses the prefix. MTP
-  drafts with either the Q8_0 sidecar or the head built into the checkpoint
-  (`--mtp-model` the sidecar, or the model itself). See
-  [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/README.md).
-- **jev: agent guard and opencode plugin.** A proxy in front of gufo that stops
-  the server before heavy GPU/NPU/RAM jobs, restarts the same model afterwards,
-  switches models with `/jev switch`, picks reasoning effort per request (or pins
-  it), and recovers turns that fail when the server restarts. The plugin adds
-  `/jev` to opencode and works with `opencode --standalone`, so one session
-  leaves no background service behind. A server started with `GUFO_THINK=off`
-  keeps thinking off for every request. See [docs/JEV.md](docs/JEV.md) and the
-  [setup guide](docs/JEV-SETUP.md).
-- **Raon-1 mini** on the GPU with DFlash2 speculation (default) and NPU prefill. Two
-  banks pipeline the prefill, attention is block-sparse above 16K tokens with the system
-  prompt and tool definitions always attended, and two requests (`JOBS=2`) decode at the
-  same time. Reasoning effort maps to a thinking budget. `gufo bench`: prefill 2,935 tok/s
-  at 4K and 2,770 at 8K, plain decode 52.6 tok/s at 4K depth and 42.7 at 128K. See
-  [docs/models/raon1](docs/models/raon1/README.md).
-- **Inkling 2 Mini** (26.4B MoE, 3.4B active, looped middle layers) on the GPU with
-  DFlash2 speculation (default) and NPU prefill. Up to 256K context with block-sparse
-  attention, tool calls, a reasoning channel, and the same RAM and disk
-  continuation cache as the other models. Prefill 2,851 tok/s at 8K with the NPU; decode 60.6 tok/s on code and 58.3
-  on JSON at temperature 1. See [docs/models/inkling](docs/models/inkling/README.md).
-- **Inkling 2 Mini 3D Coder** (same architecture, `inkling2_loop`, Q4_K_M GGUF) on the same Inkling
-  engine: the Q4_K, Q5_0 and Q6_K tensors are converted to Q8 and NVFP4 at load, so the int4
-  prefill, NPU banks and GPTQ rounding all apply. Prefill 2,900 tok/s at 8K with the NPU and GPTQ
-  (no pruning), decode 57.7 tok/s on code with DFlash2 (39.3 plain). See
-  [docs/models/inkling](docs/models/inkling/README.md#inkling-2-mini-3d-coder).
-- **Qwen3.8-27B on int4 WMMA plus NPU.** The dense projections run as int4 x int4
-  WMMA on the GPU with the FFN split across the NPU: prefill 1,335 tok/s at 8K
-  (806 with the Q4_K_XL GGUF and the NPU), plain decode 14.7 tok/s, HumanEval
-  156/164 against 158/164 for the GGUF, equal NLL. DFlash2 decode as before.
-- **Standalone NPU engine.** `gufo-gen` runs dense and hybrid models and the jev
-  decision model on the NPU alone, with no GPU involved
-  (see [Pure NPU engine](#pure-npu-engine)).
-- **Faster loads.** Loaders upload tensors through one shared pinned staging
-  pipeline (`hip::TensorUpload`); Inkling loads in about 15 s warm.
+speculative decoding on top. Fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) (MIT).
 
 | Model | Weights tested | NPU prefill | Speculative decode |
 | --- | --- | --- | --- |
@@ -61,6 +17,11 @@ speculative decoding on top, for Qwen, Inkling, Flint, GLM-5.3 Flash, Laguna, Li
 | Laguna S 2.1 | UD-Q4_K_M | shared expert, two-bank pipeline | DFlash v1 (block-diffusion) |
 | Ling 3.2 Air | Q4_K_M | KDA q/k/v/f/g and shared expert gate/up/down, two-bank pipeline | MTP (embedded layer) |
 | Raon-1 mini | Q4_K_M | q/k/v/g, MLA gate and shared expert, two-bank pipeline | DFlash2 |
+| Muse Glimmer 1.5 30B | UD-Q4_K_XL (Loom package) | SwiGLU gate/up columns, two-bank | DFlash2 |
+| NemoChonk-Nano 95B-A7B Preview | Loom package | GDN q/k/v, two-bank | MTP |
+
+Also here: [jev](#jev), an agent guard and opencode plugin, and a
+[GPU-free NPU engine](#pure-npu-engine).
 
 ## Speed
 
@@ -87,8 +48,7 @@ Details: [docs/models/inkling](docs/models/inkling/)
 
 ### Inkling 2 Mini 3D Coder
 
-Measured 2026-11-29 with `gufo_inkling_gpu_check` (warm, one 8,192-token prompt of real text,
-no pruning) and `gufo serve`; not yet re-measured with `gufo bench`.
+Measured 2026-11-29 on a warm 8,192-token real-text prompt; not yet re-measured with `gufo bench`.
 
 | Prefill, tok/s | GPU only | GPU + NPU |
 | --- | --- | --- |
@@ -102,11 +62,8 @@ no pruning) and `gufo serve`; not yet re-measured with `gufo bench`.
 | documentation at 8K depth | 34.3 | 39.4 (2.37) | |
 | documentation at 24K depth | 30.0 | 30.4 (1.72) | |
 
-The drafters are the Inkling 2 Mini ones (not trained on these weights); `gufo serve` over HTTP
-decodes plain at 39 to 40 tok/s on a short prompt.
-
-Two simultaneous requests share one pass (`batched-w2`) at about 27 tok/s each. Quality against
-the unconverted Q4_K_M weights: [docs/models/inkling/QUALITY.md](docs/models/inkling/QUALITY.md).
+Drafters are the Inkling 2 Mini ones (not trained on these weights). Two requests at once run at about
+27 tok/s each. Quality: [QUALITY.md](docs/models/inkling/QUALITY.md).
 
 ### Qwen3.6-35B-A3B
 
@@ -141,11 +98,8 @@ Details: [docs/models/qwen3.6-35b-a3b](docs/models/qwen3.6-35b-a3b/)
 | 250k | **4,376** |
 | 500k | **4,172** |
 
-The Loom sidecar prefills the prompt with the compiled Loom kernels and hands the state to the engine, which decodes.
-It is on by default for `qwen4-35b` when the package is installed, holds a second copy of the weights (about 33 GB of
-host memory) and takes cold prompts of 1,500 to 524,288 tokens (below 1,500 the engine is faster: Loom adds about 200 ms of
-fixed export and import cost); cache-hit tails of 4,096 tokens or more continue on Loom, shorter tails use the engine path. With speculative decoding on, the image also carries
-the draft head's state, which costs about 4% of prefill and keeps decode at full speed after a Loom prefill.
+The Loom sidecar prefills cold prompts of 1,500 to 524,288 tokens with compiled Loom kernels, then the engine
+decodes. It is on by default when the package is installed and holds a second copy of the weights (about 33 GB).
 
 | Decode by depth, UD-Q4_K_XL, tok/s (`gufo bench`, 256 tokens, greedy) | plain | MTP |
 | --- | --- | --- |
@@ -154,12 +108,7 @@ the draft head's state, which costs about 4% of prefill and keeps decode at full
 | depth 32k | 60.3 | **155.0** |
 | depth 64k | 59.6 | **150.9** |
 
-MTP uses 4 draft tokens, the default. Served decode after a Loom prefill reaches 142.8 tok/s at 91.7% acceptance.
-
-HumanEval on UD-Q4_K_XL with the Loom sidecar on: 155/164 with reasoning effort high (12k budget), 154/164 with effort none.
-
-`tools/qwen-flash/convert_dflash2_gguf.py` converts the RadixArk BF16 and quant-mind W4A16 DFlash2 checkpoints to GGUF with the residual-stream mean tap.
-
+MTP uses 4 draft tokens (default). HumanEval with the sidecar: 155/164 at effort high, 154/164 at none.
 Details: [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/)
 
 ### Qwen3.8-27B
@@ -180,7 +129,7 @@ Details: [docs/models/qwen4-35b-a3b](docs/models/qwen4-35b-a3b/)
 | prose | 12.3 | **24.8** | 24 |
 | JSON | 12.3 | **62.2** | 53 |
 
-Details: [docs/models/qwen3.8-27b](docs/models/qwen3.8-27b/)
+Details: [docs/models/qwen3.8-27b](docs/models/qwen3.8-27b.md)
 
 ### Qwen3.8 Flash-Next
 
@@ -199,25 +148,17 @@ Details: [docs/models/qwen3.8-27b](docs/models/qwen3.8-27b/)
 | prose | 36.5 | 47.2 | **51.8** |
 | JSON | 36.7 | 99.8 | **118.7** |
 
-Details: [docs/models/qwen3.8-flash-next](docs/models/qwen3.8-flash-next/)
+Details: [docs/models/qwen3.8-flash-next](docs/models/qwen3.8-flash-next.md)
 
 ### Flint v1.1
 
-`GUFO_MODEL=flint1.1 ~/run-gufo.sh` serves the unsloth `flint-GGUF` UD-Q4_K_XL file
-(256 experts in Q4_K gate/up and Q5_K down, F32 router) as "Flint 1.1", with the
-DFlash2 drafter (at most 4 drafts) and block-sparse attention on global layers
-25-48. Same architecture as the v1 preview, so the engine and drafter are shared.
+UD-Q4_K_XL with the DFlash2 drafter and block-sparse attention on global layers 25-48.
 
 | Plain decode, tok/s | 512 | 2k | 16k | 150k exact | 150k (default) |
 | --- | --- | --- | --- | --- | --- |
 | `gufo bench -n 64..128` | 73.9 | 69.9 | 60.9 | 27.5 | **36.8** |
 
-Decode from 25 to 48 reads only the 2 sink, 33 local and 256 best-scoring 64-key
-blocks per KV head and is exact below about 19k tokens; layers 0-24 stay exact
-(`FLINT_DECODE_SPARSE_LO=0` makes every global layer sparse: 51.4 tok/s at 150k, not
-quality-checked beyond coherent answers over a 77k-token document).
-A background CPU load slows decode on this shared-memory APU (a CPU miner took
-plain decode from 73.9 to 57.7 tok/s); measure with the machine idle.
+Sparse decode is exact below about 19k tokens.
 
 ### Flint v1 preview
 
@@ -311,22 +252,13 @@ Details: [docs/models/ling-3.2](docs/models/ling-3.2/)
 | 64K | 2,502 | 43.8 |
 | 128K | 2,499 | 42.7 |
 
-pp is a fresh prompt of that length on GPU + NPU with two banks; tg is decode at that depth.
-Speculative decoding is not measured by `gufo bench` for this model.
-
-Above 16K tokens attention is block-sparse, with the system prompt and tool definitions always
-attended while decoding. Two simultaneous requests (`JOBS=2`) run at about two thirds of the
-single-request speed each. Details: [docs/models/raon1](docs/models/raon1/README.md)
+pp is a fresh prompt on GPU + NPU; tg is decode at that depth. Attention is block-sparse above 16K tokens.
+Details: [docs/models/raon1](docs/models/raon1/README.md)
 
 ### NemoChonk-Nano 95B-A7B Preview
 
-Loom package, on a copy of the package with `src/models/loom/npu/nc_patch_expert_stage.py` and
-`nc_patch_hc_state.py` applied. The GPU + NPU column also moves the GDN q/k/v projection to the NPU:
-`nc_pack_gdn.py` packs the weights, `nc_patch_gdn.py`, `nc_patch_two_bank.py` and
-`nc_patch_gdn_small.py` patch the copy, `LOOM_NPU_PLUGIN` names `libgufo_loom_npu_job.so` and
-`LOOM_NPU_DESIGN` the built `bfpgemm` NPU design directory
-(44 NPU tiles, 8 in the unsplit command, 5,632-row banks, `NXG_MIN=3072`, `NXP_SPLIT=2`).
-The GPU-only column was measured 2026-12-23, the NPU column 2026-12-24.
+Loom package with the patches in `src/models/loom/npu/nc_patch_*.py`.
+GPU only measured 2026-12-23, GPU + NPU 2026-12-24.
 
 | Prefill, tok/s | GPU only | GPU + NPU |
 | --- | --- | --- |
@@ -347,11 +279,32 @@ The GPU-only column was measured 2026-12-23, the NPU column 2026-12-24.
 | 128K depth | 69.5 | 76.2 | 73.0 |
 | 256K depth | 59.2 | 75.2 | 75.8 |
 
-Each decode cell is one request of 256 tokens, so differences of a few tok/s are noise.
+Each decode cell is one 256-token request, so differences of a few tok/s are noise.
+
+### Muse Glimmer 1.5 30B
+
+| Prefill, tok/s | GPU only | GPU + NPU |
+| --- | --- | --- |
+| about 2K | 624 | **869** (+39%) |
+| about 4K | 647 | **966** (+49%) |
+| about 8K | 661 | **1,021** (+54%) |
+| about 16K | 654 | **978** (+50%) |
+| about 32K | 631 | **944** (+50%) |
+
+| Decode, tok/s (greedy) | plain | DFlash2, GPU only | DFlash2, NPU package |
+| --- | --- | --- | --- |
+| code | 14.8 | **48.9** | 43.2 |
+| prose | 15.0 | **33.5** | 33.5 |
+| JSON | 15.0 | 64.2 | **64.5** |
+| file edit | 14.6 | 86.8 | **93.7** |
+
+Measured 2026-12-25 through `gufo serve` (median of three prompts per prefill size). Uses the Loom package
+rebuilt with draft depth 15. The NPU package also runs the down projection in int4 on 39 layers, so its text
+differs from GPU only. Details: [Loom benchmarks](docs/internal/models/loom/BENCHMARKS.md)
 
 ## Quality
 
-Output is exact by default, with two documented exceptions, and the NPU is
+Output is exact by default apart from the lossy paths listed below, and the NPU is
 opt-in. Numbers below compare each build with llama.cpp on the CPU (next-token
 KL divergence and perplexity of the true continuation) or with the same build
 without the NPU.
@@ -367,6 +320,8 @@ without the NPU.
 | Flash-Next F16 residual (on with the two-bank NPU mode, `GUFO_F16_RESIDUAL=0/1` overrides) | perplexity +0.5%, prefill +1.5% with the NPU, no gain on GPU-only |
 | GLM-5.3 Flash, NPU two-bank prefill | logits cosine 0.994 against the GPU-only chunked path, same top-1; GPU-only prefill matches sequential decode at cosine 0.989; RCO-152E two-bank output is byte-identical to the GPU-only path over 64 greedy tokens on real prose |
 | GLM-5.3 Flash, IQ2_XXS weights | HumanEval 157 of 164 (reasoning off); 50 of 75 on the DS4 capability set with reasoning (GPQA 13/24, SuperGPQA 18/25, AIME 18/25); not yet compared with llama.cpp |
+| Muse Glimmer 1.5, NPU prefill and int4 down on 39 layers | KL against GPU-only 0.0128, top-1 31 of 32 contexts |
+| Qwen3.8-27B int4 prefill | HumanEval 156 of 164 against 158 of 164 for the GGUF, equal NLL |
 | Speculative decoding | the target verifies every draft; greedy text can differ from plain decode only at near-tie tokens |
 
 Details and methods are in the per-model `QUALITY.md` files under
@@ -374,47 +329,14 @@ Details and methods are in the per-model `QUALITY.md` files under
 
 ## How the NPU is used
 
-The NPU runs block-float 8-bit GEMMs for the leading output columns of a
-projection while the GPU computes the rest of the same projection, then the GPU
-reads the NPU result directly. One runtime-K program serves every reduction length
-(2048 to 17408), so the same kernel works for all three models.
-
-- **Qwen3.8-27B:** FFN gate/up and down, attention q and output, and the
-  linear-attention qkv, gate and output projections. Pairs of chunks run in
-  lock-step so one chunk's NPU waits overlap the other's GPU work; prompts of
-  5000 tokens or more split into two halves for the same reason, and chunks of
-  1536 to 4095 tokens use proportionally fewer slices.
-- **Qwen3.6-35B-A3B:** the same for the dense projections. The routed experts
-  stay on the GPU, which runs them as grouped F16 matrix-core GEMMs. The router
-  runs in fp32 accuracy through one split-bf16 GEMM.
-- **Qwen4-35B-A3B:** the Flash-Next two-bank path at 2048 hidden: whole `ssm_in` (12
-  slices) and attention q/k/v (9 slices) projections and the shared expert.
-- **Qwen3.8 Flash-Next:** whole `ssm_in`/`attn_qkv` projections and the shared
-  expert, in two banks of 8192 tokens that run layer by layer in lock-step;
-  passes of 1,024 to 4,095 tokens run in groups of their own size through the
-  runtime-M program in `tools/npu/runtime_mk`.
-- **GLM-5.3 Flash:** the KDA q/k/v projections and the shared expert gate/up, in
-  two 2048-token banks that run layer by layer in lock-step; the runtime-M/K
-  program in `tools/npu/runtime_mk` serves them, so every prompt of 4096 tokens
-  or more pairs at any depth.
-- **Flint:** the shared expert and QKV projections, in two banks of up to 8192
-  tokens; the runtime-M/K kernel in `tools/npu/runtime_mk` serves any chunk size
-  without rebuilding the xclbin.
+The NPU runs block-float 8-bit matrix multiplies for part of a projection while the GPU computes the rest and
+reads the NPU result directly. Long prompts run as two banks in lock-step, so one bank's NPU wait overlaps the
+other's GPU work. See [docs/NPU.md](docs/NPU.md).
 
 ## Pure NPU engine
 
-Separate from the GPU+NPU offload above, `tools/npu` carries a GPU-free engine
-that runs small models entirely on the XDNA2 NPU. The host only dispatches
-instruction streams and does token bookkeeping; the GPU is not used at all.
-
-- **`gufo-gen`** (`tools/npu/gen`) loads a dense GQA transformer straight from a
-  GGUF: the config comes from the metadata, weights are dequantized from any GGUF
-  type the repo can decode, decode runs RTN int5 programs and prefill runs
-  block-float 16 programs at 1024 rows per pass. Missing instruction streams are
-  generated on first use. It also runs the Qwen3.5-family decision model used by
-  jev.
-- **LFM3** has its own HIP-free build (`gufo-npu`, `GUFO_BUILD_NPU_ENGINE=ON`,
-  `ENGINE_ENABLE_HIP=OFF`) with fused-FFN chains and draft heads.
+`tools/npu` runs small models on the XDNA2 NPU alone. `gufo-gen` loads a dense transformer from a GGUF (and the
+jev decision model); LFM3 has its own build (`GUFO_BUILD_NPU_ENGINE=ON`, `ENGINE_ENABLE_HIP=OFF`).
 
 | Model (Q6_K GGUF) | Prefill 1k / 4k (tok/s) | Decode at 1k (tok/s) |
 | --- | --- | --- |
@@ -423,21 +345,8 @@ instruction streams and does token bookkeeping; the GPU is not used at all.
 | Qwen3-1.7B | 1567 / 1812 | 20 |
 | MiniCPM5-2B | 1228 / 1626 | 17 |
 
-LFM3 1.7B decodes at about 30 tok/s plain and 36 with draft heads at short
-context.
-
-Limits: FFN width must be a multiple of 512 and hidden size of 64; partial rope
-and attention bias are unsupported; NPU attention covers 16 heads of 128
-dimensions with 1, 2 or 4 KV heads, and other shapes (and contexts up to 256
-tokens) use host attention. Decode weights are int5 round-to-nearest from the
-GGUF, which is the weak spot for quality and decode speed.
-
-The goal is every tensor operation on the NPU in both prefill and decode. Norms,
-rope and some attention paths still run on the host as marked scaffolds, each
-with a named NPU replacement task; a stage only counts as done once it has no
-host tensor math. All NPU runs go through the shared lock script and binaries
-must be named `gufo*` so the clock service recognises them. Instruction
-streams, xclbins and kernels live in `tools/npu/decode_int5` and `tools/npu/gen`.
+LFM3 1.7B decodes at about 30 tok/s plain and 36 with draft heads. Norms, rope and some attention paths still
+run on the host, and int5 decode weights are the weak spot for quality.
 
 ## Speculative decoding
 
@@ -447,88 +356,40 @@ streams, xclbins and kernels live in `tools/npu/decode_int5` and `tools/npu/gen`
 | `--speculative dflash2 --dflash-model PATH` | DFlash2 draft model |
 | `--speculative auto --dflash-model PATH --mtp-model embedded` | both drafts; each request uses whichever commits more tokens per second, with sampled requests on DFlash2 |
 
-Flash-Next defaults to DFlash2 (`--speculative dflash2 --dflash-model <Qwen3.8-Flash-Next-DFlash2 GGUF>`),
-which drafts a block of up to seven tokens in one pass and needs no MTP priming of the prompt; MTP
-(`--speculative mtp --mtp-model <shared Q8_0 sidecar>`) remains available. The DFlash2 head covers the
-first 163,840 vocabulary rows plus the special tokens (`GUFO_DFLASH_VOCAB=0` reads the whole vocabulary).
-For greedy requests the drafter always drafts the full block and the target verifies
-only the prefix whose running product of selector confidences stays at or above 0.7
-(at least one token): +8% to +9% on prose and math against the adaptive length
-alone, with identical output. Verifying all seven every round without the cut is slower (prose about 38 tok/s).
-Sampled requests keep the adaptive length.
-
-GLM-5.3 Flash uses a DFlash2 drafter (`--speculative dflash2 --dflash-model <GLM-5.3-Flash-DFlash2 GGUF>`)
-plus lossless prompt-lookup drafts from the context; the checkpoint has no MTP head.
-Each extra verified row reads another set of experts, so the draft length adapts
-to the acceptance it sees.
-
-The 35B-A3B runs MTP at three draft tokens (verifying more rows reads more
-experts); DFlash2 wins on code and JSON, MTP on prose, and auto lands within a few
-percent of the better one on each. On the 27B DFlash2 is far better than its MTP
-head, so use `--speculative dflash2` there (auto costs 5% to 15% against it).
+Flash-Next defaults to DFlash2. DFlash2 is the better choice on the 27B; on the 35B-A3B `auto` stays close
+to the better drafter for each kind of text.
 
 ## Try it
 
-1. Build with the NPU enabled:
-   `cmake --preset release -DGUFO_ENABLE_NPU=ON -DGUFO_XRT_INCLUDE_DIR=<xrt include dir>`
-   then `cmake --build --preset release --parallel 4`. The compiled NPU kernel
-   and its instruction streams are in [tools/npu](tools/npu), so nothing else has
-   to be built.
-2. Hold the GPU fabric clock at its top level (2000 MHz on this chip). This is
-   required: without it the GPU and the NPU together can hang the machine. It is
-   not a guarantee: [ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)
-   is still open, and some hosts (a Beelink GTR9 Pro, a CachyOS workstation) hung
-   with the clock held, with no machine-check record in the journal. A hang needs a
-   power cycle, so start with short runs and save your work.
-   `sudo tools/npu/fabric-clock.sh hold` sets `power_dpm_force_performance_level`
-   to `manual` and `pp_dpm_fclk` to the top level; `tools/npu/fabric-clock.sh status`
-   must print `held` (`release` undoes it, a reboot also resets it). To hold it
-   at every boot and after resume, run that command from a systemd oneshot unit
-   wanted by `multi-user.target` and the `suspend`, `hibernate` and `hybrid-sleep`
-   targets.
-3. Put the NPU in performance mode:
-   `sudo /opt/xilinx/xrt/bin/xrt-smi configure --pmode performance`
-   (`balanced` works too and is within 1%; do not use `turbo`). The mode resets
-   on every driver load, so set it after each boot.
-4. Keep the NPU out of runtime suspend so its power messages cannot collide with
-   other power-state writes:
-   `echo on | sudo tee /sys/bus/pci/devices/<NPU PCI address>/power/control`
-   (the address is the one `xrt-smi examine` prints, e.g. `0000:c7:00.1`).
-5. Measure. With nothing else running:
+1. Build with the NPU:
+   `cmake --preset release -DGUFO_ENABLE_NPU=ON -DGUFO_XRT_INCLUDE_DIR=<xrt include dir>`, then
+   `cmake --build --preset release --parallel 4`. NPU kernels are in [tools/npu](tools/npu).
+2. Hold the GPU fabric clock at its top level: `sudo tools/npu/fabric-clock.sh hold`, and check that
+   `tools/npu/fabric-clock.sh status` prints `held`.
+
+   > **Warning:** without this the GPU and NPU together can hang the machine, and holding it is not a
+   > guarantee ([ROCm/TheRock#8709](https://github.com/ROCm/TheRock/issues/8709)). A hang needs a power cycle,
+   > so start with short runs and save your work.
+3. `sudo /opt/xilinx/xrt/bin/xrt-smi configure --pmode performance` (not `turbo`; resets on each driver load).
+4. Keep the NPU out of runtime suspend:
+   `echo on | sudo tee /sys/bus/pci/devices/<NPU PCI address>/power/control`.
+5. Run:
 
    ```sh
    export LD_LIBRARY_PATH=/opt/xilinx/xrt/lib:/opt/rocm/lib
-   # Qwen3.8-27B or Qwen3.6-35B-A3B
    GUFO_NPU_DIR=tools/npu build/release/gufo bench -m <model.gguf> -p 4096,8192 -n 128 -r 3
-   # Qwen3.8 Flash-Next
-   GUFO_NPU_DIR=tools/npu GUFO_TWO_BANK=1 GUFO_NPU_WHOLE=1 build/release/gufo bench -m <model.gguf> -p 16384 -n 1 -r 3
-   build/release/gufo bench -m <model.gguf> -p 4096 -n 128 -r 3   # NPU off
-   ```
-
-   The NPU run prints which projections it took while loading. For the
-   Flash-Next server, run
-   `GUFO_MODEL=<first shard> GUFO_DFLASH=<dflash2 draft> scripts/run-gufo.sh`
-   (`GUFO_MTP=<mtp sidecar> GUFO_FN_SPEC=mtp` selects MTP). It
-   enables the NPU only when the fabric clock is held and the NPU is not in turbo
-   mode (`GUFO_NPU=0` forces GPU-only) and reads the options listed at the top of
-   the script.
-6. Serve with speculation, for example the 35B-A3B:
-
-   ```sh
    GUFO_NPU_DIR=tools/npu build/release/gufo serve llm --model <35b.gguf> \
      --speculative auto --dflash-model <dflash2.gguf> --mtp-model embedded
    ```
 
-Every option is described in [docs/NPU.md](docs/NPU.md). Without
-`GUFO_NPU_DIR` the build runs GPU-only.
+   Flash-Next also needs `GUFO_TWO_BANK=1 GUFO_NPU_WHOLE=1`, or use `scripts/run-gufo.sh`. Without
+   `GUFO_NPU_DIR` the build runs on the GPU only. Every option is in [docs/NPU.md](docs/NPU.md).
 
 ## jev
 
-`tools/jev/` holds a guard proxy and an opencode plugin that keep a local gufo
-server usable next to heavy work: it stops gufo before heavy commands, restarts
-the same model afterwards, switches models with `/jev switch` (including `qwen4-35b`), and controls
-reasoning effort. See [docs/JEV.md](docs/JEV.md); install steps, flags and every
-environment variable are in [docs/JEV-SETUP.md](docs/JEV-SETUP.md).
+A guard proxy and opencode plugin in `tools/jev/`: it stops gufo before heavy commands, restarts the same
+model afterwards, switches models with `/jev switch` and controls reasoning effort. See
+[docs/JEV.md](docs/JEV.md) and the [setup guide](docs/JEV-SETUP.md).
 
 ## Build from source
 
@@ -544,24 +405,16 @@ libwebp. `nix build` builds the same thing with a pinned toolchain.
 
 ## Docker
 
-The image holds the engine only; model weights stay on the host and are mounted read-only.
+The image holds the engine only; model weights are mounted read-only from `~/models` (`GUFO_MODEL_DIR`).
 
 ```sh
-scripts/docker-build.sh                    # pick models to download, then build (GPU image)
-scripts/docker-build.sh --models qwen4-35b # no prompt
-scripts/docker-build.sh --npu              # NPU image (needs the XRT install on the host)
-scripts/docker-run.sh qwen4-35b            # serve on http://localhost:8900/v1
+scripts/docker-build.sh --models qwen4-35b   # --npu builds the NPU image
+scripts/docker-run.sh qwen4-35b              # http://localhost:8900/v1
 ```
 
-Kinds: `flash-next` (default), `27b`, `35b`, `qwen4-35b`, `ling32`. Models go in `~/models` (`GUFO_MODEL_DIR`), the
-disk cache in the container's `/var/cache/gufo`. `scripts/docker-run.sh` passes `GUFO_CONTEXT`, `GUFO_EFFORT`,
-`GUFO_MODEL`, `GUFO_MTP`, `GUFO_DFLASH`, `GUFO_NPU` and `JOBS` through, and any extra arguments go to `gufo serve llm`.
-Needs `/dev/kfd` and `/dev/dri`; the NPU image also needs `/dev/accel/accel0` and the host XRT at `/opt/xilinx/xrt`.
-
-Qwen4-35B-A3B also has a Loom prefill sidecar (about +25% prefill, see [tools/loom](tools/loom/README.md)). Prepare its
-directory on the host once; `docker-run.sh` mounts `~/.local/share/gufo/loom/qwen4` (`GUFO_LOOM_DIR`) and gives the
-container a 20 GB `/dev/shm` for the prompt image. `GUFO_LOOM=0` turns it off. The sidecar is
-not part of the image: without the directory the container serves Qwen4 on the engine path.
+Kinds: `flash-next` (default), `27b`, `35b`, `qwen4-35b`, `ling32`. The containers need `/dev/kfd` and
+`/dev/dri`; the NPU image also needs `/dev/accel/accel0` and the host XRT. For the Qwen4 Loom sidecar see
+[tools/loom](tools/loom/README.md).
 
 ## License
 
