@@ -22,7 +22,7 @@ STRIDE_LINE = "%tile_first = index.madd %row_origin, %n, %xt_col : index"
 FQ = int(os.environ.get("NXL_FQ", "0"))
 FQW = os.environ.get("NXL_FQW", "gate")
 PACKED = bool(os.environ.get("NXP_PACKED"))
-IU4 = bool(os.environ.get("NXL_IU4"))
+IU4 = os.environ.get("NXL_IU4", "1") != "0"
 IU4_LAYERS = "0-12,26-51"
 Q_AT = 660 << 20
 DOWN = "g_gemm_q4_k_store_m256_xt_or2"
@@ -163,10 +163,19 @@ def down_int4(match: re.Match, base: int) -> str:
         f"{p}_c64 = index.constant 64 : index",
         f"{p}_steps = index.div %nFF, {p}_c64 : index",
         f"{p}_q = index.constant {base + Q_AT} : offset",
-        f"kernel.launch @nxl_q4x[%tp, {p}_steps](%tp, {p}_steps, %f16, {p}_q, %arena) : [index, index](index, index, buffer, offset, buffer)",
-        f"kernel.launch @nxl_gemm_iu4[%tp, %nH](%tp, %nFF, %nH, {p}_q, %s_f, %w_down_{layer}, %y, %arena) : "
-        f"[index, index](index, index, index, offset, buffer, view<74760192xi8>, buffer, buffer)",
+        f"{p}_c256 = index.constant 256 : index",
+        f"{p}_zero = index.constant 0 : index",
+        f"{p}_short = index.cmp eq, %tp, {p}_c256 : index",
+        f"{p}_small = scf.select {p}_short, %tp, {p}_zero : index",
+        f"{p}_large = scf.select {p}_short, {p}_zero, %tp : index",
     ]
+    for rows, suffix in (("small", "_256"), ("large", "")):
+        out += [
+            f"kernel.launch @nxl_q4x{suffix}[{p}_{rows}, {p}_steps](%tp, {p}_steps, %f16, {p}_q, %arena) : "
+            f"[index, index](index, index, buffer, offset, buffer)",
+            f"kernel.launch @nxl_gemm_iu4{suffix}[{p}_{rows}, %nH](%tp, %nFF, %nH, {p}_q, %s_f, %w_down_{layer}, %y, %arena) : "
+            f"[index, index](index, index, index, offset, buffer, view<74760192xi8>, buffer, buffer)",
+        ]
     return "\n".join(pad + text for text in out)
 
 

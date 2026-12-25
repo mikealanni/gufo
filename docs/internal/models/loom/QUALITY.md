@@ -101,3 +101,29 @@ eight next-token top-20 log probability lists matched exactly between
 hybrid builds. Both agreed with the saved stock model's greedy choice on
 six of eight excerpts. The two disagreements at 6,618 and 6,904 tokens
 predate these changes. The sample does not establish stock model parity.
+
+On 2026-12-25, computing the four-page sum in the quantizer preserved all
+FP32 output bits at 256, 512, 2,048, 4,096 and 8,192 rows. Inputs used
+layer 0 down weights and synthetic FP16 activations (NumPy seed 37).
+At 4,466 sampled positions, both kernels had relative L2 error of
+4.23e-7 against double-precision dot products of independently dequantized
+weights and rounded activations. The 8,526-token field notes completion
+matched across both builds, including 79 accepted drafts out of 343.
+The final size-based dispatch also matched the original on a 256-token
+request with 32 generated tokens and 25 accepted drafts out of 49.
+Both completions also matched within the 39-layer comparison. The
+39-layer and 52-layer builds produced different field notes completions,
+so the default layer selection stays unchanged.
+
+Reducing the NPU slice to 15,360 or 14,336 columns changed the field notes
+completion and yielded 78/350 and 75/371 accepted drafts respectively.
+
+The two-block and four-block NPU loops preserved all 33,554,432 BF16
+outputs of a 1,024-row layer 1 gate and up projection with synthetic BF16
+inputs (NumPy seed 37). Relative L2 error at 8,085 positions against FP64
+dot products was 1.51% for all three versions. Both builds passed the BFP
+device test. The four-block design kept the same generated MLIR, including
+buffer addresses and lowered NPU instructions, after normalizing paths.
+All five wide-strip variants also matched the original output byte for
+byte. Both short and field notes completions matched their respective
+39-layer and 52-layer controls with the four-block design.

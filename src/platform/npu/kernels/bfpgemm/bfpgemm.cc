@@ -73,6 +73,11 @@ void matmul_vectorized_different_datatypes(bfp16ebs8 *__restrict pA_in,
   const bfp16ebs8 *pA_base = (const bfp16ebs8 *)converted_A;
   CPtr const pC_base = (CPtr)pC_tile;
 
+  // The row-major design has four block rows. Make each A stream offset
+  // constant while keeping the inner eight-block MAC loop pipelined.
+#if BFP_SUB_ROWS == 64
+#pragma clang loop unroll_count(4)
+#endif
   for (int br = 0; br < m_a / (2 * r); br++) {
     // Persistent sliding B stream per block row.
     BStream b_stream(pB_in);

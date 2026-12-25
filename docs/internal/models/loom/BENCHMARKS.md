@@ -88,3 +88,96 @@ power, so these figures exclude other system loads at the wall.
 On the field notes request, NPU jobs occupied 3.45 s and 3.47 s in the second
 4,096-token chunk. Even perfect overlap needs that below 3.15 s to sustain
 1,300 tok/s. See the [numerical checks](QUALITY.md#muse-glimmer-15-30b-hybrid-prefill).
+
+### Glimmer activation sums, 2026-12-25
+
+From 512 rows up, the quantizer computes one activation sum per 256 weights. The
+projection reads that sum once per block and still scales each 64-value
+page separately. Two runs per build used the field notes setup above,
+with int4 down on all 52 layers and 16,384 gate and up columns on the NPU.
+Each process received the warmup followed by one 8,526-token request.
+
+| Run order | Time to first text (s) | Client tok/s | Package mJ/token |
+| --- | ---: | ---: | ---: |
+| Original | 8.318 | 1,025.0 | 125.31 |
+| Block sums | 8.266 | 1,031.4 | 124.04 |
+| Block sums and reordered GPU workgroups | 8.258 | 1,032.4 | 124.04 |
+| Block sums | 8.284 | 1,029.2 | 124.85 |
+| Original | 8.325 | 1,024.2 | 125.51 |
+
+The small end-to-end difference needs more runs to establish its size.
+In isolation at 2,048 rows, the down projection took 9.030 ms before and
+8.828 ms after (60.3 and 61.7 TOPS). With real layer 0 weights, the GPU
+attention input projections, attention output and partial SwiGLU took
+6.07, 3.24 and 5.06 ms respectively. These are isolated kernel times.
+The NPU and GPU overlap during a request, so adding their timings would
+overstate latency.
+
+At 256 rows the new projection slowed from 1.14 to 1.47 ms, so the
+package keeps the original pair of kernels for that size. With dispatch
+enabled, a 256-token request after field notes took 509 ms to first text
+versus 508 ms originally. On field notes the final build reached 1,027.6
+client tok/s and 1,064.6 server prefill tok/s. The corresponding control
+reached 1,019.4 and 1,055.7. CPU compilation overlapped the control, so
+use the earlier pairs above to estimate the gain.
+
+A separate 52-layer int4 trace timed the 104 jobs in the second 4,096-token chunk.
+Each job covers 2,048 rows of one layer. Gaps include time waiting for
+the next job. The last column covers the full 8,526-token request.
+
+| Gate and up columns on XDNA 2 | NPU execution (ms) | Gaps (ms) | Client tok/s |
+| ---: | ---: | ---: | ---: |
+| 16,384 | 3,445 | 43 | 1,027.7 |
+| 15,360 | 3,217 | 343 | 1,026.8 |
+| 14,336 | 3,004 | 708 | 994.6 |
+
+Both narrower splits changed the greedy completion. At 1,300 tok/s the
+chunk budget is 3,151 ms, or 30.3 ms per job including gaps. The profiled
+16,384-column build also ran the 36,131-token code request at 935.1 client
+tok/s. Across its four complete 8,192-token chunks, gaps grew from 21 ms
+to 1,108 ms.
+
+### Glimmer row-major NPU kernel, 2026-12-25
+
+Unrolling the four 16-row blocks of a 64-row input strip kept the inner
+MAC loop at 42 cycles per block. In isolation, the baseline took 14.096
+and 14.091 ms. Unrolling two blocks took 13.905 ms and four took 13.817
+and 13.827 ms. Each figure is the median of 11 runs after one warmup
+on 1,024 rows with 6,656 inputs and 32,768 outputs. The run order was
+original, four, two, four, original. The four-block design built in
+41.66 s cold and 0.71 s with cache reuse. Its binary grew from 117,637
+to 194,949 bytes. The 32-row design is unchanged.
+
+The default 39-layer int4 configuration ran field notes once per build,
+then a 256-token prompt. Short requests took 516 to 517 ms to first text.
+
+| Build | Client tok/s | Server prefill tok/s | Package mJ/token |
+| --- | ---: | ---: | ---: |
+| Original | 1,003.7 | 1,039.2 | 128.45 |
+| GPU block sums | 1,008.6 | 1,044.3 | 127.81 |
+| GPU block sums and two NPU blocks | 1,011.0 | 1,046.8 | 127.45 |
+| GPU block sums and four NPU blocks | 1,015.7 | 1,052.0 | 126.68 |
+
+NPU busy time for the second 4,096-token chunk fell from 3,434.7 to
+3,364.6 ms. The 1,300 tok/s target requires another 214 ms off that
+time even if the rest of the work overlaps completely.
+
+The 64-row strip contains four 16-row blocks. Testing larger unroll
+factors required a 128-row strip and single buffering for one operand.
+The table uses a single input buffer for the wide variants, with the same
+1,024-row workload and timing method as above. Six is the compiler unroll
+factor for a loop over eight blocks. Every design computes all 128 rows.
+
+| Strip rows | Unroll factor | Median job time (ms) |
+| ---: | ---: | ---: |
+| 64 | 4 | 13.815 |
+| 128 | 4 | 16.778 |
+| 128 | 6 | 16.808 |
+| 128 | 8 | 16.636 |
+| 128 | 4 | 16.777 |
+| 64 | 4 | 13.807 |
+
+Single buffering the weights instead took 16.88 ms for six and 16.76 ms
+for eight in separate runs. Cold builds took 53.6 and 74.5 s respectively
+with cache reuse around 0.71 s. The wider variants stopped at the device
+benchmark.

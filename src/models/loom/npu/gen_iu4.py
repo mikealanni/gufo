@@ -21,7 +21,13 @@ PAGES = 4  # Q4_K stores four 64-value pages after the shared header.
 STEP_CHUNKS = 4  # 16-value chunks per 64-value step
 
 
-def producer() -> str:
+def producer(block_sums: bool = True) -> str:
+    """For block sums, each group quantizes four 64-value pages for the same 64 rows.
+
+    Keep the page scales separate. The weight minimum is common to the
+    four pages, so sum their scaled code sums once here in the same FP32
+    order as the projection. Only the first 64 threads write block sums.
+    """
     out = ["""kernel.def target(@nxl_wave32) export("nxl_q4x") @nxl_q4x(%rows: index, %steps: index) {
   %c1 = index.constant 1 : index
   %c256 = index.constant 256 : index
@@ -44,11 +50,23 @@ def producer() -> str:
   %seven = scalar.constant 7.0 : f32
   %low = vector.splati 15 : vector<32xi8>
   %four = vector.splati 4 : vector<8xi32>
-  %tile = kernel.workgroup.id<x> : index
-  %step = kernel.workgroup.id<y> : index
+  %tile = kernel.workgroup.id<x> : index""")
+    if block_sums:
+        add("""  %stripe = kernel.workgroup.id<y> : index
   %wi = kernel.workitem.id<x> : index
-  %lane = index.assume %wi [range(%wi, 0, 255)] : index
-  %r0 = index.mul %tile, %c256 : index
+  %c4 = index.constant 4 : index
+  %wi0 = index.assume %wi [range(%wi, 0, 255)] : index
+  %batch = index.div %stripe, %c4 : index
+  %slice = index.rem %stripe, %c4 : index
+  %page = index.div %wi0, %c64 : index
+  %within = index.rem %wi0, %c64 : index
+  %lane = index.madd %slice, %c64, %within : index
+  %step = index.madd %batch, %c4, %page : index""")
+    else:
+        add("""  %step = kernel.workgroup.id<y> : index
+  %wi = kernel.workitem.id<x> : index
+  %lane = index.assume %wi [range(%wi, 0, 255)] : index""")
+    add("""  %r0 = index.mul %tile, %c256 : index
   %r1 = index.add %r0, %lane : index
   %row = index.assume %r1 [lt(%r1, %rows)] : index
   %tb = index.mul %tile, %steps : index
@@ -98,18 +116,39 @@ def producer() -> str:
   %s_at = index.add %q_o, %s_gap : offset
   %t_at = index.add %q_o, %t_gap : offset
   %sat = index.add %s_at, %so : offset
-  %tat = index.add %t_at, %so : offset
   %sb = buffer.view %arena[%sat] : buffer -> view<1xf32>
-  view.store %scale, %sb[%c0] : f32, view<1xf32>
+  view.store %scale, %sb[%c0] : f32, view<1xf32>""")
+    if block_sums:
+        add("""  %shared = index.constant 1024 : offset
+  %scratch = buffer.alloca<workgroup> align(16) %shared : buffer
+  %parts = buffer.view %scratch[%o0] : buffer -> view<4x64xf32>
+  view.store %part, %parts[%page, %within] : f32, view<4x64xf32>
+  kernel.barrier<workgroup> scope(workgroup) ordering(acq_rel)
+  %first = index.cmp ult, %wi0, %c64 : index
+  scf.if %first {
+    %c3 = index.constant 3 : index
+    %a0s = view.load %parts[%c0, %within] : view<4x64xf32> -> f32
+    %a1s = view.load %parts[%c1, %within] : view<4x64xf32> -> f32
+    %a2s = view.load %parts[%c2, %within] : view<4x64xf32> -> f32
+    %a3s = view.load %parts[%c3, %within] : view<4x64xf32> -> f32
+    %a01 = scalar.addf %a0s, %a1s : f32
+    %a012 = scalar.addf %a01, %a2s : f32
+    %total = scalar.addf %a012, %a3s : f32
+    %si = index.madd %batch, %rows, %pos : index
+    %so2 = index.scale %si, %o4 : index, offset -> offset
+    %tat = index.add %t_at, %so2 : offset
+    %tbv = buffer.view %arena[%tat] : buffer -> view<1xf32>
+    view.store %total, %tbv[%c0] : f32, view<1xf32>
+  }""")
+    else:
+        add("""  %tat = index.add %t_at, %so : offset
   %tbv = buffer.view %arena[%tat] : buffer -> view<1xf32>
-  view.store %part, %tbv[%c0] : f32, view<1xf32>
-  kernel.return
-}
-""")
+  view.store %part, %tbv[%c0] : f32, view<1xf32>""")
+    add("  kernel.return\n}\n")
     return "\n".join(out)
 
 
-def gemm() -> str:
+def gemm(block_sums: bool = True) -> str:
     """Glimmer down projection. A 256 x 128 tile has eight row and two column waves."""
     frags = [(r, c) for r in range(ROWS) for c in range(COLS)]
     names = [f"%out{r}{c}" for r, c in frags]
@@ -175,15 +214,16 @@ def gemm() -> str:
     add("  %t_at = index.add %q_o, %t_gap : offset")
     add("  %q_view = buffer.view %arena[%q_o] : buffer -> view<[%k_steps]x[%rows]x8xi32>")
     add("  %s_view = buffer.view %arena[%s_at] : buffer -> view<[%k_steps]x[%rows8]x8xf32>")
-    add("  %t_view = buffer.view %arena[%t_at] : buffer -> view<[%k_steps]x[%rows8]x8xf32>")
+    count = "%blocks" if block_sums else "%k_steps"
+    add(f"  %t_view = buffer.view %arena[%t_at] : buffer -> view<[{count}]x[%rows8]x8xf32>")
     inits = ["%zf"] * len(names)
     args = ", ".join(f"{a} = {b} : {t}" for a, b, t in zip(names, inits, types))
     results = [f"%f{a[1:]}" for a in names]
     add(f"  {', '.join(results)} = scf.for %step = [%c0 to %k_steps step %c4]({args}) -> ({', '.join(types)}) {{")
     add("    %block = index.div %step, %c4 : index")
     add("    %block_off = index.scale %block, %o144 : index, offset -> offset")
-    # Decode the shared metadata once. Retain both FP32 FMAs for every
-    # page in order, including the correction for its own activation sum.
+    # Apply the four page products in order, then subtract the shared
+    # minimum times the block sum in both variants.
     for c in range(COLS):
         add(f"    %hb{c} = index.add %wat{c}, %block_off : offset")
         add(f"    %pb{c} = index.add %hb{c}, %o16 : offset")
@@ -238,7 +278,10 @@ def gemm() -> str:
                 prev = f"%acc{page}_{r}{c}_{t}"
         for r in range(ROWS):
             add(f"    %sxv{page}_{r} = vector.load %s_view[{step}, %rq{r}, %c0] : view<[%k_steps]x[%rows8]x8xf32> -> vector<8xf32>")
-            add(f"    %sqv{page}_{r} = vector.load %t_view[{step}, %rq{r}, %c0] : view<[%k_steps]x[%rows8]x8xf32> -> vector<8xf32>")
+            if block_sums and page:
+                continue
+            at = "%block" if block_sums else step
+            add(f"    %sqv{page}_{r} = vector.load %t_view[{at}, %rq{r}, %c0] : view<[{count}]x[%rows8]x8xf32> -> vector<8xf32>")
             if page:
                 add(f"    %sq{page}_{r} = vector.addf {totals[r]}, %sqv{page}_{r} : vector<8xf32>")
                 totals[r] = f"%sq{page}_{r}"
@@ -289,8 +332,18 @@ DECL = ("kernel.decl @nxl_q4x(%rows: index, %steps: index) launch(%rows_arg: ind
         "%q_o: offset, %scales: buffer, %w: buffer, %y: buffer, %arena: buffer)\n")
 
 
+def short_names(text: str) -> str:
+    return text.replace("nxl_q4x", "nxl_q4x_256").replace("nxl_gemm_iu4", "nxl_gemm_iu4_256")
+
+
+# At 256 rows the page-sum kernel is faster. Keep the producer and consumer
+# paired because the scratch layout for the sums differs between kernels.
+DECL += short_names(DECL)
+
+
 def generate() -> str:
-    return producer() + "\n" + gemm()
+    short = short_names(producer(False) + "\n" + gemm(False))
+    return producer() + "\n" + gemm() + "\n" + short
 
 
 if __name__ == "__main__":
