@@ -43,13 +43,18 @@ namespace gufo::loom {
 namespace {
 
 // Loom runs a prefill step at the next power of two, so a partial step that
-// would pad more than an eighth of it is split.
+// would pad more than an eighth of it is split, unless the padding saved costs
+// less than the extra step.
 std::size_t PrefillPiece(std::size_t count, std::size_t step) {
   constexpr std::size_t kSmallestPiece = 64;
+  constexpr std::size_t kStepCostTokens = 72;
   if (count == step || count <= kSmallestPiece)
     return count;
   const std::size_t low = std::bit_floor(count);
-  return count * 4 >= low * 7 ? count : low;
+  if (count * 4 >= low * 7 ||
+      low <= std::bit_ceil(count - low) + kStepCostTokens)
+    return count;
+  return low;
 }
 
 // ---------------------------------------------------------------- state ---
