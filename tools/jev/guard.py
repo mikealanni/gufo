@@ -477,6 +477,27 @@ def strip_launchers(seg):
     return seg.strip()[m.end():], detached
 
 
+RESTART = re.compile(
+    r"^(?:(?:timeout(?:\s+-\S+)*\s+\S+|bash|sh|source|\.)\s+(?:-(?![a-z]*[nc]\b)\S+\s+)*)*"
+    r"(?:\S*/)?(?:(?:jev-stop|run-jev-guard)\.sh(?:\s.*)?|run-gufo\.sh)"
+    r"(?:\s*(?:\d?>>?\s*[^\s&]+|\d?>&\d|&>>?\s*\S+))*\s*$")
+SHELL_C = re.compile(r"^(?:bash|sh)\s+-l?c\s+(['\"])(.*)\1", re.S)
+
+
+def restarts_server(command):
+    """True when the command would stop or replace the guarded server."""
+    if "GUFO_GUARD=0" in command:
+        return False
+    for seg in segments(command):
+        seg = strip_shell_keywords(strip_launchers(seg)[0])
+        inner = SHELL_C.match(seg)
+        if inner and restarts_server(inner.group(2)):
+            return True
+        if RESTART.match(seg.replace('"', "").replace("'", "")):
+            return True
+    return False
+
+
 def classify(command):
     """Returns (verdict, segment): heavy / light / unknown."""
     for key in LEARNED:
@@ -1153,7 +1174,7 @@ class Guard:
         chosen = None
         for cmd in commands:
             cmd_t0 = time.time()
-            verdict, seg = classify(cmd)
+            verdict, seg = ("light", cmd) if restarts_server(cmd) else classify(cmd)
             p = None
             excerpt = ""
             if verdict == "unknown":
@@ -1595,6 +1616,10 @@ class Guard:
             return web.json_response({"error": "bad json"}, status=400)
         if not segment:
             return web.json_response({"error": "segment required"}, status=400)
+        if restarts_server(segment):
+            log(f"plugin asks to prepare for {segment[:60]!r}, which would replace the server; leaving gufo running")
+            return web.json_response({"state": self.state, "skipped": "server-command",
+                                      "mem_available_gb": round(mem_available_gb(), 1)})
         if len(needle_for(segment)) < MIN_NEEDLE_CHARS:
             log(f"plugin asks to prepare for {segment[:60]!r}, but nothing specific can be watched; leaving gufo running")
             return web.json_response({"state": self.state, "skipped": "generic", "mem_available_gb": round(mem_available_gb(), 1)})

@@ -159,6 +159,24 @@ function stripShellKeywords(segIn: string): string {
   }
 }
 
+const RESTART = /^(?:(?:timeout(?:\s+-\S+)*\s+\S+|bash|sh|source|\.)\s+(?:-(?![a-z]*[nc]\b)\S+\s+)*)*(?:\S*\/)?(?:(?:jev-stop|run-jev-guard)\.sh(?:\s.*)?|run-gufo\.sh)(?:\s*(?:\d?>>?\s*[^\s&]+|\d?>&\d|&>>?\s*\S+))*\s*$/;
+const SHELL_C = /^(?:bash|sh)\s+-l?c\s+(['"])([\s\S]*)\1/;
+
+export function restartsServer(command: string): boolean {
+  if (command.includes("GUFO_GUARD=0")) return false;
+  return segments(command).some((raw) => {
+    let seg = stripLaunchers(raw)[0];
+    let word = seg.split(/\s+/)[0];
+    while (SHELL_WORDS.has(word)) {
+      seg = seg.slice(word.length).trimStart();
+      word = seg.split(/\s+/)[0];
+    }
+    const inner = SHELL_C.exec(seg);
+    if (inner && restartsServer(inner[2])) return true;
+    return RESTART.test(seg.replace(/["']/g, ""));
+  });
+}
+
 export function classify(command: string): { verdict: "heavy" | "light" | "unknown"; segment: string } {
   maybeReloadLearned();
   for (const key of Object.keys(LEARNED)) {

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
-import { classify, containsSecret, inspectScripts } from "./classify.ts";
+import { classify, containsSecret, inspectScripts, restartsServer } from "./classify.ts";
 import { detectGoal } from "./goal.ts";
 import { judgeFinish } from "./finish.ts";
 import { control } from "./ctl.ts";
@@ -163,6 +163,7 @@ function flagOn(path: string, key: string): boolean {
   return on;
 }
 const GUARD_URL = process.env.JEV_GUARD_URL ?? "http://127.0.0.1:8900";
+const SERVER_NOTICE = "echo 'jev-guard: not run. The model server is already running behind the guard at port 8900. Do not start, stop or restart it (run-gufo.sh, jev-stop.sh, run-jev-guard.sh).'";
 const FEATURES = ["command", "effort", "goal", "finish", "pre", "recover"] as const;
 function featureOn(name: (typeof FEATURES)[number]): boolean {
   return process.env[`JEV_${name.toUpperCase()}`] !== "off" && !flagOn(join(LOG_DIR, `feature-off.${name}`), `f:${name}`);
@@ -418,6 +419,9 @@ export default {
       try { await ctx.command.reload(); } catch (err) { noteError("command.reload", err); }
     } catch (err) { noteError("command.register", err); }
     }
+    async function guardUp(): Promise<boolean> {
+      try { return (await fetch(`${GUARD_URL}/jev-guard/status`, { signal: AbortSignal.timeout(3000) })).ok; } catch { return false; }
+    }
     await ctx.tool.hook("execute.before", async (e: any) => {
       const sid = String(e.sessionID ?? "");
       const call = String(e.id ?? e.callID ?? "");
@@ -428,6 +432,11 @@ export default {
         if (e.tool !== "shell" && e.tool !== "bash") return;
         const gufoSession = isGufo(sid);
         const cmd = typeof e.input?.command === "string" ? e.input.command : "";
+        if (restartsServer(cmd) && await guardUp()) {
+          e.input = { ...e.input, command: SERVER_NOTICE };
+          trace("command.server_blocked", { sid, cmd: redact(cmd) });
+          return;
+        }
         const t0 = Date.now();
         let verdict = "unknown";
         let segment = "";

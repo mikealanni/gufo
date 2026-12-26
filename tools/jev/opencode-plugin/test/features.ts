@@ -1,4 +1,5 @@
 import { classifyJevRequest } from "../gate.ts";
+import { restartsServer } from "../classify.ts";
 import { applyPlan } from "../effort.ts";
 import { detectGoalSpec, evaluateGoal, stripGoalTrigger } from "../goal-eval.ts";
 import { judgeFinish } from "../finish.ts";
@@ -11,6 +12,9 @@ check("short request gets low, no thinking", !classifyJevRequest("go add it").ne
 check("stack trace gets xhigh", classifyJevRequest("Traceback (most recent call last):\n File x.py:3").effort === "xhigh");
 check("plain request gets medium", classifyJevRequest("Please describe this design for the cache layer in detail, including how entries get evicted").effort === "medium");
 check("bug search gets high", classifyJevRequest("check the source code for bugs and list them").effort === "high");
+
+for (const c of ["bash /home/majed/run-gufo.sh", "~/run-gufo.sh > /tmp/x.log 2>&1 &", "KIND=glm nohup ~/run-gufo.sh &", "~/jev-stop.sh", "cd ~ && ./run-gufo.sh", "bash -c 'run-gufo.sh'", "timeout 60 bash ~/run-jev-guard.sh", "bash -x \"$HOME/run-gufo.sh\""]) check(`server command blocked: ${c}`, restartsServer(c));
+for (const c of ["cat ~/run-gufo.sh", "grep -n draft ~/run-gufo.sh | head", "bash -n ~/run-gufo.sh", "~/run-gufo.sh --help", "GUFO_GUARD=0 ~/run-gufo.sh", "echo 'run jev-stop.sh first'", "sed -n 1,9p ~/jev-stop.sh"]) check(`not a server command: ${c}`, !restartsServer(c));
 
 const b1: any = { messages: [] };
 check("disabled thinking carries no effort", applyPlan(b1, { effort: "low", thinking: false, reason: "t" }).join() === "thinking");
