@@ -562,7 +562,8 @@ struct Engine {
     }
     std::string err;
     // 4-bit decode keeps attention on the host (the 4-bit xclbin has no attention programs), which only pays up to about 4k keys
-    dec_int4 = !qdir && !cpu_ref && !std::getenv("GEN_INT5") && context <= 4096 && std::ifstream(programs + "/q4/final_16x64x128_ffn.xclbin").good();
+    dec_int4 = !qdir && !cpu_ref && st.arch != "llama" && !std::getenv("GEN_INT5") && context <= 4096 &&
+               std::ifstream(programs + "/q4/final_16x64x128_ffn.xclbin").good();
     if (dec_int4) {
       dec_pre = "q4/";
       qtag = "q4.";
