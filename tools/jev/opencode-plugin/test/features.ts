@@ -7,8 +7,10 @@ let failed = 0;
 const check = (name: string, ok: boolean): void => { console.log(`${ok ? "PASS" : "FAIL"} ${name}`); if (!ok) failed++; };
 
 check("trivial question gets low, no thinking", classifyJevRequest("what is a mutex?").effort === "low");
+check("short request gets low, no thinking", !classifyJevRequest("go add it").needsThinking);
 check("stack trace gets xhigh", classifyJevRequest("Traceback (most recent call last):\n File x.py:3").effort === "xhigh");
-check("plain request gets medium", classifyJevRequest("Please review this design for the cache layer in detail").effort === "medium");
+check("plain request gets medium", classifyJevRequest("Please describe this design for the cache layer in detail, including how entries get evicted").effort === "medium");
+check("bug search gets high", classifyJevRequest("check the source code for bugs and list them").effort === "high");
 
 const b1: any = { messages: [] };
 check("disabled thinking carries no effort", applyPlan(b1, { effort: "low", thinking: false, reason: "t" }).join() === "thinking");

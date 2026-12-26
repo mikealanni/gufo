@@ -68,7 +68,7 @@ HEAVY_RES = [
 ]
 assert len(HEAVY_RES) == len(HEAVY), "HEAVY and HEAVY_RES must stay parallel"
 # Models ~/run-gufo.sh can start (GUFO_MODEL).
-MODEL_KINDS = ("flash-next", "27b", "35b", "qwen4-35b", "glm", "glm-coder", "flint", "flint1.1", "laguna", "inkling", "raon1", "ling32", "ripple")
+MODEL_KINDS = ("flash-next", "27b", "35b", "qwen4-35b", "glm", "glm-coder", "flint", "flint1.1", "laguna", "inkling", "raon1", "ling32", "ripple", "nemochonk", "glimmer")
 # Launch variables that belong to one model; they must not leak into another model when switching.
 MODEL_SPECIFIC_ENV = ("GUFO_MODEL_PATH", "GUFO_DFLASH", "GUFO_MTP", "GUFO_DIR", "GUFO_BIN", "CTX", "GUFO_RIPPLE_DIR", "GUFO_RIPPLE_BIN")
 MODEL_EXT = (".gguf", ".safetensors", ".bin")
@@ -407,9 +407,15 @@ HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1[^\n]*\n(.*?)\n[ \t]*\2[ \
 NL_MARK = "\x01"
 
 
+HEREDOC_MARKS = dict(zip("\n;|&'\"", (NL_MARK, "\x02", "\x03", "\x04", "\x05", "\x06")))
+
+
 def protect_heredocs(command):
     """Keep a here-document body inside the command that reads it."""
-    return HEREDOC.sub(lambda m: m.group(0).replace("\n", NL_MARK), command)
+    def protect(m):
+        cut = m.start(3) - m.start() - 1
+        return m.group(0)[:cut] + m.group(0)[cut:].translate(str.maketrans(HEREDOC_MARKS))
+    return HEREDOC.sub(protect, command)
 
 
 def segments(command):
@@ -436,7 +442,8 @@ def segments(command):
         cur.append(ch)
         i += 1
     out.append("".join(cur))
-    return [s.strip().replace(NL_MARK, "\n") for s in out if s.strip()]
+    restore = str.maketrans({mark: ch for ch, mark in HEREDOC_MARKS.items()})
+    return [s.strip().translate(restore) for s in out if s.strip()]
 
 
 def first_word(segment):
@@ -749,43 +756,10 @@ def inspect_scripts(command, depth=SCRIPT_DEPTH, seen=None):
 
 MEM_RELEASE_QUIET = 5
 MULTI_PASS_QUIET = 30
-
-
-def biggest_foreign_rss(skip_pgid, skip_pids=()):
-    best, best_pid = 0, 0
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) in skip_pids:
-            continue
-        try:
-            if os.getpgid(int(entry)) == skip_pgid:
-                continue
-            with open(f"/proc/{entry}/statm") as f:
-                rss = int(f.read().split()[1])
-        except (OSError, ValueError):
-            continue
-        if rss > best:
-            best, best_pid = rss, int(entry)
-    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-    return best_pid, best * page / (1024 ** 3)
-
-
-def foreign_rss_over_gb(skip_pgid, skip_pids, limit_gb):
-    """Pid and RSS (GB) of a non-gufo process exceeding limit_gb, or (0, 0)."""
-    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit() or int(entry) in skip_pids:
-            continue
-        try:
-            pid = int(entry)
-            if os.getpgid(pid) == skip_pgid:
-                continue
-            with open(f"/proc/{entry}/statm") as f:
-                rss_gb = int(f.read().split()[1]) * page / (1024 ** 3)
-        except (OSError, ValueError):
-            continue
-        if rss_gb > limit_gb:
-            return pid, rss_gb
-    return 0, 0.0
+DEFRAG_HELPER = "/usr/local/sbin/gufo-defrag"
+DEFRAG_TIMEOUT_S = 90
+LEFTOVER_MIN_GB = 2
+LEFTOVER_WAIT_S = 60
 
 
 class Judge:
@@ -955,11 +929,22 @@ class Guard:
     def model_name(self):
         return self.launch_env.get("GUFO_MODEL", "flash-next")
 
+    async def defrag_memory(self):
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "sudo", "-n", DEFRAG_HELPER, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+            rc = await asyncio.wait_for(proc.wait(), DEFRAG_TIMEOUT_S)
+            log(f"memory defrag before start rc={rc}, {mem_available_gb():.0f} GB available")
+        except (asyncio.TimeoutError, OSError):
+            log("memory defrag before start skipped (helper missing or timed out)")
+
     async def start_gufo(self):
         async with self.lock:
             if self.state == "up":
                 return
             self.state = "starting"
+            await self.defrag_memory()
             base_env = {k: v for k, v in os.environ.items() if k not in ("GUFO_KIND", "GUFO_MODEL")}
             env = dict(base_env, **self.launch_env, PORT=str(self.a.upstream_port), HOST="127.0.0.1", GUFO_GUARD="0")
             self.proc = await asyncio.create_subprocess_exec(
@@ -971,7 +956,8 @@ class Guard:
                 if self.proc.returncode is not None:
                     self.state = "down"
                     self.last_fail = time.time()
-                    log(f"gufo exited during start rc={self.proc.returncode}")
+                    self.want_up = False
+                    log(f"gufo exited during start rc={self.proc.returncode}; not retrying")
                     return
                 try:
                     async with self.session.get(self.a.upstream + "/v1/models") as r:
@@ -1026,6 +1012,15 @@ class Guard:
                 self.state = "up"
                 self.ready.set()
                 return False
+            # A pipeline's server can outlive the shell that started it and need a second SIGTERM.
+            for waited in range(self.a.stop_timeout):
+                try:
+                    os.killpg(self.proc.pid, 0)
+                    if waited % 10 == 9:
+                        os.killpg(self.proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    break
+                await asyncio.sleep(1)
             deadline = time.time() + 60
             while mem_available_gb() < self.a.free_target_gb and time.time() < deadline:
                 await asyncio.sleep(1)
@@ -1035,7 +1030,81 @@ class Guard:
             log(f"gufo stopped, {mem_available_gb():.0f} GB available, stop_took={time.time() - t_stop:.1f}s")
             return True
 
-    async def after_test(self, label, pids_fn, mem_release=False, quiet=None):
+    def leftover_candidates(self, since):
+        mine = {os.getpid(), self.proc.pid if self.proc else 0}
+        guard_pgid = os.getpgid(0)
+        own_pgid = None
+        if self.proc and self.proc.returncode is None:
+            try:
+                own_pgid = os.getpgid(self.proc.pid)
+            except OSError:
+                own_pgid = None
+        out = []
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit() or int(entry) in mine:
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{entry}/statm") as f:
+                    rss_gb = int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / (1024 ** 3)
+                if rss_gb < LEFTOVER_MIN_GB:
+                    continue
+                started = process_start_epoch(entry)
+                if started is None or started < since:
+                    continue
+                pgid = os.getpgid(pid)
+                if pgid == guard_pgid or pgid == own_pgid:
+                    continue
+                with open(f"/proc/{entry}/cmdline", "rb") as f:
+                    cmd = f.read().replace(b"\0", b" ").decode("utf-8", "replace")
+            except (OSError, ValueError):
+                continue
+            if any(w in cmd for w in ("claude", "opencode", "jev-guard", "guard.py", "judge-stdio")):
+                continue
+            out.append((rss_gb, pid, pgid, started, cmd))
+        return sorted(out, reverse=True)
+
+    async def stop_leftovers(self, label, since):
+        """The watched command is gone but memory is still short: ask the judge about what it left behind."""
+        if self.judge is None or since is None or mem_available_gb() >= self.a.free_target_gb:
+            return
+        for rss_gb, pid, pgid, started, cmd in self.leftover_candidates(since):
+            question = (
+                f"A test command ({label[:80]}) has finished, but a process it started is still running. "
+                f"Process: {cmd[:220]}. It holds {rss_gb:.0f} GB of RAM and has run for {(time.time() - started) / 60:.0f} minutes. "
+                f"Only {mem_available_gb():.0f} GB is free and the production model cannot restart. "
+                f"Is this a leftover test server or helper of that command that should be stopped?")
+            try:
+                p = await self.judge.yes_probability(question)
+            except (asyncio.TimeoutError, RuntimeError, OSError):
+                p = None
+            stop = p is not None and p >= self.a.judge_cutoff
+            log(f"leftover pid={pid} rss={rss_gb:.0f}GB judge_p_yes={p if p is None else round(p, 3)} "
+                f"acts={'stop' if stop else 'none'} cmd={cmd[:100]!r}")
+            if not stop:
+                continue
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    continue
+            deadline = time.time() + LEFTOVER_WAIT_S
+            while mem_available_gb() < self.a.free_target_gb and time.time() < deadline:
+                await asyncio.sleep(1)
+            if mem_available_gb() >= self.a.free_target_gb:
+                return
+
+    async def rerun_missed(self, segment):
+        path = os.path.expanduser(f"~/.gufo/guard-rerun-{int(time.time())}.log")
+        log(f"command missed the stop window; rerunning once: {segment[:80]} (output {path})")
+        with open(path, "ab") as out:
+            await asyncio.create_subprocess_exec(
+                "bash", "-c", segment, stdin=asyncio.subprocess.DEVNULL, stdout=out, stderr=out,
+                start_new_session=True, cwd=os.path.expanduser("~"))
+
+    async def after_test(self, label, pids_fn, mem_release=False, quiet=None, rerun=None, since=None):
         """Restart gufo once the test processes are gone for a quiet period."""
         started = time.time()
         seen = False
@@ -1060,12 +1129,17 @@ class Guard:
                 if time.time() - quiet_since >= grace:
                     break
             await asyncio.sleep(0.5)
+        if rerun and not seen and mem_available_gb() >= self.a.free_target_gb:
+            await self.rerun_missed(rerun)
+            await asyncio.sleep(self.a.appear_grace)
+            return await self.after_test(label, pids_fn, mem_release, quiet, since=since)
+        await self.stop_leftovers(label, since)
         log(f"test finished or timed out ({label}) seen_process={seen} "
             f"watched={time.time() - started:.1f}s; restarting gufo")
         await self.start_gufo()
 
-    def begin_watch(self, label, pids_fn, mem_release=False, quiet=None):
-        self.watch_task = asyncio.create_task(self.after_test(label, pids_fn, mem_release, quiet))
+    def begin_watch(self, label, pids_fn, mem_release=False, quiet=None, rerun=None, since=None):
+        self.watch_task = asyncio.create_task(self.after_test(label, pids_fn, mem_release, quiet, rerun, since))
 
     async def decide(self, commands, session_id=""):
         """Returns the heavy segment that needs gufo stopped, or None.
@@ -1095,8 +1169,10 @@ class Guard:
                     p = None
             by_judge = verdict == "unknown" and p is not None and p >= self.a.judge_cutoff
             heavy = verdict == "heavy" or by_judge
-            if verdict == "heavy" and not by_judge:
+            if heavy:
                 res = resources_of(seg) | script_resources(cmd)
+                res |= {name for name, pat in (("gpu", GPU_CONTENT), ("npu", NPU_CONTENT), ("ram", RAM_CONTENT))
+                        if by_judge and pat.search(seg)}
                 if not conflicts(res, cmd, mem_available_gb(), self.a.reactive_gb, self.gufo_busy()):
                     log(f"resource check: needs {sorted(res) or 'none'}, nothing gufo holds is contended; leaving gufo running")
                     heavy = False
@@ -1162,38 +1238,8 @@ class Guard:
             log(f"watching processes matching {needle!r}")
             multi = bool(re.search(r"\.(py|sh)\b|&\s*$|\b(nohup|setsid)\b", segment))
             since = time.time() - 3  # the command starts after the stop; older matches are unrelated daemons
-            self.begin_watch(segment[:60], lambda: find_pids(needle, since), quiet=MULTI_PASS_QUIET if multi else None)
-
-    async def memory_watchdog(self):
-        low = 0
-        rss_hits = 0
-        while True:
-            await asyncio.sleep(2)
-            if self.state != "up":
-                low = 0
-                rss_hits = 0
-                continue
-            avail = mem_available_gb()
-            low = low + 1 if avail < self.a.reactive_gb else 0
-            own = {os.getpid()}
-            if self.judge is not None and self.judge.proc is not None:
-                own.add(self.judge.proc.pid)
-            big_pid, big_rss = foreign_rss_over_gb(self.proc.pid if self.proc else -1, own, self.a.foreign_rss_gb)
-            rss_hits = rss_hits + 1 if big_pid else 0
-            reason = None
-            if low >= 3:
-                if not big_pid:
-                    big_pid, big_rss = biggest_foreign_rss(self.proc.pid if self.proc else -1, own)
-                reason = f"memory pressure avail={avail:.1f}GB (<{self.a.reactive_gb}GB), top pid={big_pid} rss={big_rss:.1f}GB"
-            elif rss_hits >= 2:
-                reason = f"foreign process rss pressure pid={big_pid} rss={big_rss:.1f}GB (>{self.a.foreign_rss_gb}GB)"
-            if reason:
-                low = 0
-                rss_hits = 0
-                await self.drain_for_watchdog(reason)
-                if await self.stop_gufo(reason):
-                    self._attribute_catch(big_pid, f"memory watchdog pid={big_pid}")
-                    self.begin_watch(f"pid {big_pid}", lambda pid=big_pid: [pid] if os.path.exists(f"/proc/{pid}") else [], True)
+            rerun = segment if multi and SCRIPT_RE.search(segment) and not re.match(r"\s*(chmod|cat|ls|cp|mv|rm)\b", segment) else None
+            self.begin_watch(segment[:60], lambda: find_pids(needle, since), quiet=MULTI_PASS_QUIET if multi else None, rerun=rerun, since=since)
 
     def own_pids(self):
         own = {os.getpid()}
@@ -1616,7 +1662,7 @@ class Guard:
         try:
             await judge.start()
         except Exception as exc:
-            log(f"judge sidecar unavailable ({exc}); using patterns and memory watchdog only")
+            log(f"judge sidecar unavailable ({exc}); using patterns only")
             self.judge_settled.set()
             return
         self.judge = judge
@@ -1630,7 +1676,6 @@ class Guard:
             asyncio.create_task(self.start_judge())
         else:
             self.judge_settled.set()
-        asyncio.create_task(self.memory_watchdog())
         asyncio.create_task(self.kfd_watchdog())
         asyncio.create_task(self.supervisor())
         asyncio.create_task(self.start_gufo())
@@ -1670,9 +1715,7 @@ def main():
     p.add_argument("--judge-cutoff", type=float, default=0.85)
     p.add_argument("--free-target-gb", type=float, default=60)
     p.add_argument("--reactive-gb", type=float, default=8.0,
-                   help="stop gufo when available memory stays below this for ~6s")
-    p.add_argument("--foreign-rss-gb", type=float, default=20.0,
-                   help="stop gufo when any non-gufo process RSS exceeds this")
+                   help="stop gufo for a heavy command that would leave less than this available")
     p.add_argument("--quiet", type=float, default=8)
     p.add_argument("--appear-grace", type=float, default=30)
     p.add_argument("--max-hold", type=float, default=7200)
