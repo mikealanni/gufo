@@ -1712,7 +1712,7 @@ def main():
     p.add_argument("--gufo-bin", default=f"{home}/gufo/build/release/gufo")
     p.add_argument("--judge-model", default=f"{home}/jev-model/MiniCPM5-1B-SFT-Q6_K-fixed.gguf")
     p.add_argument("--npu-dir", default=f"{home}/gufo/tools/npu")
-    p.add_argument("--judge-cutoff", type=float, default=0.85)
+    p.add_argument("--judge-cutoff", type=float, default=0.4)
     p.add_argument("--free-target-gb", type=float, default=60)
     p.add_argument("--reactive-gb", type=float, default=8.0,
                    help="stop gufo for a heavy command that would leave less than this available")
