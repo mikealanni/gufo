@@ -238,6 +238,8 @@ def main() -> None:
         source, count = down.subn(lambda m: down_int4(m, base) if int(m[2]) in chosen else m[0], source)
         if count != LAYERS:
             raise SystemExit(f"expected {LAYERS} down launches, found {count}")
+    if os.environ.get("LOOM_NPU_SIDE"):
+        source = re.sub(r"(kernel\.launch @nxl_[^\n]*?), %arena\)", r"\1, %metadata)", source)
     at = source.index(f'kernel.def export("{STOCK}")')
     source = source[:at] + part + "\n\n" + source[at:]
     at = source.index("command.def public @llm_advance()")

@@ -355,8 +355,8 @@ diff -ruN a/loom/src/loom/serve/service/text/model.c b/loom/src/loom/serve/servi
        media->plan ? media->plan : model->control.host.buffers[TEXT_HOST_INPUT];
 diff -ruN a/loom/src/loom/serve/service/text/npu_xchg.inc b/loom/src/loom/serve/service/text/npu_xchg.inc
 --- a/loom/src/loom/serve/service/text/npu_xchg.inc	1969-12-31 18:00:00.000000000 -0600
-+++ b/loom/src/loom/serve/service/text/npu_xchg.inc	2026-12-23 15:26:55.278373985 -0600
-@@ -0,0 +1,387 @@
++++ b/loom/src/loom/serve/service/text/npu_xchg.inc	1969-12-31 18:00:00.000000000 -0600
+@@ -0,0 +1,388 @@
 +#include <fcntl.h>
 +#include <unistd.h>
 +typedef struct {
@@ -623,7 +623,8 @@ diff -ruN a/loom/src/loom/serve/service/text/npu_xchg.inc b/loom/src/loom/serve/
 +#define NX_PLUGIN_HEADER (4ull << 20)
 +
 +static int nx_plugin_start(loom_serve_text_model_t* model, const char* path) {
-+  iree_hal_buffer_t* arena = model->state.epoch.buffers[3];
++  iree_hal_buffer_t* arena =
++      model->state.epoch.buffers[getenv("LOOM_NPU_SIDE") ? 1 : 3];
 +  const iree_device_size_t len = iree_hal_buffer_byte_length(arena);
 +  const char* want = getenv("LOOM_NPU_BASE");
 +  const unsigned long long base = len - 1879048192ull;
@@ -841,8 +842,8 @@ diff -ruN a/loom/src/loom/serve/service/text/stages.c b/loom/src/loom/serve/serv
    }
    iree_allocator_free(host_allocator, domains);
 diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/serve/service/text/state_storage.c
---- a/loom/src/loom/serve/service/text/state_storage.c	2026-11-21 17:00:37.000000000 -0600
-+++ b/loom/src/loom/serve/service/text/state_storage.c	2026-12-23 15:26:55.278519711 -0600
+--- a/loom/src/loom/serve/service/text/state_storage.c	2026-12-26 22:52:39.515806438 -0600
++++ b/loom/src/loom/serve/service/text/state_storage.c	2026-12-26 22:52:39.517547932 -0600
 @@ -1,9 +1,14 @@
 +#define LOOM_NPU_TAIL_BYTES 1879048192ull
 +#include <sys/mman.h>
@@ -858,7 +859,7 @@ diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/ser
  #include "loom/runtime/execution/execution.h"
  #include "loom/runtime/host/host.h"
  #include "loom/runtime/storage/snapshot.h"
-@@ -26,6 +31,193 @@
+@@ -26,6 +31,194 @@
  
  // Source allocation slots name the same exported roots during creation,
  // maintenance and execution. Every root carries state retirement tracking.
@@ -944,6 +945,7 @@ diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/ser
 +void loom_nx_early(iree_hal_device_group_t* grp);
 +
 +iree_hal_buffer_t* nx_arena = NULL;
++static iree_hal_buffer_t* nx_side = NULL;
 +static iree_hal_queue_t* pr_q; static iree_hal_executable_t* pr_exe; static iree_hal_executable_function_t pr_fn;
 +static iree_hal_semaphore_t* pr_sem; static iree_hal_buffer_ref_t pr_refs[3]; static iree_hal_buffer_ref_t pr_refs2[3]; static int pr_has2; static uintptr_t pr_p[3]; static uint64_t pr_v;
 +void nx_redo(const char* tag) {
@@ -1052,7 +1054,31 @@ diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/ser
  iree_hal_buffer_t** loom_serve_text_state_allocation(
      loom_serve_text_state_t* state, iree_host_size_t index) {
    iree_hal_buffer_t** allocations[LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT] = {
-@@ -140,6 +332,24 @@
+@@ -121,7 +314,22 @@
+       status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                 "invalid source allocation role %zu", i);
+     } else if (length) {
+-      if (state->memory.pool && record->cache) {
++      if (i == 2 && loom_npu_pool2 && getenv("LOOM_NPU_SIDE")) {
++        status = nx_get_pool(loom_runtime_device_group(device));
++        if (iree_status_is_ok(status) && !nx_side) {
++          status = iree_hal_pool_allocate_buffer(
++              nx_pool,
++              iree_hal_make_pool_reservation_request(
++                  iree_device_align(length, 4096) + LOOM_NPU_TAIL_BYTES, 4096),
++              iree_infinite_timeout(), &nx_side);
++        }
++        if (iree_status_is_ok(status)) {
++          *allocation = nx_side;
++          iree_hal_buffer_retain(nx_side);
++          status = loom_runtime_retirement_track(&state->retirement, allocation,
++                                                 state->host_allocator);
++        }
++      } else if (state->memory.pool && record->cache) {
+         const loom_runtime_memory_geometry_t geometry =
+             loom_runtime_pool_state_geometry(pool);
+         status = loom_runtime_virtual_buffer_allocate(
+@@ -140,6 +348,24 @@
                  state->memory.buffers[i], 0, clear_length};
            }
          }
@@ -1066,7 +1092,7 @@ diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/ser
 +          status = iree_hal_pool_allocate_buffer(
 +              nx_pool,
 +              iree_hal_make_pool_reservation_request(
-+                  length + (getenv("LOOM_NPU_MANIFEST") || getenv("LOOM_NPU_PLUGIN") ? LOOM_NPU_TAIL_BYTES : 0), alignment),
++                  length + (!getenv("LOOM_NPU_SIDE") && (getenv("LOOM_NPU_MANIFEST") || getenv("LOOM_NPU_PLUGIN")) ? LOOM_NPU_TAIL_BYTES : 0), alignment),
 +              iree_infinite_timeout(), &b2);
 +          *allocation = b2;
 +        }
@@ -1077,7 +1103,7 @@ diff -ruN a/loom/src/loom/serve/service/text/state_storage.c b/loom/src/loom/ser
        } else {
          requests[allocation_count] =
              iree_hal_make_pool_reservation_request(length, alignment);
-@@ -436,3 +646,9 @@
+@@ -436,3 +662,9 @@
    }
    return status;
  }
@@ -1129,3 +1155,15 @@ diff -ruN a/runtime/src/iree/hal/driver/amd/gpu/completion.c b/runtime/src/iree/
      iree_processor_yield();
    }
    return false;
+diff -ruN a/loom/src/loom/serve/service/text/control.c b/loom/src/loom/serve/service/text/control.c
+--- a/loom/src/loom/serve/service/text/control.c	2026-12-26 22:52:39.530935652 -0600
++++ b/loom/src/loom/serve/service/text/control.c	2026-12-26 22:52:39.531546416 -0600
+@@ -55,7 +55,7 @@
+   const uint64_t lengths[TEXT_HOST_BUFFER_COUNT] = {
+       2ull * span_capacity * TEXT_PLAN_FIELD_COUNT * sizeof(int32_t),
+       input_length,
+-      has_epochs ? iree_hal_buffer_byte_length(state->epoch.buffers[1]) : 0,
++      has_epochs ? state->storage.allocations[2].length : 0,
+       has_epochs ? iree_hal_buffer_byte_length(state->epoch.buffers[4]) : 0,
+       has_epochs ? iree_hal_buffer_byte_length(state->epoch.buffers[5]) : 0,
+       iree_any_bit_set(state->flags, LOOM_SERVE_TEXT_STATE_FLAG_DRAFT)
