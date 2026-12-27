@@ -36,12 +36,11 @@ public:
   // Bumped whenever the row's history is replaced (reset or restore), so a
   // cached image is keyed by {generation, row position}.
   std::uint64_t generation{0};
-  // Image mode: the last exported image of this row and its header, and a
+  // Image mode: this row's captured private bytes, and a
   // restore in progress (private bytes, pages, which pages arrived).
-  std::uint64_t image_generation{~std::uint64_t{0}};
-  std::uint64_t image_position{0};
-  std::vector<std::uint8_t> image;
-  std::vector<std::uint8_t> image_header;
+  std::uint64_t private_generation{~std::uint64_t{0}};
+  std::uint64_t private_position{0};
+  std::vector<std::uint8_t> private_image;
   std::vector<std::uint8_t> restore_private;
   std::vector<std::uint8_t> restore_pages;
   std::vector<bool> restore_have;
@@ -245,65 +244,58 @@ public:
     }
   }
 
-  // The row's image, exported through a short-lived pin and kept until the
-  // row moves on.
-  const std::vector<std::uint8_t>& ImageLocked(const LoomSlot& slot) const {
-    auto& loom = const_cast<LoomSlot&>(slot);
+  // Reads one window of the row's image through a short-lived pin, so a capture
+  // costs its new bytes and not the whole conversation.
+  ImageHeader ReadImageLocked(const LoomSlot& slot, std::size_t offset,
+                              std::span<std::uint8_t> out) const {
     auto* embed = model_->embed();
-    const std::uint64_t position =
-        loom_text_embed_row_position(embed, loom.row());
-    if (loom.image_generation == loom.generation &&
-        loom.image_position == position)
-      return loom.image;
-    loom.image.clear();
-    loom.image_generation = ~std::uint64_t{0};
-    if (position == 0)
+    if (loom_text_embed_row_position(embed, slot.row()) == 0)
       throw std::runtime_error("loom image of an empty row");
     loom_text_embed_checkpoint_t* checkpoint = nullptr;
-    if (model_->Run(loom_text_embed_row_pin(embed, loom.row(), &checkpoint),
+    if (model_->Run(loom_text_embed_row_pin(embed, slot.row(), &checkpoint),
                     "pin", 1) != 0)
       throw cache::ResourceExhausted();
-    std::size_t size = 0;
     loom_text_embed_checkpoint_info_t info{};
-    loom_text_embed_checkpoint_export(embed, checkpoint, nullptr, 0, &size,
-                                      &info);
-    loom.image.resize(size);
-    const int status = loom_text_embed_checkpoint_export(
-        embed, checkpoint, loom.image.data(), size, &size, &info);
+    const int status = loom_text_embed_checkpoint_read(
+        embed, checkpoint, offset, out.data(), out.size(), &info);
     loom_text_embed_checkpoint_release(embed, checkpoint);
-    model_->Check(status, "export checkpoint");
-    const ImageHeader header{.magic = kImageMagic,
-                             .loom_position = info.position,
-                             .position = loom.position,
-                             .deferred = loom.deferred,
-                             .source_position = info.source_position,
-                             .token = info.token,
-                             .has_prediction = info.has_prediction};
-    loom.image_header.assign(kImageHeaderBytes, 0);
-    std::memcpy(loom.image_header.data(), &header, sizeof(header));
-    loom.image_generation = loom.generation;
-    loom.image_position = position;
-    return loom.image;
+    model_->Check(status, "read checkpoint");
+    return {.magic = kImageMagic,
+            .loom_position = info.position,
+            .position = slot.position,
+            .deferred = slot.deferred,
+            .source_position = info.source_position,
+            .token = info.token,
+            .has_prediction = info.has_prediction};
   }
 
   // Header, fixed state and the partial last page (zeros when the position
-  // ends a page), as the private component holds them.
-  void PrivateBytesLocked(const LoomSlot& slot,
-                          std::span<std::uint8_t> out) const {
-    const auto& image = ImageLocked(slot);
-    std::fill(out.begin(), out.end(), 0);
-    std::memcpy(out.data(), slot.image_header.data(), kImageHeaderBytes);
-    std::memcpy(out.data() + kImageHeaderBytes, image.data(),
-                images_->fixed_bytes);
-    ImageHeader header{};
-    std::memcpy(&header, slot.image_header.data(), sizeof(header));
+  // ends a page), as the private component holds them. Kept until the row
+  // moves on, for captures that take it in pieces.
+  const std::vector<std::uint8_t>& PrivateBytesLocked(
+      const LoomSlot& slot) const {
+    auto& loom = const_cast<LoomSlot&>(slot);
+    const std::uint64_t position =
+        loom_text_embed_row_position(model_->embed(), loom.row());
+    if (loom.private_generation == loom.generation &&
+        loom.private_position == position && !loom.private_image.empty())
+      return loom.private_image;
+    std::vector<std::uint8_t> out(images_->private_bytes(), 0);
+    const ImageHeader header = ReadImageLocked(
+        loom, 0,
+        std::span(out).subspan(kImageHeaderBytes, images_->fixed_bytes));
+    std::memcpy(out.data(), &header, sizeof(header));
     if (header.loom_position % images_->block_size != 0) {
       const std::size_t page = header.loom_position / images_->block_size;
-      std::memcpy(
-          out.data() + kImageHeaderBytes + images_->fixed_bytes,
-          image.data() + images_->fixed_bytes + page * images_->page_bytes,
-          images_->page_bytes);
+      ReadImageLocked(
+          loom, images_->fixed_bytes + page * images_->page_bytes,
+          std::span(out).subspan(kImageHeaderBytes + images_->fixed_bytes,
+                                 images_->page_bytes));
     }
+    loom.private_image = std::move(out);
+    loom.private_generation = loom.generation;
+    loom.private_position = position;
+    return loom.private_image;
   }
   [[nodiscard]] cache::Completion CapturePrivatePiece(
       const cache::Slot& slot, cache::ComponentId id, std::size_t offset,
@@ -313,15 +305,14 @@ public:
                                                  stream);
     const auto& loom = dynamic_cast<const LoomSlot&>(slot);
     std::lock_guard lock(model_->mutex());
-    std::vector<std::uint8_t> all(images_->private_bytes());
     try {
-      PrivateBytesLocked(loom, all);
+      const auto& all = PrivateBytesLocked(loom);
+      if (offset > all.size() || bytes.size() > all.size() - offset)
+        return Done(false);
+      std::memcpy(bytes.data(), all.data() + offset, bytes.size());
     } catch (const std::exception&) {
       return Done(false);
     }
-    if (offset > all.size() || bytes.size() > all.size() - offset)
-      return Done(false);
-    std::memcpy(bytes.data(), all.data() + offset, bytes.size());
     return Done(true);
   }
   [[nodiscard]] cache::Completion CapturePrivate(
@@ -352,13 +343,12 @@ public:
     const auto& loom = dynamic_cast<const LoomSlot&>(slot);
     std::lock_guard lock(model_->mutex());
     try {
-      const auto& image = ImageLocked(loom);
-      const std::size_t begin =
-          images_->fixed_bytes + first * images_->row_bytes();
       const std::size_t size = (end - first) * images_->row_bytes();
-      if (end < first || begin + size > image.size() || bytes.size() < size)
+      if (end < first || bytes.size() < size)
         return Done(false);
-      std::memcpy(bytes.data(), image.data() + begin, size);
+      ReadImageLocked(
+          loom, images_->fixed_bytes + first * images_->row_bytes(),
+          std::span(reinterpret_cast<std::uint8_t*>(bytes.data()), size));
     } catch (const std::exception&) {
       return Done(false);
     }
@@ -480,7 +470,7 @@ public:
   [[nodiscard]] bool Invalidate(cache::Slot& slot) noexcept override {
     auto& loom = dynamic_cast<LoomSlot&>(slot);
     ++loom.generation;
-    loom.image.clear();
+    loom.private_image.clear();
     loom.restore_private.clear();
     loom.restore_pages.clear();
     loom.restore_have.clear();

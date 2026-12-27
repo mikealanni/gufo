@@ -2310,6 +2310,64 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export(
   EMBED_RETURN(embed, status);
 }
 
+// Keeps only the plan's ranges inside [offset, offset + length) of the image,
+// rebased to the start of the window.
+static void loom_text_embed_image_plan_clip(loom_text_embed_image_plan_t* plan,
+                                            iree_device_size_t offset,
+                                            iree_device_size_t length) {
+  iree_host_size_t count = 0;
+  for (iree_host_size_t i = 0; i < plan->count; ++i) {
+    const iree_device_size_t begin = plan->image[i].offset;
+    const iree_device_size_t end = begin + plan->image[i].length;
+    const iree_device_size_t low = iree_max(begin, offset);
+    const iree_device_size_t high = iree_min(end, offset + length);
+    if (low >= high) continue;
+    plan->device[count] = plan->device[i];
+    plan->device[count].offset += low - begin;
+    plan->device[count].length = high - low;
+    plan->image[count] = plan->image[i];
+    plan->image[count].offset = low - offset;
+    plan->image[count].length = high - low;
+    ++count;
+  }
+  plan->count = count;
+}
+
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_read(
+    loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* handle,
+    size_t offset, uint8_t* out, size_t length,
+    loom_text_embed_checkpoint_info_t* out_info) {
+  const loom_serve_text_checkpoint_t* checkpoint =
+      (const loom_serve_text_checkpoint_t*)handle;
+  loom_serve_text_state_t* state = loom_text_embed_state(embed);
+  loom_serve_text_state_checkpoint_t* endpoint = checkpoint->state;
+  out_info->position = endpoint->position;
+  out_info->source_position = endpoint->source_position;
+  out_info->has_prediction = checkpoint->has_prediction;
+  out_info->token = checkpoint->token;
+  if (endpoint->snapshot || endpoint->recurrent_slot == UINT32_MAX) {
+    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                                         "checkpoint is not resident"));
+  }
+  loom_text_embed_image_plan_t plan;
+  iree_status_t status = loom_text_embed_image_plan(
+      state, (iree_host_size_t)(endpoint - state->checkpoints.values),
+      endpoint->recurrent_slot, endpoint->block_count, endpoint->blocks, &plan);
+  if (!iree_status_is_ok(status))
+    EMBED_RETURN(embed, status);
+  const iree_device_size_t size = loom_text_embed_image_size(&plan);
+  if (offset > size || length > size - offset) {
+    status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                              "checkpoint image read past %" PRIu64 " bytes",
+                              (uint64_t)size);
+  } else if (length) {
+    loom_text_embed_image_plan_clip(&plan, offset, length);
+    status = loom_text_embed_image_transfer(state, &plan, out, false);
+  }
+  loom_text_embed_image_plan_free(state, &plan);
+  EMBED_RETURN(embed, status);
+}
+
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_info_t* info,
     const uint8_t* image, size_t size,

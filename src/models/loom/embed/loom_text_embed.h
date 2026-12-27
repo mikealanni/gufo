@@ -229,6 +229,11 @@ int loom_text_embed_checkpoint_export(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,
     uint8_t* image, size_t capacity, size_t* out_size,
     loom_text_embed_checkpoint_info_t* out_info);
+// Reads [offset, offset + length) of a resident checkpoint's image.
+int loom_text_embed_checkpoint_read(
+    loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,
+    size_t offset, uint8_t* out, size_t length,
+    loom_text_embed_checkpoint_info_t* out_info);
 // Creates a resident checkpoint from an image (fresh pages, committed backing,
 // contents uploaded). Returns 1 when checkpoint or page capacity is short.
 int loom_text_embed_checkpoint_import(

@@ -25,6 +25,7 @@
   X(loom_text_embed_chat_prepare)        \
   X(loom_text_embed_checkpoint_export)   \
   X(loom_text_embed_checkpoint_import)   \
+  X(loom_text_embed_checkpoint_read)     \
   X(loom_text_embed_checkpoint_release)  \
   X(loom_text_embed_close)               \
   X(loom_text_embed_decode_batch)        \
@@ -158,6 +159,7 @@ inline const Api& LoadApi() {
 #define loom_text_embed_chat_prepare (::gufo::loom::LoadApi().loom_text_embed_chat_prepare)
 #define loom_text_embed_checkpoint_export (::gufo::loom::LoadApi().loom_text_embed_checkpoint_export)
 #define loom_text_embed_checkpoint_import (::gufo::loom::LoadApi().loom_text_embed_checkpoint_import)
+#define loom_text_embed_checkpoint_read (::gufo::loom::LoadApi().loom_text_embed_checkpoint_read)
 #define loom_text_embed_checkpoint_release (::gufo::loom::LoadApi().loom_text_embed_checkpoint_release)
 #define loom_text_embed_close (::gufo::loom::LoadApi().loom_text_embed_close)
 #define loom_text_embed_decode_batch (::gufo::loom::LoadApi().loom_text_embed_decode_batch)
