@@ -659,6 +659,13 @@ private:
   [[nodiscard]] std::span<const std::uint8_t> ImageIdentity(
       std::size_t token_count) const;
   bool valid_{true};
+  bool lptune_due_{false};
+
+public:
+  /// Whether the next generated token's state is edited (GUFO_LPTUNE).
+  void ArmLptune(bool on) noexcept;
+
+private:
   ContinuationHooks* continuation_hooks_{nullptr};
   /// This request's draft vocabulary; the device table follows it.
   speculative::DraftVocab draft_vocab_;

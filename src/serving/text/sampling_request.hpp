@@ -265,6 +265,13 @@ inline std::optional<SamplingRequestError> ParseSamplingConfig(
           detail::ReadSamplingFloat(body, "top_p", &output->top_p, true)) {
     return error;
   }
+  if (const json::Value* lptune = body.find("lptune")) {
+    if (!lptune->is_bool()) {
+      return SamplingRequestError{.message = "'lptune' must be a boolean",
+                                  .code = "invalid_lptune"};
+    }
+    output->lptune = lptune->as_bool();
+  }
   if (auto error = detail::ReadSamplingFloat(body, "min_p", &output->min_p)) {
     return error;
   }

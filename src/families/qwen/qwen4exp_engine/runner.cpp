@@ -697,6 +697,8 @@ public:
     }
     const auto token = static_cast<std::int32_t>(sampler.Sample(logits));
     const bool stop = EndsTurn(qfn, *model_, token);
+    if (const auto on = sampler.TakeLptune())
+      qfn.session().ArmLptune(*on && !stop);
     return {.stop = stop,
             .token = static_cast<TextRunnerToken>(token),
             .piece = stop ? std::string{} : model_->TokenText(token),

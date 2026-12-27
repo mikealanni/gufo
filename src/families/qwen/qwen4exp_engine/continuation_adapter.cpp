@@ -278,6 +278,9 @@ ContinuationAdapter::ContinuationAdapter(std::shared_ptr<Model> model,
   put(model_->executor_->max_speculative());
   put(model_->PrefillCapacity());
   put(model_->DecodeConcurrency());
+  // Edited states never mix with stock cache entries.
+  if (std::getenv("GUFO_LPTUNE") != nullptr)
+    put(0x4C50);
   for (const auto& component : layout_.Components())
     descriptors_.push_back(component.descriptor);
   if (int device = 0; hipGetDevice(&device) == hipSuccess)

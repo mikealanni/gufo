@@ -477,7 +477,10 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   constexpr std::size_t kLoomDraftTail = 16;
   const std::size_t kLoomMinTail = kLoomDraftTail;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
-  const bool loom_continue = common > 0 && LoomContinues(prompt);
+  // Loom continues from its own copy of the state, which never saw an LPTune
+  // edit: with the adapter loaded the engine prefills each new tail itself.
+  const bool loom_continue = common > 0 && LoomContinues(prompt) &&
+                             std::getenv("GUFO_LPTUNE") == nullptr;
   constexpr std::size_t kLoomColdPrompt = 2048;
   if (!loom_continue &&
       !(common == 0 && tokens_.empty() && prompt.size() >= kLoomColdPrompt &&

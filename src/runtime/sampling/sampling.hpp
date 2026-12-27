@@ -61,6 +61,8 @@ struct SamplingConfig {
   std::size_t repeat_last_n{64};
   float frequency_penalty{0.0F};
   float presence_penalty{0.0F};
+  /// Edit the recurrent state before the first generated token (GUFO_LPTUNE).
+  bool lptune{false};
   std::shared_ptr<const TokenConstraint> constraint;
   /// Set only for requests whose output starts in, or may open, reasoning.
   std::shared_ptr<const ReasoningBudget> reasoning_budget;
@@ -147,6 +149,12 @@ public:
   SamplerState& operator=(SamplerState&&) noexcept = default;
 
   [[nodiscard]] const SamplingConfig& config() const noexcept;
+  /// config().lptune on the first call of a request, empty afterwards.
+  [[nodiscard]] std::optional<bool> TakeLptune() noexcept {
+    if (std::exchange(*lptune_taken_, true))
+      return std::nullopt;
+    return config_.lptune;
+  }
   /// Draft q may remain unconstrained; target p always uses this request's
   /// grammar.
   [[nodiscard]] SamplerState WithoutConstraint() const;
@@ -265,6 +273,8 @@ private:
   };
 
   SamplingConfig config_;
+  /// Shared by every copy: one application per request.
+  std::shared_ptr<bool> lptune_taken_{std::make_shared<bool>(false)};
   JsonConstraint::State constraint_state_;
   GrammarStyle grammar_style_;
   mutable std::shared_ptr<const std::vector<std::uint8_t>> constraint_mask_;

@@ -1,8 +1,11 @@
 // TEMPORARY measurement build (not for commit): GDNPROF/RBTAIL instrumentation.
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <gufo/ext/experimental/hip_utils.hpp>
 #include <utility>
 
@@ -1024,6 +1027,75 @@ bool Executor::ReadLoraStatus(const float* logits, std::uint32_t rows,
   return Check(hipMemcpyAsync(tokens_host_, flags, rows * sizeof(*flags),
                               hipMemcpyDeviceToHost, stream_),
                "adapter status download", error_msg);
+}
+
+bool Executor::ApplyLptune(Session& session, std::string* error_msg) const {
+  constexpr std::size_t kHeads = 32;
+  constexpr std::size_t kDim = 128;
+  constexpr std::size_t kState = kHeads * kDim * kDim;
+  constexpr float kScale = 0.07F;
+  constexpr float kEps = 1e-12F;
+  constexpr std::array<std::size_t, 30> kLayers{
+      0,  1,  2,  4,  5,  6,  8,  9,  10, 12, 13, 14, 16, 17, 18,
+      20, 21, 22, 24, 25, 26, 28, 29, 30, 32, 33, 34, 36, 37, 38};
+  const char* dir = std::getenv("GUFO_LPTUNE");
+  if (dir == nullptr || *dir == 0)
+    return true;
+  const auto load = [dir](const char* name, std::size_t n) {
+    std::vector<float> v(n);
+    std::ifstream file(std::string(dir) + "/" + name, std::ios::binary);
+    if (!file.read(reinterpret_cast<char*>(v.data()),
+                   static_cast<std::streamsize>(n * sizeof(float))))
+      v.clear();
+    return v;
+  };
+  static const std::vector<float> bias = load("B.bin", kLayers.size() * kState);
+  static const std::vector<float> gain =
+      load("G.bin", kLayers.size() * kHeads * kDim);
+  if (bias.empty() || gain.empty()) {
+    AssignError(error_msg, "GUFO_LPTUNE: adapter files are missing or short");
+    return false;
+  }
+  if (!MaterializeGdn(session, error_msg))
+    return false;
+  const auto start = std::chrono::steady_clock::now();
+  std::vector<float> s(kState);
+  for (std::size_t i = 0; i < kLayers.size(); ++i) {
+    float* device = session.linear_.at(kLayers[i]).state;
+    if (device == nullptr) {
+      AssignError(error_msg, "GUFO_LPTUNE: layer has no recurrent state");
+      return false;
+    }
+    if (!Check(hipMemcpyAsync(s.data(), device, kState * sizeof(float),
+                              hipMemcpyDeviceToHost, stream_),
+               "lptune state download", error_msg) ||
+        !Check(hipStreamSynchronize(stream_), "lptune download", error_msg))
+      return false;
+    for (std::size_t h = 0; h < kHeads; ++h) {
+      float* p = s.data() + h * kDim * kDim;
+      for (std::size_t k = 0; k < kDim; ++k) {
+        float sq = 0;
+        for (std::size_t v = 0; v < kDim; ++v)
+          sq += p[v * kDim + k] * p[v * kDim + k];
+        const float inv = 1.0F / std::sqrt(sq / kDim + kEps);
+        const float g = gain[(i * kHeads + h) * kDim + k];
+        for (std::size_t v = 0; v < kDim; ++v) {
+          const float b = bias[i * kState + h * kDim * kDim + v * kDim + k];
+          p[v * kDim + k] += kScale * (b + g * p[v * kDim + k] * inv);
+        }
+      }
+    }
+    if (!Check(hipMemcpyAsync(device, s.data(), kState * sizeof(float),
+                              hipMemcpyHostToDevice, stream_),
+               "lptune state upload", error_msg) ||
+        !Check(hipStreamSynchronize(stream_), "lptune upload", error_msg))
+      return false;
+  }
+  const std::chrono::duration<double, std::milli> ms =
+      std::chrono::steady_clock::now() - start;
+  std::fprintf(stderr, "lptune: applied at position %u in %.1f ms\n",
+               session.position_, ms.count());
+  return true;
 }
 
 bool Executor::MaterializeGdn(const Session& session, std::string* error_msg,

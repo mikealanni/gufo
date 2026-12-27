@@ -702,6 +702,9 @@ public:
   [[nodiscard]] bool Rollback(Session& session, std::uint32_t keep,
                               std::string* error_msg,
                               float* logits = nullptr) const;
+  /// Test-only LPTune state edit (GUFO_LPTUNE=<dir with B.bin, G.bin>).
+  [[nodiscard]] bool ApplyLptune(Session& session,
+                                 std::string* error_msg) const;
   /// Applies a rollback the next decode pass would otherwise rebuild
   /// (Session::gdn_pending_) to the session's recurrent state and
   /// convolution history, and waits for it. Every reader of those buffers
