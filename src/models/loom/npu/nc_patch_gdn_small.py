@@ -34,6 +34,8 @@ body = sub(body, rf"kernel\.launch @{g.PART}\[", f"kernel.launch @{g.PART}_s[", 
 verify = verify[:start] + body + verify[end:]
 decl = next(line for line in verify.split("\n") if line.startswith(f"kernel.decl @{g.PART}("))
 verify = g.replace_once(verify, decl + "\n", decl + "\n" + decl.replace(g.PART, g.PART + "_s") + "\n")
+if os.environ.get("LOOM_NPU_SIDE"):
+    verify = re.sub(r"(kernel\.launch @nxg_[^\n]*?)%arena\b", r"\1%orig_epoch", verify)
 g.write(args.package, verify_path, verify)
 
 wmma_path = prog / "kernel" / "nc_linear_wmma.loom"
