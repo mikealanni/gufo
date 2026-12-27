@@ -342,6 +342,7 @@ public:
     const char* source = close_tokens_.empty() ? "probe" : "template";
     if (close_tokens_.empty())
       ProbeReasoningClose();
+    WarmNpu();
     std::lock_guard lock(model_->mutex());
     // Every session's KV comes from one pool that Loom pages itself, sized
     // for each session's full context (LoomModel).
@@ -2090,6 +2091,26 @@ private:
       return;
     tokens.resize(count);
     close_tokens_ = std::move(tokens);
+  }
+
+  // The NPU opens on its first prefill. Pay that during load, so no request
+  // (and none queued behind it) waits for it.
+  void WarmNpu() {
+    constexpr std::size_t kWarmTokens = 4096;
+    constexpr std::int32_t kWarmToken = 1000;
+    if (!std::getenv("LOOM_NPU_PLUGIN") ||
+        model_->info().context_capacity <= kWarmTokens)
+      return;
+    std::lock_guard lock(model_->mutex());
+    auto* embed = model_->embed();
+    const std::vector<std::int32_t> tokens(kWarmTokens, kWarmToken);
+    if (loom_text_embed_row_begin(embed, 0, nullptr, kWarmTokens + 1, 1) != 0)
+      return;
+    model_->Run(
+        loom_text_embed_row_prefill(embed, 0, tokens.data(), tokens.size()),
+        "warm-up");
+    loom_text_embed_row_end(embed, 0);
+    loom_text_embed_row_reset(embed, 0);
   }
 
   // Packages whose templates show neither a reasoning close nor a way to turn
