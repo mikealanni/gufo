@@ -2096,7 +2096,7 @@ private:
   // The NPU opens on its first prefill. Pay that during load, so no request
   // (and none queued behind it) waits for it.
   void WarmNpu() {
-    constexpr std::size_t kWarmTokens = 4096;
+    constexpr std::size_t kWarmTokens = 8192;
     constexpr std::int32_t kWarmToken = 1000;
     if (!std::getenv("LOOM_NPU_PLUGIN") ||
         model_->info().context_capacity <= kWarmTokens)
