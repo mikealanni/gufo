@@ -138,6 +138,7 @@ struct ScheduledRequest {
   TextRunnerPool::Request runner_request;
   TextGenerationScheduler::Result result;
   std::optional<TextGenerationScheduler::Clock::time_point> previous_token;
+  bool text_published{false};
   std::chrono::duration<double, std::milli> inter_token_total{0};
   std::size_t inter_token_samples{0};
   std::size_t last_decode_progress_tokens{0};

@@ -1786,6 +1786,14 @@ struct TextGenerationScheduler::Impl {
       ++request->inter_token_samples;
     }
     request->previous_token = now;
+    // A hidden first token shows the client nothing: its wait ends with the
+    // first text.
+    if (!request->text_published && !selection.piece.empty()) {
+      request->text_published = true;
+      request->result.ttft_ms = std::chrono::duration<double, std::milli>(
+                                    now - request->request_start)
+                                    .count();
+    }
     request->generated_output_bytes += selection.piece.size();
     const auto* logprobs = RetainLogprobs(request, selection.logprobs);
     request->result.tokens.push_back(selection.token);

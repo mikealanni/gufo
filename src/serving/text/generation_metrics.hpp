@@ -318,9 +318,15 @@ inline TextMetrics& Metrics() {
 
 inline double PrefillTokensPerSecond(
     const TextGenerationBackend::Result& result) {
-  return result.prefill_ms > 0.0 ? static_cast<double>(result.prefill_tokens) *
-                                       1000.0 / result.prefill_ms
-                                 : 0.0;
+  // The client's clock: the wait for the first text, prompt captures
+  // included, queueing and cache restore excluded.
+  const double wait_ms =
+      result.ttft_ms > 0.0
+          ? result.ttft_ms - result.queue_ms - result.cache_restore_ms
+          : result.prefill_ms;
+  return wait_ms > 0.0
+             ? static_cast<double>(result.prefill_tokens) * 1000.0 / wait_ms
+             : 0.0;
 }
 
 /// Adds one finished request to the request totals and speed gauges. The
