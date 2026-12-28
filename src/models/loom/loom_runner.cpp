@@ -56,6 +56,13 @@ std::size_t PrefillPiece(std::size_t count, std::size_t step) {
       (step == kFineStep && count > kFineStep / 2))
     return count;
   const std::size_t low = std::bit_floor(count);
+  // An 8192 step's banked sizes: a rest of up to three quarters of the low
+  // power of two runs faster on its own than padded to the next one.
+  constexpr std::size_t kBankedRows = 1024;
+  if (step == kFineStep && count > kBankedRows)
+    return 4 * (count - low) > 3 * low ? count : low;
+  if (step == kFineStep && count > kBankedRows / 2)
+    return count;
   if (count * 4 >= low * 7 ||
       low <= std::bit_ceil(count - low) + kStepCostTokens)
     return count;
