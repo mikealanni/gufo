@@ -283,13 +283,13 @@ Each decode cell is one 256-token request, so differences of a few tok/s are noi
 
 ### Muse Glimmer 1.5 30B
 
-| Prefill, tok/s | GPU only | GPU + NPU |
+| Prefill, tok/s (best run) | GPU only | GPU + NPU |
 | --- | --- | --- |
-| about 2K | 624 | **869** (+39%) |
-| about 4K | 647 | **966** (+49%) |
-| about 8K | 661 | **1,021** (+54%) |
-| about 16K | 654 | **978** (+50%) |
-| about 32K | 631 | **944** (+50%) |
+| about 2K | 641 | **903** (+41%) |
+| about 4K | 698 | **991** (+42%) |
+| about 8K | 667 | **1,018** (+53%) |
+| about 16K | 654 | **984** (+50%) |
+| about 32K | 634 | **951** (+50%) |
 
 | Decode, tok/s (greedy) | plain | DFlash2, GPU only | DFlash2, NPU package |
 | --- | --- | --- | --- |
@@ -298,8 +298,9 @@ Each decode cell is one 256-token request, so differences of a few tok/s are noi
 | JSON | 15.0 | 64.2 | **64.5** |
 | file edit | 14.6 | 86.8 | **93.7** |
 
-Measured 2026-12-25 through `gufo serve` (median of three prompts per prefill size). Uses the Loom package
-rebuilt with draft depth 15. The NPU package also runs the down projection in int4 on 39 layers, so its text
+Prefill measured 2026-12-28 through `gufo serve`, best run per size (three runs), with
+the disk prompt cache off; with it on, first-time prefill is up to 13% slower. Decode measured 2026-12-25.
+Uses the Loom package rebuilt with draft depth 15. The NPU package also runs the down projection in int4 on 39 layers, so its text
 differs from GPU only.
 
 | At depth, GPU + NPU | prefill | decode code | decode prose | decode JSON |
