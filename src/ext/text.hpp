@@ -921,6 +921,13 @@ public:
   }
   [[nodiscard]] virtual std::size_t CheckpointPosition(
       const TextRunnerState& state) const = 0;
+  /// Holds the state as it is now for captures: until ThawCheckpoint the
+  /// host may decode while a capture of this position still copies. False
+  /// when the runner cannot, and the host then captures before decoding.
+  [[nodiscard]] virtual bool FreezeCheckpoint(TextRunnerState&) const {
+    return false;
+  }
+  virtual void ThawCheckpoint(TextRunnerState&) const {}
   virtual void PrepareCancellation(TextRunnerState&) const {}
   /// Called on the scheduler thread when it goes idle (no request runs, is
   /// queued or waits) and about once a second while it stays idle. Release

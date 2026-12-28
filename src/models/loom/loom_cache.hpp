@@ -45,6 +45,16 @@ public:
   std::vector<std::uint8_t> restore_pages;
   std::vector<bool> restore_have;
   std::size_t restore_private_bytes{0};
+  // Image mode: the state pinned for a capture that copies while the row
+  // goes on, and the one queued behind it.
+  struct Pin {
+    std::shared_ptr<loom_text_embed_checkpoint_t> checkpoint;
+    std::size_t position{0};
+    std::int64_t deferred{-1};
+    std::uint64_t row_position{0};
+  };
+  Pin frozen;
+  Pin queued;
 
 private:
   std::uint32_t row_;
@@ -203,8 +213,12 @@ public:
       const cache::Slot& slot) const override {
     const auto& loom = dynamic_cast<const LoomSlot&>(slot);
     if (images_) {
-      const std::size_t consumed = loom.position - (loom.deferred >= 0 ? 1 : 0);
-      return {{.id = kImageState, .valid_rows = loom.position},
+      const std::size_t position =
+          loom.frozen.checkpoint ? loom.frozen.position : loom.position;
+      const std::int64_t deferred =
+          loom.frozen.checkpoint ? loom.frozen.deferred : loom.deferred;
+      const std::size_t consumed = position - (deferred >= 0 ? 1 : 0);
+      return {{.id = kImageState, .valid_rows = position},
               {.id = kImagePages,
                .valid_rows =
                    consumed / images_->block_size * images_->rows_per_page}};
@@ -249,21 +263,26 @@ public:
   ImageHeader ReadImageLocked(const LoomSlot& slot, std::size_t offset,
                               std::span<std::uint8_t> out) const {
     auto* embed = model_->embed();
-    if (loom_text_embed_row_position(embed, slot.row()) == 0)
-      throw std::runtime_error("loom image of an empty row");
-    loom_text_embed_checkpoint_t* checkpoint = nullptr;
-    if (model_->Run(loom_text_embed_row_pin(embed, slot.row(), &checkpoint),
-                    "pin", 1) != 0)
-      throw cache::ResourceExhausted();
+    loom_text_embed_checkpoint_t* checkpoint = slot.frozen.checkpoint.get();
+    if (!checkpoint) {
+      if (loom_text_embed_row_position(embed, slot.row()) == 0)
+        throw std::runtime_error("loom image of an empty row");
+      if (model_->Run(loom_text_embed_row_pin(embed, slot.row(), &checkpoint),
+                      "pin", 1) != 0)
+        throw cache::ResourceExhausted();
+    }
     loom_text_embed_checkpoint_info_t info{};
     const int status = loom_text_embed_checkpoint_read(
         embed, checkpoint, offset, out.data(), out.size(), &info);
-    loom_text_embed_checkpoint_release(embed, checkpoint);
+    if (!slot.frozen.checkpoint)
+      loom_text_embed_checkpoint_release(embed, checkpoint);
     model_->Check(status, "read checkpoint");
     return {.magic = kImageMagic,
             .loom_position = info.position,
-            .position = slot.position,
-            .deferred = slot.deferred,
+            .position =
+                slot.frozen.checkpoint ? slot.frozen.position : slot.position,
+            .deferred =
+                slot.frozen.checkpoint ? slot.frozen.deferred : slot.deferred,
             .source_position = info.source_position,
             .token = info.token,
             .has_prediction = info.has_prediction};
@@ -276,7 +295,9 @@ public:
       const LoomSlot& slot) const {
     auto& loom = const_cast<LoomSlot&>(slot);
     const std::uint64_t position =
-        loom_text_embed_row_position(model_->embed(), loom.row());
+        loom.frozen.checkpoint
+            ? loom.frozen.row_position
+            : loom_text_embed_row_position(model_->embed(), loom.row());
     if (loom.private_generation == loom.generation &&
         loom.private_position == position && !loom.private_image.empty())
       return loom.private_image;

@@ -742,13 +742,31 @@ struct TextRunnerPool::Request::Impl {
       snapshot_future.wait();
   }
 
+  // What decoding waits for: a frozen capture only has to have started.
+  void JoinBeforeDecode() noexcept { CapturePromptSnapshot(!frozen); }
+
+  // Drops pins no capture will read.
+  void Unfreeze() noexcept {
+    while (frozen) {
+      runner->ThawCheckpoint(dynamic_cast<TextRunnerState&>(lease->state()));
+      frozen = queued;
+      queued = false;
+    }
+  }
+
   void CapturePromptSnapshot(bool wait = true) noexcept {
+    while (CaptureNext(wait)) {
+    }
+  }
+
+  // True when it moved to a queued capture that the caller must also await.
+  bool CaptureNext(bool wait) noexcept {
     if (!lease->capturing())
-      return;
+      return false;
     if (boundary_capture) {
       if (!wait && snapshot_future.wait_for(std::chrono::seconds(0)) !=
                        std::future_status::ready)
-        return;
+        return false;
       FinishSnapshot();
     }
     if (!prompt_snapshot_attempted)
@@ -756,13 +774,20 @@ struct TextRunnerPool::Request::Impl {
     if (snapshot_future.valid()) {
       if (!wait && snapshot_future.wait_for(std::chrono::seconds(0)) !=
                        std::future_status::ready)
-        return;
+        return false;
       FinishSnapshot();
     }
-    if (prompt_snapshot_attempted && prefill_offset == snapshot_tokens.size() &&
-        snapshot_tokens.size() < prompt.size()) {
+    if (prompt_snapshot_attempted && snapshot_tokens.size() < prompt.size() &&
+        (prefill_offset == snapshot_tokens.size() || queued)) {
+      if (queued)
+        stable_prefix_position = 0;
       AdvancePromptTarget();
+      if (queued) {
+        StartPromptSnapshot(wait);
+        return wait;
+      }
     }
+    return false;
   }
 
   void AdvancePromptTarget() noexcept {
@@ -797,6 +822,15 @@ struct TextRunnerPool::Request::Impl {
   }
 
   void StartPromptSnapshot(bool wait) noexcept {
+    const bool pinned = queued;
+    queued = false;
+    StartCapture(wait, pinned);
+    // A pin without a capture would report the row at its old position.
+    if (pinned && !snapshot_future.valid())
+      Unfreeze();
+  }
+
+  void StartCapture(bool wait, bool pinned) noexcept {
     if (prompt_snapshot_attempted || prefill_offset != snapshot_tokens.size()) {
       return;
     }
@@ -825,7 +859,8 @@ struct TextRunnerPool::Request::Impl {
     }
     snapshot_bytes = 0;
     try {
-      if (runner->CheckpointPosition(*state) != snapshot_tokens.size()) {
+      if (!pinned &&
+          runner->CheckpointPosition(*state) != snapshot_tokens.size()) {
         lease->SkipSnapshot(SnapshotEventReason::kCaptureFailure, 0,
                             snapshot_tokens.size());
         return;
@@ -855,12 +890,15 @@ struct TextRunnerPool::Request::Impl {
 
     snapshot_start = std::chrono::steady_clock::now();
     try {
+      if (!pinned)
+        frozen = runner->FreezeCheckpoint(
+            dynamic_cast<TextRunnerState&>(lease->state()));
       // A warm prefill must await its fallback before mutating recurrent
       // state. Run that copy on this worker instead of starting a thread
       // only to join it. Post-token captures remain asynchronous.
-      snapshot_future =
-          std::async(wait ? std::launch::deferred : std::launch::async,
-                     [this] { return lease->Capture(); });
+      snapshot_future = std::async(
+          wait && !frozen ? std::launch::deferred : std::launch::async,
+          [this] { return lease->Capture(); });
     } catch (...) {
       lease->SkipSnapshot(SnapshotEventReason::kCaptureFailure, snapshot_bytes,
                           snapshot_tokens.size());
@@ -896,8 +934,16 @@ struct TextRunnerPool::Request::Impl {
   }
 
   void FinishSnapshot() noexcept {
+    const bool pinned = frozen;
+    const auto thaw = [&] {
+      if (!pinned)
+        return;
+      runner->ThawCheckpoint(dynamic_cast<TextRunnerState&>(lease->state()));
+      frozen = queued;
+    };
     if (!boundary_capture) {
       FinishPromptSnapshot();
+      thaw();
       return;
     }
     try {
@@ -906,6 +952,7 @@ struct TextRunnerPool::Request::Impl {
       // The boundary worker handles failed capture/admission internally.
     }
     boundary_capture = false;
+    thaw();
   }
 
   void CaptureBoundarySnapshot(
@@ -920,6 +967,8 @@ struct TextRunnerPool::Request::Impl {
     // path so allocation, eviction and copying do not stall unrelated users.
     // Direct callers and cancellation join before touching this lease again.
     try {
+      frozen = runner->FreezeCheckpoint(
+          dynamic_cast<TextRunnerState&>(lease->state()));
       snapshot_future =
           std::async(std::launch::async, [this, position, purpose] {
             CaptureBoundarySnapshotNow(position, purpose);
@@ -942,7 +991,7 @@ struct TextRunnerPool::Request::Impl {
       if (!capabilities.prefix_reuse)
         return;
       const auto& state = dynamic_cast<const TextRunnerState&>(lease->state());
-      if (runner->CheckpointPosition(state) != position)
+      if (!frozen && runner->CheckpointPosition(state) != position)
         return;
       const auto prefix =
           std::span<const TextRunnerToken>(prompt).first(position);
@@ -1056,6 +1105,8 @@ struct TextRunnerPool::Request::Impl {
   bool retain_snapshot{false};
   std::chrono::steady_clock::time_point snapshot_start;
   std::future<std::unique_ptr<ContinuationSnapshot>> snapshot_future;
+  bool frozen{false};
+  bool queued{false};
   bool capture_prepared{false};
 };
 
@@ -1072,11 +1123,11 @@ void TextRunnerPool::Request::CapturePromptSnapshot() {
 bool TextRunnerPool::Request::PreparePromptSnapshot() {
   if (impl_)
     impl_->CapturePromptSnapshot(false);
-  return !impl_ || !impl_->snapshot_future.valid();
+  return !impl_ || !impl_->snapshot_future.valid() || impl_->frozen;
 }
 
 bool TextRunnerPool::Request::SnapshotPending() const {
-  return impl_ && impl_->snapshot_future.valid() &&
+  return impl_ && !impl_->frozen && impl_->snapshot_future.valid() &&
          impl_->snapshot_future.wait_for(std::chrono::seconds(0)) !=
              std::future_status::ready;
 }
@@ -1270,7 +1321,7 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
   assert(impl_->prefill_offset == impl_->lease->cached_tokens() ||
          impl_->prefill_offset % impl_->alignment == 0);
   // Direct callers join any capture before mutating its borrowed state.
-  impl_->CapturePromptSnapshot();
+  impl_->JoinBeforeDecode();
   const auto snapshot_position = impl_->snapshot_tokens.size();
   while (!impl_->checkpoints.empty() &&
          impl_->checkpoints.front() <= impl_->prefill_offset)
@@ -1571,6 +1622,20 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
     }
     impl_->AdvancePromptTarget();
   }
+  // A new capture first waits for the one still copying. The complete
+  // prompt's is instead queued behind it with a pin of its own.
+  if (!reached_frontier && impl_->snapshot_future.valid() &&
+      (impl_->prefill_offset == impl_->snapshot_tokens.size() ||
+       (!impl_->checkpoints.empty() &&
+        impl_->checkpoints.front() <= impl_->prefill_offset)))
+    impl_->CapturePromptSnapshot();
+  if (reached_frontier && impl_->frozen &&
+      (impl_->boundary_capture ||
+       impl_->snapshot_tokens.size() < impl_->prompt.size())) {
+    impl_->queued = impl_->runner->FreezeCheckpoint(state);
+    if (!impl_->queued)
+      impl_->CapturePromptSnapshot();
+  }
   if (!reached_frontier &&
       impl_->prefill_offset == impl_->snapshot_tokens.size())
     impl_->CapturePromptSnapshot(false);
@@ -1633,7 +1698,7 @@ void TextRunnerPool::Request::Advance() {
     throw std::logic_error(
         "text runner request has no selected token to advance");
   }
-  impl_->CapturePromptSnapshot();
+  impl_->JoinBeforeDecode();
   impl_->state_reusable = false;
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
   Metrics().decode_submission_rows.Observe(1);
@@ -1667,7 +1732,7 @@ TextDecodeStep TextRunnerPool::Request::DecodeStep(std::size_t max_tokens) {
         "text runner decode step budget must be at least one token");
   }
 
-  impl_->CapturePromptSnapshot();
+  impl_->JoinBeforeDecode();
   impl_->state_reusable = false;
   auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
   Metrics().decode_submission_rows.Observe(1);
@@ -1765,6 +1830,7 @@ TextRunnerPool::Request::Cancel() noexcept {
     // or execute the pending selected token merely to retain the session.
     if (impl_->snapshot_future.valid())
       impl_->FinishSnapshot();
+    impl_->Unfreeze();
     auto& state = dynamic_cast<TextRunnerState&>(impl_->lease->state());
     state.SetCancellationCheck({});
     const auto capabilities = impl_->runner->Descriptor().capabilities;
@@ -1837,6 +1903,7 @@ void TextRunnerPool::Request::Invalidate() noexcept {
   if (impl_ != nullptr) {
     if (impl_->snapshot_future.valid())
       impl_->snapshot_future.wait();
+    impl_->Unfreeze();
     dynamic_cast<TextRunnerState&>(impl_->lease->state())
         .SetCancellationCheck({});
     impl_->lease->Invalidate();
@@ -1978,7 +2045,7 @@ std::vector<std::exception_ptr> TextRunnerPool::AdvanceBatch(
   }
 
   for (auto* request : requests) {
-    request->CapturePromptSnapshot();
+    request->impl_->JoinBeforeDecode();
     request->impl_->state_reusable = false;
   }
   Metrics().decode_submission_rows.Observe(
@@ -2032,7 +2099,7 @@ std::vector<TextDecodeStep> TextRunnerPool::DecodeBatch(
   }
 
   for (auto* request : requests) {
-    request->CapturePromptSnapshot();
+    request->impl_->JoinBeforeDecode();
     request->impl_->state_reusable = false;
   }
   Metrics().decode_submission_rows.Observe(static_cast<double>(decodes.size()));

@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <gufo/ext/platform/pages.hpp>
 #include <gufo/ext/prompt_lookup.hpp>
 
 #include "loom_cache.hpp"
@@ -972,13 +973,17 @@ public:
         try {
           auto reservation = std::make_shared<cache::ResourceReservation>(
               block.pool.ReserveBacking(request.category));
-          auto data = std::make_shared<std::vector<std::byte>>(request.bytes);
-          const std::span<std::byte> bytes(*data);
+          // The capture fills every byte: skip zeroing, and fault the pages
+          // in one call instead of one at a time during the device copy.
+          const std::shared_ptr<std::byte[]> data =
+              std::make_shared_for_overwrite<std::byte[]>(request.bytes);
+          gufo::platform::PopulateWritablePages(data.get(), request.bytes, 1);
+          const std::span<std::byte> bytes(data.get(), request.bytes);
           return {bytes,
                   [reservation, data] {
                     return cache::Payload::Committed(
                         reservation->Convert(),
-                        std::shared_ptr<const void>(data, data->data()));
+                        std::shared_ptr<const void>(data, data.get()));
                   },
                   data.get()};
         } catch (const std::bad_alloc&) {
@@ -1465,6 +1470,40 @@ public:
     return steps;
   }
 
+  // Only image captures copy the row; the device ones pin it at once.
+  [[nodiscard]] bool FreezeCheckpoint(
+      ext::TextRunnerState& state) const override {
+    if (!images_)
+      return false;
+    auto& loom = Require(state);
+    std::lock_guard lock(model_->mutex());
+    auto* embed = model_->embed();
+    const std::uint64_t position =
+        loom_text_embed_row_position(embed, loom.row());
+    if (position == 0)
+      return false;
+    loom_text_embed_checkpoint_t* checkpoint = nullptr;
+    if (model_->Run(loom_text_embed_row_pin(embed, loom.row(), &checkpoint),
+                    "pin", 1) != 0)
+      return false;
+    auto& pin =
+        loom.slot->frozen.checkpoint ? loom.slot->queued : loom.slot->frozen;
+    pin.checkpoint.reset(
+        checkpoint, [model = model_](loom_text_embed_checkpoint_t* pinned) {
+          std::lock_guard guard(model->mutex());
+          loom_text_embed_checkpoint_release(model->embed(), pinned);
+        });
+    pin.position = loom.slot->position;
+    pin.deferred = loom.slot->deferred;
+    pin.row_position = position;
+    return true;
+  }
+
+  void ThawCheckpoint(ext::TextRunnerState& state) const override {
+    auto& slot = *Require(state).slot;
+    slot.frozen = std::exchange(slot.queued, {});
+  }
+
   [[nodiscard]] std::size_t CheckpointPosition(
       const ext::TextRunnerState& state) const override {
     return dynamic_cast<const LoomState&>(state).position();
@@ -1540,6 +1579,8 @@ private:
   }
 
   void ResetRowLocked(LoomState& loom) const {
+    loom.slot->frozen = {};
+    loom.slot->queued = {};
     loom_text_embed_row_end(model_->embed(), loom.row());
     model_->Run(loom_text_embed_row_reset(model_->embed(), loom.row()),
                 "reset");
