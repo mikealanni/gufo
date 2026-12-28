@@ -48,7 +48,11 @@ namespace {
 std::size_t PrefillPiece(std::size_t count, std::size_t step) {
   constexpr std::size_t kSmallestPiece = 64;
   constexpr std::size_t kStepCostTokens = 72;
-  if (count == step || count <= kSmallestPiece)
+  // Loom steps are powers of two, except that an 8192 step also comes in 512
+  // sizes above 4096.
+  constexpr std::size_t kFineStep = 8192;
+  if (count == step || count <= kSmallestPiece ||
+      (step == kFineStep && count > kFineStep / 2))
     return count;
   const std::size_t low = std::bit_floor(count);
   if (count * 4 >= low * 7 ||

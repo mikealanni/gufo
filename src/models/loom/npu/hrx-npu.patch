@@ -1167,3 +1167,156 @@ diff -ruN a/loom/src/loom/serve/service/text/control.c b/loom/src/loom/serve/ser
        has_epochs ? iree_hal_buffer_byte_length(state->epoch.buffers[4]) : 0,
        has_epochs ? iree_hal_buffer_byte_length(state->epoch.buffers[5]) : 0,
        iree_any_bit_set(state->flags, LOOM_SERVE_TEXT_STATE_FLAG_DRAFT)
+--- a/loom/src/loom/serve/service/text/abi_v1.loom
++++ b/loom/src/loom/serve/service/text/abi_v1.loom
+@@ -1,34 +1,88 @@
+ // The released text and sequence programs number their token/span pairs by
+ // increasing token capacity, then increasing span capacity within that row.
+-func.def @level(%count: i32) -> (i32) {
++func.def @level(%count: i32, %limit: i32) -> (i32) {
++  %fine_limit = scalar.constant 8192 : i32
++  %is_fine = scalar.cmpi eq, %limit, %fine_limit : i32
+   %c1 = scalar.constant 1 : i32
+   %width = scalar.constant 32 : i32
+   %last = scalar.subi %count, %c1 : i32
+   %leading = scalar.ctlzi %last : i32
+-  %level = scalar.subi %width, %leading : i32
++  %power = scalar.subi %width, %leading : i32
++  %low = scalar.constant 4097 : i32
++  %high = scalar.constant 7680 : i32
++  %above = scalar.cmpi uge, %count, %low : i32
++  %below = scalar.cmpi ule, %count, %high : i32
++  %within = scalar.andi %above, %below : i1
++  %between = scalar.andi %within, %is_fine : i1
++  %level = scf.if %between -> (i32) {
++    %over = scalar.subi %count, %low : i32
++    %nine = scalar.constant 9 : i32
++    %step = scalar.shrui %over, %nine : i32
++    %first = scalar.constant 14 : i32
++    %extra = scalar.addi %first, %step : i32
++    scf.yield %extra : i32
++  } else {
++    scf.yield %power : i32
++  }
+   func.return %level : i32
+ }
+ 
+-func.def @row_begin(%level: i32) -> (i32) {
++func.def @row_begin(%level: i32, %limit: i32) -> (i32) {
+   %c1 = scalar.constant 1 : i32
+-  %next = scalar.addi %level, %c1 : i32
+-  %product = scalar.muli %level, %next : i32
+-  %begin = scalar.shrui %product, %c1 : i32
++  %first = scalar.constant 14 : i32
++  %past = scalar.cmpi uge, %level, %first : i32
++  %fine_limit = scalar.constant 8192 : i32
++  %is_fine = scalar.cmpi eq, %limit, %fine_limit : i32
++  %is_extra = scalar.andi %past, %is_fine : i1
++  %begin = scf.if %is_extra -> (i32) {
++    %step = scalar.subi %level, %first : i32
++    %three = scalar.constant 3 : i32
++    %over = scalar.muli %step, %three : i32
++    %base = scalar.constant 105 : i32
++    %extra = scalar.addi %base, %over : i32
++    scf.yield %extra : i32
++  } else {
++    %next = scalar.addi %level, %c1 : i32
++    %product = scalar.muli %level, %next : i32
++    %half = scalar.shrui %product, %c1 : i32
++    scf.yield %half : i32
++  }
+   func.return %begin : i32
+ }
+ 
+ func.def @capacity(%level: i32, %limit: i32) -> (i32) {
+   %c1 = scalar.constant 1 : i32
+-  %power = scalar.shli %c1, %level : i32
+-  %capacity = scalar.minui %power, %limit : i32
++  %first = scalar.constant 14 : i32
++  %past = scalar.cmpi uge, %level, %first : i32
++  %fine_limit = scalar.constant 8192 : i32
++  %is_fine = scalar.cmpi eq, %limit, %fine_limit : i32
++  %is_extra = scalar.andi %past, %is_fine : i1
++  %size = scf.if %is_extra -> (i32) {
++    %step = scalar.subi %level, %first : i32
++    %width = scalar.constant 512 : i32
++    %over = scalar.muli %step, %width : i32
++    %base = scalar.constant 4608 : i32
++    %extra = scalar.addi %base, %over : i32
++    scf.yield %extra : i32
++  } else {
++    %power = scalar.shli %c1, %level : i32
++    scf.yield %power : i32
++  }
++  %capacity = scalar.minui %size, %limit : i32
+   func.return %capacity : i32
+ }
+ 
+ func.def public @catalog(%limit: i32) -> (buffer, i64) {
+-  %last = func.call @level(%limit) : (i32) -> (i32)
++  %last = func.call @level(%limit, %limit) : (i32, i32) -> (i32)
+   %c1 = scalar.constant 1 : i32
+   %levels = scalar.addi %last, %c1 : i32
+-  %count = func.call @row_begin(%levels) : (i32) -> (i32)
++  %triangle = func.call @row_begin(%levels, %limit) : (i32, i32) -> (i32)
++  %full = scalar.constant 8192 : i32
++  %fine = scalar.cmpi eq, %limit, %full : i32
++  %more = scalar.constant 21 : i32
++  %none = scalar.constant 0 : i32
++  %extras = scf.select %fine, %more, %none : i32
++  %count = scalar.addi %triangle, %extras : i32
+   %extent = index.cast %count : i32 to index
+   %count64 = scalar.extui %count : i32 to i64
+   %stride = scalar.constant 16 : i64
+@@ -44,7 +98,7 @@
+     %level = index.cast %k : index to i32
+     %tokens = func.call @capacity(%level, %limit) : (i32, i32) -> (i32)
+     %tokens64 = scalar.extui %tokens : i32 to i64
+-    %first = func.call @row_begin(%level) : (i32) -> (i32)
++    %first = func.call @row_begin(%level, %limit) : (i32, i32) -> (i32)
+     %base = index.cast %first : i32 to index
+     %columns = index.add %k, %step : index
+     scf.for %j = [%begin to %columns step %step] {
+@@ -57,13 +111,39 @@
+       view.store %spans64, %table[%ordinal, 1] : i64, view<[%extent]x2xi64>
+     }
+   }
++  %c3 = index.constant 3 : index
++  %c7 = index.constant 7 : index
++  %c0i = index.constant 0 : index
++  %extra_levels = scf.if %fine -> (index) {
++    scf.yield %c7 : index
++  } else {
++    scf.yield %c0i : index
++  }
++  scf.for %e = [%begin to %extra_levels step %step] {
++    %offset = index.cast %e : index to i32
++    %base_level = scalar.constant 14 : i32
++    %level = scalar.addi %offset, %base_level : i32
++    %tokens = func.call @capacity(%level, %limit) : (i32, i32) -> (i32)
++    %tokens64 = scalar.extui %tokens : i32 to i64
++    %first = func.call @row_begin(%level, %limit) : (i32, i32) -> (i32)
++    %base = index.cast %first : i32 to index
++    scf.for %j = [%begin to %c3 step %step] {
++      %column = index.cast %j : index to i32
++      %spans = func.call @capacity(%column, %tokens) : (i32, i32) -> (i32)
++      %spans64 = scalar.extui %spans : i32 to i64
++      %row = index.add %base, %j : index
++      %ordinal = index.assume %row [lt(%row, %extent)] : index
++      view.store %tokens64, %table[%ordinal, 0] : i64, view<[%extent]x2xi64>
++      view.store %spans64, %table[%ordinal, 1] : i64, view<[%extent]x2xi64>
++    }
++  }
+   func.return %pairs, %count64 : buffer, i64
+ }
+ 
+ func.def @packet(%limit: i32, %tokens: i32, %spans: i32) -> (i32, i32) {
+-  %k = func.call @level(%tokens) : (i32) -> (i32)
+-  %j = func.call @level(%spans) : (i32) -> (i32)
+-  %first = func.call @row_begin(%k) : (i32) -> (i32)
++  %k = func.call @level(%tokens, %limit) : (i32, i32) -> (i32)
++  %j = func.call @level(%spans, %limit) : (i32, i32) -> (i32)
++  %first = func.call @row_begin(%k, %limit) : (i32, i32) -> (i32)
+   %ordinal = scalar.addi %first, %j : i32
+   %records = func.call @capacity(%k, %limit) : (i32, i32) -> (i32)
+   func.return %ordinal, %records : i32, i32
