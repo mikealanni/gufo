@@ -1137,7 +1137,7 @@ public:
       ext::TextRunnerState& state,
       sampling::SamplerState& sampler) const override {
     auto& loom = Require(state);
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockDecode();
     PrepareLocked(loom, sampler);
     if (const auto forced = sampler.ForcedToken())
       return {.token = *forced, .piece = PieceLocked(loom, *forced)};
@@ -1152,7 +1152,7 @@ public:
   void Advance(ext::TextRunnerState& state,
                TextRunnerToken token) const override {
     auto& loom = Require(state);
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockDecode();
     if (loom.hosted && loom.snapshot) {
       AdvanceHostedLocked(loom, token);
       return;
@@ -1162,7 +1162,7 @@ public:
 
   void AdvanceBatch(
       std::span<const ext::TextRunnerAdvance> advances) const override {
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockDecode();
     auto* embed = model_->embed();
     std::vector<std::size_t> packed;
     std::vector<std::uint32_t> rows;
@@ -1234,7 +1234,7 @@ public:
                                          : ext::TextExecutionPlanKind::kSerial,
                              .physical_width = width};
     };
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockDecode();
     auto* embed = model_->embed();
     const std::uint32_t depth = model_->draft_depth();
     std::vector<std::size_t> active;

@@ -325,7 +325,7 @@ public:
       return cache::Adapter::CapturePrivatePiece(slot, id, offset, bytes,
                                                  stream);
     const auto& loom = dynamic_cast<const LoomSlot&>(slot);
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockCopy();
     try {
       const auto& all = PrivateBytesLocked(loom);
       if (offset > all.size() || bytes.size() > all.size() - offset)
@@ -362,7 +362,7 @@ public:
     if (!images_)
       throw std::logic_error("loom endpoints have no rows");
     const auto& loom = dynamic_cast<const LoomSlot&>(slot);
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockCopy();
     try {
       const std::size_t size = (end - first) * images_->row_bytes();
       if (end < first || bytes.size() < size)

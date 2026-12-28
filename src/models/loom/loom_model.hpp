@@ -28,6 +28,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -268,6 +269,24 @@ public:
   [[nodiscard]] loom_text_embed_t* embed() const { return embed_; }
   std::recursive_mutex& mutex() const { return mutex_; }
 
+  // The mutex has no queue: a save copying piece by piece would retake it
+  // ahead of a waiting decode step for seconds. Decode locks with LockDecode,
+  // and copies lock with LockCopy, which lets those waiters in first. The
+  // wait is bounded, so a copy made under a held lock cannot deadlock.
+  [[nodiscard]] std::unique_lock<std::recursive_mutex> LockDecode() const {
+    ++decode_waiting_;
+    std::unique_lock lock(mutex_);
+    --decode_waiting_;
+    return lock;
+  }
+  [[nodiscard]] std::unique_lock<std::recursive_mutex> LockCopy() const {
+    constexpr auto kYield = std::chrono::microseconds(100);
+    constexpr int kYieldLimit = 1000;
+    for (int i = 0; i < kYieldLimit && decode_waiting_.load() > 0; ++i)
+      std::this_thread::sleep_for(kYield);
+    return std::unique_lock(mutex_);
+  }
+
   // Throws on a nonzero status other than `allowed`.
   int Check(int status, const char* what, int allowed = 0) const {
     if (status != 0 && status != allowed)
@@ -351,6 +370,7 @@ private:
   std::optional<json::Value> chat_config_;
   std::vector<std::int32_t> extra_stops_;
   mutable std::recursive_mutex mutex_;
+  mutable std::atomic<int> decode_waiting_{0};
   struct Retained {
     loom_text_embed_checkpoint_t* checkpoint;
     // use_clock_ when it was captured or last restored.
