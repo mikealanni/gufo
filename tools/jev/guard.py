@@ -27,6 +27,9 @@ import uuid
 import aiohttp
 from aiohttp import web
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import lptune
+
 HEAVY = [re.compile(p) for p in (
     r"\bgufo(\s+\S+)*?\s+(bench|serve|judge|diagnose|eval|transcribe|prompt)\b",
     r"build/\S+/gufo\b",
@@ -1445,6 +1448,10 @@ class Guard:
                 return resp
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
         if request.method == "POST":
+            decided = await lptune.apply(self.judge, self.model_id, request.path, body, log)
+            if decided is not body:
+                body = decided
+                headers = {k: v for k, v in headers.items() if k.lower() != "content-length"}
             # Clients (opencode) keep asking for the model they were configured with after a switch.
             body, old_model = rewrite_model(body, self.model_id)
             if old_model:

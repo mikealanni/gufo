@@ -23,6 +23,8 @@ export const HELP = [
   "/jev autoeffort off [level]",
   "   pin the effort (default low)",
   "   levels: none (no thinking) minimal low medium high xhigh max",
+  "/jev lptune auto|on|off",
+  "   Qwen4 state edit: the judge decides, always on, or always off",
   "/jev switch <model> [context in k]",
   "   reload gufo as another model",
   "   models: flash-next 27b 35b qwen4-35b glm glm-coder flint laguna inkling raon1 nemochonk glimmer",
@@ -36,6 +38,11 @@ export const HELP = [
   "/jev help",
   "   this list",
 ].join("\n");
+
+const lptuneMode = (logDir: string): string => {
+  const file = join(logDir, "lptune-mode");
+  return exists(file) ? String(readFileSync(file, "utf8")).trim() : "auto";
+};
 
 export async function control(logDir: string, sid: string, argText: string): Promise<string> {
   mkdirSync(logDir, { recursive: true });
@@ -62,6 +69,12 @@ export async function control(logDir: string, sid: string, argText: string): Pro
       }
       if (a === "on") { rm(join(logDir, "autoeffort-off")); return "autoeffort ON: jev picks the reasoning effort per request."; }
       return exists(join(logDir, "autoeffort-off")) ? `autoeffort: OFF, pinned to ${String(readFileSync(join(logDir, "autoeffort-off"), "utf8")).trim()}` : "autoeffort: ON";
+    case "lptune": {
+      const file = join(logDir, "lptune-mode");
+      if (a === "auto") { rm(file); return "lptune AUTO: the judge turns it off for bug and review tasks."; }
+      if (a === "on" || a === "off") { writeFileSync(file, a); return `lptune always ${a.toUpperCase()} (all sessions).`; }
+      return `lptune: ${lptuneMode(logDir)}\nusage: /jev lptune auto|on|off`;
+    }
     case "feature": {
       if (!FEATURES.includes(a) || (b !== "on" && b !== "off")) return `usage: /jev feature ${FEATURES.join("|")} on|off`;
       if (b === "off") writeFileSync(join(logDir, `feature-off.${a}`), ""); else rm(join(logDir, `feature-off.${a}`));
@@ -102,7 +115,7 @@ export async function control(logDir: string, sid: string, argText: string): Pro
 async function status(logDir: string, sid: string): Promise<string> {
   const paused = exists(join(logDir, `plugin-pause.${safe(sid)}`)) || exists(join(logDir, "plugin-pause"));
   const feats = FEATURES.map((f) => `${f} ${exists(join(logDir, `feature-off.${f}`)) || process.env[`JEV_${f.toUpperCase()}`] === "off" ? "off" : "on"}`).join(", ");
-  const lines: string[] = ["jev status", "", `plugin: ${paused ? "PAUSED" : "active"}`, `features: ${feats}`];
+  const lines: string[] = ["jev status", "", `plugin: ${paused ? "PAUSED" : "active"}`, `features: ${feats}`, `lptune: ${lptuneMode(logDir)}`];
   lines.push(exists(join(logDir, "autoeffort-off")) ? `autoeffort: off, pinned to ${String(readFileSync(join(logDir, "autoeffort-off"), "utf8")).trim()}` : "autoeffort: on");
   try {
     const r = await fetch(`${GUARD_URL}/jev-guard/status`, { signal: AbortSignal.timeout(2000) });

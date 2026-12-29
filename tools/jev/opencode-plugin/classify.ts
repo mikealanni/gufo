@@ -54,9 +54,14 @@ export function containsSecret(text: string): boolean {
 
 const HEREDOC = /<<-?\s*(['"]?)([A-Za-z_]\w*)\1[^\n]*\n([\s\S]*?)\n[ \t]*\2[ \t]*(?=\n|$)/g;
 const NL_MARK = "\x01";
+const HEREDOC_CHARS = "\n;|&'\"";
+const HEREDOC_MARKS = [NL_MARK, "\x02", "\x03", "\x04", "\x05", "\x06"];
 
 function protectHeredocs(command: string): string {
-  return command.replace(HEREDOC, (m) => m.split("\n").join(NL_MARK));
+  return command.replace(HEREDOC, (m) => {
+    const cut = m.indexOf("\n");
+    return m.slice(0, cut) + [...m.slice(cut)].map((c) => HEREDOC_MARKS[HEREDOC_CHARS.indexOf(c)] ?? c).join("");
+  });
 }
 
 export function segments(commandIn: string): string[] {
@@ -85,7 +90,7 @@ export function segments(commandIn: string): string[] {
     cur += ch;
   }
   out.push(cur);
-  return out.map((s) => s.trim()).filter((s) => s.length > 0).map((s) => s.split(NL_MARK).join("\n"));
+  return out.map((s) => s.trim()).filter((s) => s.length > 0).map((s) => HEREDOC_MARKS.reduce((t, mark, i) => t.split(mark).join(HEREDOC_CHARS[i]), s));
 }
 
 export function firstWord(segment: string): string {

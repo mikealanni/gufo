@@ -9,7 +9,7 @@ SAFE="$(printf '%s' "$SID" | tr -c 'A-Za-z0-9._-' '_')"
 ALL="$DIR/plugin-pause"
 ONE="$DIR/plugin-pause.$SAFE"
 ARG="${1:-}"; SCOPE="${2:-}"
-[ "$ARG" = "pause" ] || [ "$ARG" = "resume" ] || [ "$ARG" = "status" ] || [ "$ARG" = "autoeffort" ] || [ "$ARG" = "feature" ] || [ "$ARG" = "goal" ] || [ "$ARG" = "switch" ] || { set -- $ARG; ARG="${1:-}"; SCOPE="${2:-}"; }
+[ "$ARG" = "pause" ] || [ "$ARG" = "resume" ] || [ "$ARG" = "status" ] || [ "$ARG" = "autoeffort" ] || [ "$ARG" = "feature" ] || [ "$ARG" = "goal" ] || [ "$ARG" = "switch" ] || [ "$ARG" = "lptune" ] || { set -- $ARG; ARG="${1:-}"; SCOPE="${2:-}"; }
 case "$ARG" in
   pause)
     mkdir -p "$DIR"
@@ -37,6 +37,13 @@ case "$ARG" in
       on) rm -f "$EF"; echo "autoeffort ON: jev picks the reasoning effort per request." ;;
       *) [ -e "$EF" ] && echo "autoeffort: OFF, pinned to $(cat "$EF")" || echo "autoeffort: ON (default)"
          echo "usage: /jev autoeffort on | off [none|minimal|low|medium|high|xhigh|max]" ;;
+    esac ;;
+  lptune)
+    MF="$DIR/lptune-mode"
+    case "$SCOPE" in
+      auto) rm -f "$MF"; echo "lptune AUTO: the judge turns it off for bug and review tasks." ;;
+      on|off) mkdir -p "$DIR"; printf '%s' "$SCOPE" > "$MF"; echo "lptune always ${SCOPE^^} (all sessions)." ;;
+      *) echo "lptune: $(cat "$MF" 2>/dev/null || echo auto)"; echo "usage: /jev lptune auto|on|off" ;;
     esac ;;
   status)
     [ -n "$SID" ] && { [ -e "$ONE" ] && echo "this session ($SID): PAUSED" || echo "this session ($SID): active"; }
@@ -70,6 +77,7 @@ jev control (type jev <option>)
   pause [all]                 pause jev for this session, or all sessions
   resume [all]                resume jev
   autoeffort on|off [level]   let jev pick reasoning effort, or pin it (none = no thinking|minimal|low|medium|high|xhigh|max)
+  lptune auto|on|off          Qwen4 state edit: judge decides, always on, or always off
   switch <model>              reload gufo as another model (flash-next 27b 35b qwen4-35b glm glm-coder flint laguna inkling raon1 nemochonk glimmer)
   goal [text]                 keep the agent working until the task is done (no text = current task)
   goal off                    cancel the goal

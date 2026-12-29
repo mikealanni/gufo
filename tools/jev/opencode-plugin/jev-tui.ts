@@ -16,7 +16,7 @@ export default Plugin.define({
       priority: 10,
       commands: [{
         id: "jev.control",
-        title: "jev: status | pause | resume | autoeffort | feature | help",
+        title: "jev: status | pause | resume | autoeffort | lptune | feature | help",
         group: "jev",
         palette: true,
         slash: { name: "jev", arguments: true },
