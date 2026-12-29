@@ -2368,10 +2368,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_read(
   EMBED_RETURN(embed, status);
 }
 
-LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_create(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_info_t* info,
-    const uint8_t* image, size_t size,
-    loom_text_embed_checkpoint_t** out_checkpoint) {
+    size_t size, loom_text_embed_checkpoint_t** out_checkpoint) {
   *out_checkpoint = NULL;
   loom_serve_text_state_t* state = loom_text_embed_state(embed);
   if (!state->memory.buffers[1]) {
@@ -2489,10 +2488,6 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
     }
   }
   iree_allocator_free(state->host_allocator, commitments);
-  if (iree_status_is_ok(status) && admitted) {
-    status =
-        loom_text_embed_image_transfer(state, &plan, (uint8_t*)image, true);
-  }
   if (plan.device)
     loom_text_embed_image_plan_free(state, &plan);
   if (!iree_status_is_ok(status) || !admitted) {
@@ -2511,6 +2506,49 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_import(
       .token = info->token};
   *out_checkpoint = (loom_text_embed_checkpoint_t*)checkpoint;
   return 0;
+}
+
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_write(
+    loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* handle,
+    size_t offset, const uint8_t* bytes, size_t length) {
+  const loom_serve_text_checkpoint_t* checkpoint =
+      (const loom_serve_text_checkpoint_t*)handle;
+  loom_serve_text_state_t* state = loom_text_embed_state(embed);
+  loom_serve_text_state_checkpoint_t* endpoint = checkpoint->state;
+  if (endpoint->snapshot || endpoint->recurrent_slot == UINT32_MAX) {
+    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                                         "checkpoint is not resident"));
+  }
+  loom_text_embed_image_layout_t layout;
+  loom_text_embed_image_layout(embed, &layout);
+  const uint64_t fixed = layout.fixed_bytes, page = layout.page_bytes;
+  const uint64_t size = fixed + endpoint->block_count * page;
+  if (offset > size || length > size - offset) {
+    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                         "checkpoint image write past %" PRIu64
+                                         " bytes",
+                                         size));
+  }
+  if (!length)
+    return 0;
+  // Planned over the window's own pages only: a plan of the whole image for
+  // every piece made a long restore quadratic.
+  const uint32_t first =
+      offset > fixed ? (uint32_t)((offset - fixed) / page) : 0;
+  const uint32_t last =
+      offset + length > fixed
+          ? (uint32_t)iree_host_size_ceil_div(offset + length - fixed, page)
+          : 0;
+  loom_text_embed_image_plan_t plan;
+  iree_status_t status = loom_text_embed_image_plan(
+      state, (iree_host_size_t)(endpoint - state->checkpoints.values),
+      endpoint->recurrent_slot, last - first, endpoint->blocks + first, &plan);
+  if (!iree_status_is_ok(status))
+    EMBED_RETURN(embed, status);
+  loom_text_embed_image_plan_clip(&plan, offset - first * page, length);
+  status = loom_text_embed_image_transfer(state, &plan, (uint8_t*)bytes, true);
+  loom_text_embed_image_plan_free(state, &plan);
+  EMBED_RETURN(embed, status);
 }
 
 LOOM_TEXT_EMBED_EXPORT size_t loom_text_embed_request_media(

@@ -475,10 +475,14 @@ int loom_text_embed_checkpoint_read(loom_text_embed_t*,
                                     loom_text_embed_checkpoint_info_t*) {
   return 1;
 }
-int loom_text_embed_checkpoint_import(loom_text_embed_t*,
+int loom_text_embed_checkpoint_create(loom_text_embed_t*,
                                       const loom_text_embed_checkpoint_info_t*,
-                                      const uint8_t*, size_t,
-                                      loom_text_embed_checkpoint_t**) {
+                                      size_t, loom_text_embed_checkpoint_t**) {
+  return 1;
+}
+int loom_text_embed_checkpoint_write(loom_text_embed_t*,
+                                     const loom_text_embed_checkpoint_t*,
+                                     size_t, const uint8_t*, size_t) {
   return 1;
 }
 }  // extern "C"

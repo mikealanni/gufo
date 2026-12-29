@@ -234,12 +234,16 @@ int loom_text_embed_checkpoint_read(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,
     size_t offset, uint8_t* out, size_t length,
     loom_text_embed_checkpoint_info_t* out_info);
-// Creates a resident checkpoint from an image (fresh pages, committed backing,
-// contents uploaded). Returns 1 when checkpoint or page capacity is short.
-int loom_text_embed_checkpoint_import(
+// Creates a resident checkpoint for an image of |size| bytes (fresh pages,
+// committed backing, contents undefined until written). Returns 1 when
+// checkpoint or page capacity is short.
+int loom_text_embed_checkpoint_create(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_info_t* info,
-    const uint8_t* image, size_t size,
-    loom_text_embed_checkpoint_t** out_checkpoint);
+    size_t size, loom_text_embed_checkpoint_t** out_checkpoint);
+// Writes [offset, offset + length) of a resident checkpoint's image.
+int loom_text_embed_checkpoint_write(
+    loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,
+    size_t offset, const uint8_t* bytes, size_t length);
 
 //===----------------------------------------------------------------------===//
 // ABI 2: logits readback (opt-in; ABI 1 callers are unchanged).
