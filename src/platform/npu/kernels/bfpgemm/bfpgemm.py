@@ -31,7 +31,9 @@ Instruction streams of several jobs concatenate into one dispatch; the cores
 restart at every barrier.
 bfpgemm_rows streams one band at a time into a shared row-major buffer.
 It requires complete output groups. c_col supplies the row stride in words.
-Usage: bfpgemm.py <out dir>: writes the three programs and their
+bfpgemm_rows_6656x32768 reuses the first 80 K tiles on chip across the
+32 output groups of that shape.
+Usage: bfpgemm.py <out dir>: writes the programs and their
 dispatch libraries, the files gufo::npu::BfpGemm::Open loads
 (src/platform/npu/bfp_gemm.hpp). Needs an mlir-aie (IRON) Python with Peano.
 """
@@ -43,7 +45,7 @@ import aie.iron.kernels as kernels
 import numpy as np
 from aie.dialects.aiex import v8bfp16ebs8
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import (Buffer, DispatchTime, ExternalFunction, In, InOut, Kernel, ObjectFifo, Program, Runtime,
+from aie.iron import (Buffer, DispatchTime, ExternalFunction, In, InOut, ObjectFifo, Program, Runtime,
                       TaskGroup, Worker, WorkerRuntimeBarrier)
 from aie.iron.controlflow import range_
 from aie.iron.device import Tile, from_name
@@ -186,15 +188,208 @@ def design(M_T, row_major=False):
     return bfpgemm
 
 
+def resident_rows():
+    """One 512-row band with 6,656 inputs and 32,768 outputs.
+
+    Consecutive memtiles hold one core row's activations. Each keeps 40
+    9-KiB tiles, two more tiles for streaming, and 128 KiB for results.
+    The even shim sends the first 80 tiles once. The odd shim streams
+    the remaining 24 for each of 32 groups. Only buffer offsets vary.
+    """
+    from aie.dialects.aie import AIETileType, DMAChannelDir
+    from aie.iron import Acquire, Bd, DmaChannel, Flow, Lock, Release, TileDma
+
+    groups, steps, kept = 32, 104, 80
+    half_words = kept // 2 * B_TILE_WORDS
+    tail_words = 2 * B_TILE_WORDS
+    c_address = 384 * 1024
+    assert 4 * (half_words + tail_words) <= c_address
+
+    @iron.jit(aiecc_flags=["--dynamic-objFifos"])
+    def project(
+        A: In,
+        W: In,
+        C: InOut,
+        *,
+        a_base: DispatchTime[np.int32],
+        b_base: DispatchTime[np.int32],
+        c_base: DispatchTime[np.int32],
+    ):
+        a_l1_ty = np.ndarray[(64, K_T // 8), np.dtype[v8bfp16ebs8]]
+        b_ty = np.ndarray[(K_T, N_T // 8), np.dtype[v8bfp16ebs8]]
+        c_l1_ty = np.ndarray[(64, N_T), np.dtype[bfloat16]]
+        c_l2_ty = np.ndarray[(512, N_T), np.dtype[bfloat16]]
+        zero = kernels.zero((64, N_T), bfloat16)
+        matmul = ExternalFunction(
+            "matmul_vectorized_different_datatypes",
+            source_file=os.path.join(HERE, "bfpgemm_rows64.cc"),
+            arg_types=[a_l1_ty, b_ty, c_l1_ty],
+            object_file_name="bfpgemm_rows64.o",
+        )
+
+        def tile(col, row):
+            kind = [AIETileType.ShimNOCTile, AIETileType.MemTile, AIETileType.CoreTile][min(row, 2)]
+            return Tile(col=col, row=row, tile_type=kind)
+
+        flows = []
+        channels = {}
+
+        def flow(src, dst):
+            f = Flow(src, dst)
+            flows.append(f)
+            return f
+
+        def channel(t, route, incoming, bds):
+            direction = DMAChannelDir.S2MM if incoming else DMAChannelDir.MM2S
+            channels.setdefault(t, []).append(DmaChannel(direction=direction, channel=route.endpoint(t), bds=bds))
+
+        def bd(buf, acquire, release, count=1, tap=None):
+            return Bd(buffer=buf, tap=tap, acquires=[Acquire(acquire, count)], releases=[Release(release, count)])
+
+        def pair(t, n=1):
+            return Lock(tile=t, init=n), Lock(tile=t, init=0)
+
+        shim = [tile(c, 0) for c in range(8)]
+        mem = [tile(c, 1) for c in range(8)]
+        core = [[tile(c, 2 + r) for c in range(8)] for r in range(4)]
+        tails_in = []
+        af, ao, bf, co = [], [], [], []
+        for r in range(4):
+            t = mem[2 * r]
+            af.append(flow(shim[2 * r], t))
+            ao.append(flow(t, core[r]))
+            # Each prefix buffer gets 32 read credits per fill. The tail
+            # buffers alternate, with a single read per fill.
+            fill, read, tails = [], [], []
+            for h in range(2):
+                x = Buffer(type=np.ndarray[(half_words,), np.dtype[np.int32]], tile=mem[2 * r + h], address=0)
+                p, q = pair(t, groups)
+                fill.append(bd(x, p, q, groups))
+                read.append(bd(x, q, p))
+            for h in range(2):
+                x = Buffer(
+                    type=np.ndarray[(tail_words,), np.dtype[np.int32]], tile=mem[2 * r + h], address=half_words * 4
+                )
+                p, q = pair(t)
+                tails.append((bd(x, p, q), bd(x, q, p)))
+            for _ in range((steps - kept) // 4):
+                read.extend(back for _, back in tails)
+            channel(t, af[r], True, fill)
+            channel(t, ao[r], False, read)
+            ff = flow(shim[2 * r + 1], t)
+            tails_in.append(ff)
+            channel(t, ff, True, [v[0] for v in tails])
+        for c in range(8):
+            bf.append(flow(shim[c], [core[r][c] for r in range(4)]))
+            co.append(flow(mem[c], shim[c]))
+
+        def body(a0, a1, b0, b1, c0, c1, ap, aq, bp, bq, cp, cq, bar, zero, mm):
+            bar.wait_for_value(1)
+            bar.release_with_value(1)
+
+            # Start draining the first 64 rows while the last multiply
+            # finishes the other half. Reuse each half only after its DMA.
+            def step(b, first=False, last=False):
+                bq.acquire()
+                for a, c in ((a0, c0), (a1, c1)):
+                    if first:
+                        cp.acquire()
+                        zero(c)
+                    aq.acquire()
+                    mm(a, b, c)
+                    ap.release()
+                    if last:
+                        cq.release()
+                bp.release()
+
+            for _ in range_(groups):
+                step(b0, first=True)
+                step(b1)
+                for _ in range_(steps // 2 - 2):
+                    step(b0)
+                    step(b1)
+                step(b0)
+                step(b1, last=True)
+
+        workers = []
+        bars = []
+        for i in range(8):
+            m = mem[i]
+            cb = Buffer(type=c_l2_ty, tile=m, address=c_address)
+            reads = []
+            for r in range(4):
+                t = core[r][i]
+                cf = flow(t, m)
+                ready, filled = pair(m)
+                # Convert the four core results from 8x8 blocks to row order.
+                channel(m, cf, True, [bd(cb, ready, filled, tap=tap(65536, r * 16384, [16384], [1]))])
+                reads.append(bd(cb, filled, ready, tap=tap(65536, r * 16384, [16, 8, 16, 8], [1024, 8, 64, 1])))
+                # Leave 2560 bytes for the stack. The two 16 KiB C halves
+                # sit between the two pairs of A (4608 B) and B (9216 B).
+                a = [Buffer(type=a_l1_ty, tile=t, address=j) for j in (11776, 58368)]
+                b = [Buffer(type=b_ty, tile=t, address=j) for j in (2560, 49152)]
+                c = [Buffer(type=c_l1_ty, tile=t, address=j) for j in (16384, 32768)]
+                ap, aq = pair(t, 2)
+                bp, bq = pair(t, 2)
+                cp, cq = pair(t, 2)
+                channel(t, ao[r], True, [bd(v, ap, aq) for v in a])
+                channel(t, bf[i], True, [bd(v, bp, bq) for v in b])
+                channel(t, cf, False, [bd(v, cq, cp) for v in c])
+                bar = WorkerRuntimeBarrier()
+                bars.append(bar)
+                workers.append(
+                    Worker(body, [*a, *b, *c, ap, aq, bp, bq, cp, cq, bar, zero, matmul], tile=t, stack_size=0xA00)
+                )
+            channel(m, co[i], False, reads)
+        a_ty = np.ndarray[(A_WORDS,), np.dtype[np.int32]]
+        w_ty = np.ndarray[(W_WORDS,), np.dtype[np.int32]]
+        c_ty = np.ndarray[(C_WORDS,), np.dtype[np.int32]]
+
+        def sequence(A, W, C, a_base, b_base, c_base):
+            for bar in bars:
+                bar.set(1)
+            tg = TaskGroup()
+            for r in range(ROWS):
+                start = a_base + steps * B_TILE_WORDS * r
+                af[r].fill(
+                    A, tap=tap(A_WORDS, start, [1, 2, half_words // 256, 256], [0, half_words, 256, 1]), group=tg
+                )
+                rest = (steps - kept) // 2 * B_TILE_WORDS
+                tails_in[r].fill(
+                    A,
+                    tap=tap(A_WORDS, start + 2 * half_words, [groups, 2, rest // 256, 256], [0, rest, 256, 1]),
+                    group=tg,
+                )
+            for c in range(COLS):
+                start = b_base + groups * steps * B_TILE_WORDS * c
+                bf[c].fill(W, tap=tap(W_WORDS, start, [1, groups * steps, 9, 256], [0, B_TILE_WORDS, 256, 1]), group=tg)
+            for c in range(COLS):
+                co[c].drain(
+                    C, tap=tap(C_WORDS, c_base + c * 64, [1, groups, 512, 64], [0, 512, 16384, 1]), wait=True, group=tg
+                )
+            tg.finish()
+
+        rt = Runtime(sequence, [a_ty, w_ty, c_ty, a_base, b_base, c_base])
+        for route in flows:
+            rt.add_flow(route)
+        for t, chs in channels.items():
+            rt.add_tile_dma(TileDma(tile=t, channels=chs))
+        return Program(from_name("npu2", n_cols=None), rt, workers=workers).resolve_program()
+
+    return project
+
+
 if __name__ == "__main__":
     import shutil
+
     out = sys.argv[1]
     os.makedirs(out, exist_ok=True)
     iron.set_current_device(from_name("npu2", n_cols=None))
-    for name, m_t in (("bfpgemm", 128), ("bfpgemm_s", 32), ("bfpgemm_rows", 128)):
+    for name, m_t in (("bfpgemm", 128), ("bfpgemm_s", 32), ("bfpgemm_rows", 128), ("bfpgemm_rows_6656x32768", 64)):
         if len(sys.argv) > 2 and name != sys.argv[2]:
             continue
-        p = design(m_t, row_major=name == "bfpgemm_rows").specialize()
+        jit = resident_rows() if name == "bfpgemm_rows_6656x32768" else design(m_t, row_major=name == "bfpgemm_rows")
+        p = jit.specialize()
         p.compile(xclbin_path=os.path.join(out, name + ".xclbin"))
         lib = p.get_dispatch_lib_path()
         shutil.copyfile(lib, os.path.join(out, name + "_dispatch" + os.path.splitext(lib)[1]))

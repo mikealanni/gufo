@@ -41,6 +41,8 @@ constexpr int kGroup = 1024, kKc = 512, kKb = 64;
 constexpr int kBands[2] = {512, 128};
 // Runs whose calls all have at most this many rows use bfpgemm_s.
 constexpr int kSmallRows = 128;
+constexpr int kResidentN = 32768, kResidentK = 6656;
+constexpr char kResidentName[] = "bfpgemm_rows_6656x32768";
 constexpr int kMaxRepeat = 64, kMaxWrap = 1023;  // shim BD limits
 constexpr std::size_t kTileWords = 2304;
 constexpr std::size_t kABytes = std::size_t(64) << 20, kCBytes = std::size_t(64)
@@ -149,6 +151,7 @@ struct BfpGemm::Impl {
     int band{};           // rows per band
     std::size_t strip{};  // words of one core row's 512-wide K chunk of A
     bool loaded{};
+    bool resident_rows{};
   };
   Mode modes[2];
   void LoadMode(Device& device, const std::filesystem::path& dir,
@@ -157,7 +160,7 @@ struct BfpGemm::Impl {
     md.program = Program::Load(device, dir / (name + ".xclbin"));
     md.generate = DispatchLibrary::Open(
         dir / (name + "_dispatch" + std::string(platform::ModuleFileSuffix())),
-        kScalars);
+        md.resident_rows ? 3 : kScalars);
     md.band = kBands[i];
     md.strip = std::size_t(kBands[i] / 4) * kKc / 8 * 9 / 4;
     md.loaded = true;
@@ -523,8 +526,12 @@ struct BfpGemm::Impl {
   std::vector<std::uint32_t> Generate(const Mode& md,
                                       const std::int32_t* s) const {
     try {
-      const auto w =
-          md.generate.Generate(std::span<const std::int32_t>(s, kScalars));
+      // The resident program fixes the shape and only takes A, B and C
+      // offsets. Keep the same checked template and patching path.
+      const std::int32_t offsets[] = {s[kVar[0]], s[kVar[1]], s[kVar[2]]};
+      const auto w = md.generate.Generate(
+          md.resident_rows ? std::span<const std::int32_t>(offsets)
+                           : std::span<const std::int32_t>(s, kScalars));
       if (w.size() > 4)
         return {w.begin(), w.end()};
     } catch (const Error&) {
@@ -791,6 +798,8 @@ struct BfpGemm::Impl {
     const Matrix& m = resolved[0];
     const int bands = 1 + (calls[0].rows - 1) / md.band;
     const int kc = m.kp / kKc, kb = m.kp / kKb;
+    if (md.resident_rows && (m.n != kResidentN || m.k != kResidentK))
+      throw Error("BfpGemm: matrix does not match the resident program");
     if (m.n % kGroup || kb > kMaxWrap || calls[0].output_offset % 4096 ||
         calls[0].output_offset + std::size_t(bands) * md.band * m.n * 2 >
             row_output.size())
@@ -1000,15 +1009,22 @@ BfpGemm BfpGemm::Open(Device& device, const std::filesystem::path& dir,
 }
 
 BfpGemm BfpGemm::OpenRows(Device& device, const std::filesystem::path& dir,
-                          std::size_t arena_bytes,
-                          std::span<std::byte> output) {
+                          std::size_t arena_bytes, std::span<std::byte> output,
+                          int n, int k) {
   if (arena_bytes > kMaxArenaBytes || output.size() > (std::size_t(1) << 30))
     throw Error("BfpGemm: buffer exceeds the design limit");
   BfpGemm g;
   g.impl_ = std::make_unique<Impl>();
   auto& m = *g.impl_;
-  m.LoadMode(device, dir, "bfpgemm_rows", 0);
   auto& md = m.modes[0];
+  const std::string resident = kResidentName;
+  md.resident_rows =
+      n == kResidentN && k == kResidentK &&
+      std::filesystem::is_regular_file(dir / (resident + ".xclbin")) &&
+      std::filesystem::is_regular_file(
+          dir /
+          (resident + "_dispatch" + std::string(platform::ModuleFileSuffix())));
+  m.LoadMode(device, dir, md.resident_rows ? resident : "bfpgemm_rows", 0);
   m.row_output = md.program.Import(output, kArgC);
   m.arena = md.program.Allocate(arena_bytes, kArgW);
   for (int i = 0; i < 2; ++i) {

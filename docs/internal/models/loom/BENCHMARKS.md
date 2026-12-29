@@ -235,3 +235,62 @@ at 29.5 tok/s. The aligned controls show no clear speed change.
 On 8,192 tokens, the new package spent 7.421 s executing NPU jobs across
 two 4,096-token chunks. The entire request would have to fit in 6.827 s
 for 1,200 tok/s and 6.302 s for 1,300 tok/s.
+
+## Glimmer NPU input reuse, 2026-12-29
+
+On Linux gfx1151 with XDNA 2, the 6,656-input, 32,768-output
+projection keeps 80 of 104 input tiles on chip. The local control already
+kept 72. Each 512-row band now reads 848 input tiles per core row
+instead of 1,096, including the initial fill and the remaining tiles for
+32 output groups. The total falls from 38.53 to 29.81 MiB per band.
+
+For a 1,024-row layer 1 product, the median of 11 warm runs took 14.21 ms
+with the generic design. The 72-tile control took 13.92 and 13.93 ms
+on either side of the 80-tile runs at 13.67 and 13.71 ms. A cold CMake
+build of the new program took 27.66 s during other work. Running the
+generator again with the same IRON cache took 2.03 s.
+
+The release server used Muse Glimmer 1.5 30B UD-Q4_K_XL, a 65,536-token
+context, one slot, two banks, 16,384 gate and up columns on the NPU,
+39 int4 down projections and DFlash2 depth 15. Each process received a
+155-token warmup and these greedy prompts in order with zero cached
+tokens. The 2,048-token prompt generated 128 tokens and the rest generated
+32. Client time ends at first streamed text. Server rate comes from the
+last prefill progress event. The candidate ran first.
+
+| Tokens | Client 72 (tok/s) | Client 80 (tok/s) | Server 72 (tok/s) | Server 80 (tok/s) |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 1,059.8 | 1,075.3 | 1,164.1 | 1,182.8 |
+| 8,192 | 1,046.5 | 1,062.0 | 1,070.4 | 1,086.0 |
+| 7,680 | 1,044.1 | 1,050.8 | 1,071.5 | 1,078.5 |
+| 8,526 | 990.1 | 998.4 | 1,023.5 | 1,032.3 |
+| 4,354 | 985.3 | 999.2 | 1,027.3 | 1,042.4 |
+
+At 8,192 tokens the client took 7.828 and 7.714 s. NPU jobs occupied
+7.308 and 7.178 s across two 4,096-token chunks. Even with all other
+work hidden, those jobs alone exceed the 6.827 s budget for 1,200 tok/s.
+
+A repeat put 4,096 tokens first. Client rates for the 72- and 80-tile
+designs were 1,097.1 and 1,101.0 there, 976.4 and 990.4 at 2,048,
+1,043.5 and 1,048.6 at 8,192, and 1,039.1 and 1,038.0 at 7,680.
+Other design builds overlapped parts of this repeat. The smaller changes
+are inconclusive. In particular, the faster first request ran at about
+130 W before the system settled near 120 W.
+
+The 64-row kernel of the 80-tile program was then scheduled by hand. At
+the same power setting an isolated 1,024-row product fell from about 19 to
+16.2 ms. Served on the five prompts above against the previous 72-tile
+package, runs split into two power patterns, with the first prompt near
+87 or 125 W. Client tok/s are compared within a pattern. The 87 W group
+has one previous and two new runs, the 125 W group one and two.
+
+| Tokens | 87 W previous | 87 W new | 125 W previous | 125 W new |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 891.7 | 915.8, 917.9 | 1,059.2 | 1,080.7, 1,076.4 |
+| 4,354 | 990.3 | 1,028.5, 1,028.8 | 985.4 | 1,021.0, 1,016.1 |
+| 7,680 | 1,048.7 | 1,060.4, 1,061.0 | 1,043.0 | 1,060.3, 1,059.3 |
+| 8,192 | 1,101.2 | 1,114.1, 1,111.5 | 1,045.3 | 1,083.5, 1,076.5 |
+| 8,526 | 994.7 | 1,021.6, 1,021.5 | 988.5 | 1,017.0, 1,016.1 |
+
+Greedy text and draft counts matched. Next-token log probabilities
+matched on the eight extra excerpts.

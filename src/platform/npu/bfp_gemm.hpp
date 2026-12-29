@@ -64,9 +64,11 @@ public:
   /// Run takes one bf16 input call with null y and epilogue. The row-major
   /// bf16 destination must cover rows rounded up to 512, in whole pages,
   /// and outlive this instance. The caller owns cache maintenance and must
-  /// finish reading the output before starting the next Run.
+  /// finish reading the output before starting the next Run. Supply n and k
+  /// for a fixed-shape instance so it can reuse input tiles on the device.
   static BfpGemm OpenRows(Device& device, const std::filesystem::path& dir,
-                          std::size_t arena_bytes, std::span<std::byte> output);
+                          std::size_t arena_bytes, std::span<std::byte> output,
+                          int n = 0, int k = 0);
 
   /// Lets OpenRows calls read rows the caller staged in `memory`.
   void ImportRows(std::span<std::byte> memory);

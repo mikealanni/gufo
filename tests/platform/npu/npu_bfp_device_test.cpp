@@ -1,7 +1,7 @@
 // On-device check of gufo::npu::BfpGemm: bf16 x bfp16 products against a
 // double reference over shapes that pad rows, inputs and outputs, then the
 // timing of prefill-sized products. Skips (77) without an NPU.
-// Usage: npu_bfp_device_test <bfpgemm dir>
+// Usage: npu_bfp_device_test <bfpgemm dir> [resident]
 
 #include <emmintrin.h>
 
@@ -35,6 +35,76 @@ double RelativeError(const std::vector<float>& y,
   return std::sqrt(num / std::max(den, 1e-30));
 }
 
+// Use the large shape only for the explicit resident device check.
+template<bool resident>
+int CheckRows(npu::Device& device, const char* dir) {
+  constexpr int n = resident ? 32768 : 2048;
+  constexpr int k = resident ? 6656 : 512;
+  std::mt19937 rng(7);
+  // A signed gather is exactly representable through BFP16 and every
+  // intermediate bf16 rounding. Vary the row and column independently to
+  // catch swapped groups, stale input bands and a wrong output pitch.
+  constexpr int capacity = 1536;
+  constexpr std::size_t bytes = std::size_t(capacity) * n * 2;
+
+  std::vector<std::byte> storage(bytes + 4096);
+  void* ptr = storage.data();
+  std::size_t space = storage.size();
+  auto* memory = static_cast<std::byte*>(std::align(4096, bytes, ptr, space));
+  const auto invalidate = [&] {
+    for (std::size_t i = 0; i < bytes; i += 64)
+      _mm_clflush(memory + i);
+    _mm_mfence();
+  };
+  invalidate();
+  auto direct = npu::BfpGemm::OpenRows(device, dir, (resident ? 256 : 8) << 20,
+                                       {memory, bytes}, n, k);
+  const auto id = [&] {
+    std::vector<float> weights(n * k);
+    for (int col = 0; col < n; ++col)
+      weights[col * k + (col * 17 + col / k) % k] = col % 2 ? -1.f : 1.f;
+    return direct.Upload(n, k, weights);
+  }();
+  std::size_t bad = 0;
+  for (int rows : {capacity, 1, 33, 513, 1025, 512}) {
+    std::vector<std::uint16_t> input(rows * k);
+    for (auto& v : input)
+      v = std::uint16_t(0x3f80 + 2 * (rng() % 64));
+    direct.Run({id, nullptr, rows, nullptr, input.data()});
+    invalidate();
+    for (int r = 0; r < rows; ++r)
+      for (int col = 0; col < n; ++col) {
+        const auto x = input[r * k + (col * 17 + col / k) % k];
+        std::uint16_t y;
+        std::memcpy(&y, memory + (r * n + col) * 2, sizeof y);
+        bad += y != (x ^ ((col % 2) << 15));
+      }
+  }
+  std::printf("row-major bf16: %zu mismatches\n", bad);
+  int failures = bad != 0;
+  if constexpr (resident) {
+    const int other =
+        direct.UploadBf16(1024, 512, std::vector<std::uint16_t>(1024 * 512));
+    std::vector<std::uint16_t> input(512);
+    try {
+      direct.Run({other, nullptr, 1, nullptr, input.data()});
+      std::printf("resident program accepted another matrix shape\n");
+      ++failures;
+    } catch (const npu::Error& e) {
+      if (std::string(e.what()).find("resident program") == std::string::npos)
+        throw;
+    }
+  }
+  std::vector<std::uint16_t> x((capacity + 1) * k);
+  try {
+    direct.Run({id, nullptr, capacity + 1, nullptr, x.data()});
+    std::printf("oversized row output accepted\n");
+    ++failures;
+  } catch (const npu::Error&) {
+  }
+  return failures;
+}
+
 }  // namespace
 
 int Run(int argc, char** argv) {
@@ -53,6 +123,8 @@ int Run(int argc, char** argv) {
     std::printf("SKIP: %s\n", e.what());
     return 77;
   }
+  if (argc == 3 && std::string(argv[2]) == "resident")
+    return CheckRows<true>(device, argv[1]) ? 1 : 0;
   auto gemm = npu::BfpGemm::Open(device, argv[1], std::size_t(512) << 20);
   if (argc == 6 && std::string(argv[2]) == "bench") {
     // bench n k rows: the time of one product shape, nothing else.
@@ -397,53 +469,7 @@ int Run(int argc, char** argv) {
     check("same products after FreeArena",
           product(target, id, n) == y && product(target, id2, n2) == y2);
   }
-  // A signed gather is exactly representable through BFP16 and every
-  // intermediate bf16 rounding. Vary the row and column independently to
-  // catch swapped groups, stale input bands and a wrong output pitch.
-  {
-    constexpr int n = 2048, k = 512, capacity = 1536;
-    constexpr std::size_t bytes = std::size_t(capacity) * n * 2;
-    std::vector<std::byte> storage(bytes + 4096);
-    void* ptr = storage.data();
-    std::size_t space = storage.size();
-    auto* memory = static_cast<std::byte*>(std::align(4096, bytes, ptr, space));
-    const auto invalidate = [&] {
-      for (std::size_t i = 0; i < bytes; i += 64)
-        _mm_clflush(memory + i);
-      _mm_mfence();
-    };
-    invalidate();
-    auto direct =
-        npu::BfpGemm::OpenRows(device, argv[1], 8 << 20, {memory, bytes});
-    std::vector<float> weights(n * k);
-    for (int col = 0; col < n; ++col)
-      weights[col * k + (col * 17 + col / k) % k] = col % 2 ? -1.f : 1.f;
-    const int id = direct.Upload(n, k, weights);
-    std::size_t bad = 0;
-    for (int rows : {capacity, 1, 33, 513, 1025, 512}) {
-      std::vector<std::uint16_t> input(rows * k);
-      for (auto& v : input)
-        v = std::uint16_t(0x3f80 + 2 * (rng() % 64));
-      direct.Run({id, nullptr, rows, nullptr, input.data()});
-      invalidate();
-      for (int r = 0; r < rows; ++r)
-        for (int col = 0; col < n; ++col) {
-          const auto x = input[r * k + (col * 17 + col / k) % k];
-          std::uint16_t y;
-          std::memcpy(&y, memory + (r * n + col) * 2, sizeof y);
-          bad += y != (x ^ ((col % 2) << 15));
-        }
-    }
-    std::printf("row-major bf16: %zu mismatches\n", bad);
-    failures += bad != 0;
-    std::vector<std::uint16_t> x((capacity + 1) * k);
-    try {
-      direct.Run({id, nullptr, capacity + 1, nullptr, x.data()});
-      std::printf("oversized row output accepted\n");
-      ++failures;
-    } catch (const npu::Error&) {
-    }
-  }
+  failures += CheckRows<false>(device, argv[1]);
   std::printf("%s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }

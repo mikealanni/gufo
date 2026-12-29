@@ -128,8 +128,14 @@ void matmul_vectorized_different_datatypes(bfp16ebs8 *__restrict pA_in,
           }
           acc0.mac(A0, aie::op_transpose(B0));
           acc1.mac(A0, aie::op_transpose(B1));
-          acc2.mac(A1, aie::op_transpose(B0));
-          acc3.mac(A1, aie::op_transpose(B1));
+          if constexpr (rho == 1 && m_a == 64) {
+            // Consume B1 twice in succession on the split output tile.
+            acc3.mac(A1, aie::op_transpose(B1));
+            acc2.mac(A1, aie::op_transpose(B0));
+          } else {
+            acc2.mac(A1, aie::op_transpose(B0));
+            acc3.mac(A1, aie::op_transpose(B1));
+          }
         };
         kstep.operator()<true>();
         kstep.operator()<false>();

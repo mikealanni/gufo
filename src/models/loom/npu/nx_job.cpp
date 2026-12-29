@@ -130,7 +130,8 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
         // touch C until the exchange is torn down.
         auto* out = reinterpret_cast<std::byte*>(tail + kCAt);
         gemm = npu::BfpGemm::OpenRows(state->device, design, kArena,
-                                      {out, kCBank + capacity});
+                                      {out, kCBank + capacity}, state->cols,
+                                      state->width);
         if (state->packed)
           gemm.ImportRows(
               {reinterpret_cast<std::byte*>(tail + kAAt), 2 * kABank});

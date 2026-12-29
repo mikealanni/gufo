@@ -151,3 +151,29 @@ kernels byte for byte on synthetic inputs at 512, 1,024, 1,536, 2,048,
 2,560, 3,584 and 4,096 rows. The comparison covered packed values,
 page scales and block sums. It also preserved all nine greedy outputs
 and draft counts. We left the two kernels separate.
+
+### Glimmer NPU input reuse, 2026-12-29
+
+The 80-tile program matched all 33,554,432 BF16 outputs for a 1,024-row
+layer 1 gate and up product against both the generic row design and the
+72-tile control. The comparison used the same input and weight files.
+The program built with mlir-aie 1.5.0 and 1.4.5.dev22. Both builds passed
+the product comparison.
+
+On the [five served prompts](BENCHMARKS.md#glimmer-npu-input-reuse-2026-12-29)
+the greedy text, completion lengths, proposed drafts and accepted drafts
+matched the 72-tile control. The 2,048-token prompt accepted 84 of 660
+drafts. The 8,192-token prompt accepted 21 of 150. On eight additional
+uncached excerpts of 4,401 to 7,401 tokens, all returned next-token log
+probabilities matched exactly across 148 alternatives.
+
+Run `npu_bfp_device_test <bfpgemm-dir> resident` for the large signed
+gather. On XDNA 2 it had zero mismatches for 1, 33, 512, 513, 1,025
+and 1,536 rows. The test also checks that the program rejects an
+incompatible matrix and an output larger than the imported buffer.
+The generic device suite passed separately.
+
+The hand-scheduled 64-row kernel that replaced the compiled one had zero
+mismatches in the resident device test, the same greedy text and draft
+counts on the five served prompts, and equal next-token log probabilities
+on the eight excerpts.
