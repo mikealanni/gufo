@@ -511,8 +511,13 @@ static iree_status_t loom_text_embed_pool_tokens(
   if (granule > 4096 || granule == 0)
     granule = 4096;
   const uint64_t per_row = row_context < context ? row_context : context;
+  uint64_t spare = per_row;
+  const char* limit = getenv("LOOM_POOL_SPARE_TOKENS");
+  if (limit)
+    spare = iree_min(spare, strtoull(limit, NULL, 10));
   uint64_t tokens = 0;
-  if (!iree_checked_mul_u64(per_row, (uint64_t)rows + 1, &tokens) ||
+  if (!iree_checked_mul_u64(per_row, rows, &tokens) ||
+      !iree_checked_add_u64(tokens, spare, &tokens) ||
       tokens > INT64_MAX - granule) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "KV pool of %u rows of %" PRIu64 " tokens", rows,
