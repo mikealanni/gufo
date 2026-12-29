@@ -127,3 +127,27 @@ buffer addresses and lowered NPU instructions, after normalizing paths.
 All five wide-strip variants also matched the original output byte for
 byte. Both short and field notes completions matched their respective
 39-layer and 52-layer controls with the four-block design.
+
+### Glimmer prefill with whole NPU bands, 2026-12-28
+
+All nine [timed requests](BENCHMARKS.md#glimmer-prefill-with-whole-npu-bands-2026-12-28)
+matched the original hybrid package on greedy text, completion length,
+draft proposals and accepted drafts. The 2,048-token prompt accepted 84
+of 660 proposals in both runs. The 4,354-token prompt accepted 25 of 105.
+On eight additional uncached corpus excerpts, two each at 4,401, 5,401,
+6,401 and 7,401 tokens, all next-token log probabilities returned by
+`logprobs=20` matched exactly. Seven responses had 20 alternatives and
+one had eight distinct keys. These comparisons use the same 39-layer
+int4 configuration on both sides.
+
+We checked the generated copy counts, offsets and all 104 pairs of NPU
+signals and waits for each 512-row step through 8,192 rows, including
+six offload thresholds. We also compared the partial attention scan with
+the original for every starting offset in a 16-key block, 1 to 32 rows
+remaining and each possible first mismatch in the block.
+
+The experimental wave-level SwiGLU and int4 quantizer matched the separate
+kernels byte for byte on synthetic inputs at 512, 1,024, 1,536, 2,048,
+2,560, 3,584 and 4,096 rows. The comparison covered packed values,
+page scales and block sums. It also preserved all nine greedy outputs
+and draft counts. We left the two kernels separate.

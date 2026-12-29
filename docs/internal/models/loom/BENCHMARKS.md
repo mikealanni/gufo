@@ -200,3 +200,38 @@ At a 327,680-token context, one fresh GPU + NPU request per size reached 888, 70
 138,545 and 275,268 prompt tokens. A GPU profile of the unpatched package at about 9K, 35K and 140K tokens
 showed the weight kernels scaling with prompt length and attention on the 13 full-attention layers growing
 from 588 ms to 4,345 ms and 62,870 ms.
+
+## Glimmer prefill with whole NPU bands, 2026-12-28
+
+The two banks each round up to 512 rows on XDNA 2. A 4,354-token prompt
+uses a 4,608-row step. Splitting it evenly made the NPU process 2,560
+rows twice per layer. Giving bank A 2,560 rows and bank B 2,048 saves
+one band per layer, or 26,624 padded rows across 52 layers.
+
+On Linux gfx1151, both packages used the same release server, Muse Glimmer
+1.5 30B UD-Q4_K_XL, 262,144 context, two slots, 8,192 prefill capacity,
+draft depth 15 and 39 int4 down projections. The NPU handled 16,384
+gate and up columns with packed inputs, 32 tiles and seven arenas.
+Each fresh process received a 155-token warmup followed by these greedy
+requests in order. All had zero cached tokens. Client throughput counts
+prompt tokens through first streamed text. Server throughput uses the
+last prefill progress report. Each cell shows one run per build.
+
+| Prompt tokens | Generated | Client before (tok/s) | Client after (tok/s) | Server before (tok/s) | Server after (tok/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,048 | 128 | 1,043.2 | 1,041.4 | 1,144.0 | 1,141.5 |
+| 8,526 | 32 | 983.2 | 983.0 | 1,016.5 | 1,016.0 |
+| 4,354 | 32 | 928.7 | 979.2 | 965.7 | 1,020.5 |
+| 4,608 | 32 | 973.7 | 1,028.6 | 1,012.3 | 1,071.7 |
+| 5,632 | 32 | 994.4 | 1,036.2 | 1,027.5 | 1,072.1 |
+| 6,656 | 32 | 1,003.2 | 1,032.4 | 1,031.8 | 1,062.9 |
+| 7,680 | 32 | 1,013.1 | 1,030.4 | 1,038.9 | 1,056.9 |
+| 8,192 | 32 | 1,034.6 | 1,033.2 | 1,058.1 | 1,056.6 |
+| 7,325 | 8 | 980.9 | 1,005.9 | 1,006.0 | 1,032.4 |
+
+The 4,608-token request took 4.732 s before and 4.480 s after. NPU
+busy time fell from 4,429.7 to 4,117.1 ms. Both 2,048-token runs decoded
+at 29.5 tok/s. The aligned controls show no clear speed change.
+On 8,192 tokens, the new package spent 7.421 s executing NPU jobs across
+two 4,096-token chunks. The entire request would have to fit in 6.827 s
+for 1,200 tok/s and 6.302 s for 1,300 tok/s.
