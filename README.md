@@ -285,21 +285,21 @@ Each decode cell is one 256-token request, so differences of a few tok/s are noi
 
 | Prefill, tok/s (best run) | GPU only | GPU + NPU |
 | --- | --- | --- |
-| about 2K | 641 | **903** (+41%) |
-| about 4K | 698 | **991** (+42%) |
-| about 8K | 667 | **1,018** (+53%) |
-| about 16K | 654 | **984** (+50%) |
-| about 32K | 634 | **951** (+50%) |
+| about 2K | 643 | **929** (+44%) |
+| about 4K | 703 | **1,014** (+44%) |
+| about 8K | 670 | **1,035** (+54%) |
+| about 16K | 656 | **998** (+52%) |
+| about 32K | 626 | **964** (+54%) |
 
 | Decode, tok/s (greedy) | plain | DFlash2, GPU only | DFlash2, NPU package |
 | --- | --- | --- | --- |
-| code | 14.8 | **48.9** | 43.2 |
-| prose | 15.0 | **33.5** | 33.5 |
-| JSON | 15.0 | 64.2 | **64.5** |
-| file edit | 14.6 | 86.8 | **93.7** |
+| code | 14.7 | **48.7** | 47.6 |
+| prose | 14.9 | **33.4** | **33.4** |
+| JSON | 14.9 | 64.0 | **64.4** |
+| file edit | 14.5 | 86.6 | **93.4** |
 
-Prefill measured 2026-12-28 through `gufo serve`, best run per size (three runs), with
-the disk prompt cache off; with it on, first-time prefill is up to 13% slower. Decode measured 2026-12-25.
+Prefill and decode measured 2026-12-29; prefill through `gufo serve`, best run per size (three runs), with
+the disk prompt cache off; with it on, first-time prefill is up to 13% slower. GPU + NPU rows use a 64K context and one job.
 Uses the Loom package rebuilt with draft depth 15. The NPU package also runs the down projection in int4 on 39 layers, so its text
 differs from GPU only.
 
@@ -309,7 +309,7 @@ differs from GPU only.
 | 139K tokens | 700 | 50.0 | 26.5 | 55.4 |
 | 275K tokens | 525 | 40.7 | 23.3 | 47.8 |
 
-One run each, fresh prompt, 327,680-token context. Attention is exact, so speed falls as the context grows.
+Measured 2026-12-25: one run each, fresh prompt, 327,680-token context. Attention is exact, so speed falls as the context grows.
 Details: [Loom benchmarks](docs/internal/models/loom/BENCHMARKS.md)
 
 ## Quality
