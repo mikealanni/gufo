@@ -11,11 +11,11 @@ const safe = (s: string): string => s.replace(/[^\w.-]/g, "_");
 const exists = (p: string): boolean => { try { readFileSync(p); return true; } catch { return false; } };
 const rm = (p: string): void => { try { unlinkSync(p); } catch { /* absent */ } };
 
-const duoFile = (name: string): string => join(homedir(), "gufo-duo", name);
+const duoFile = (name: string): string => join(homedir(), "gufo", "tools", "duo", name);
 const duoPairs = (): Record<string, string> => {
   try { return (JSON.parse(String(readFileSync(duoFile("duo.json"), "utf8"))) as { duo?: Record<string, string> }).duo ?? {}; } catch { return {}; }
 };
-// What ~/gufo-duo/switch.sh is doing, for the minutes when nothing answers on the guard port.
+// What ~/gufo/tools/duo/switch.sh is doing, for the minutes when nothing answers on the guard port.
 const duoState = (): string | undefined => {
   if (!exists(duoFile("run/switch.state"))) return undefined;
   const [what = "", ...rest] = String(readFileSync(duoFile("run/switch.state"), "utf8")).trim().split(" ");
@@ -23,7 +23,7 @@ const duoState = (): string | undefined => {
   try { process.kill(Number(rest[1]), 0); } catch { return undefined; }
   return `still loading ${rest[0]}; wait, and do not restart anything`;
 };
-// "<model>-duo" loads two models that advise each other; ~/gufo-duo replaces the guard while they run.
+// "<model>-duo" loads two models that advise each other; ~/gufo/tools/duo replaces the guard while they run.
 const duoSwitch = (kind: string): string | undefined => {
   const script = duoFile("switch.sh");
   const main = kind.replace(/-duo$/, "");
@@ -38,7 +38,7 @@ const duoSwitch = (kind: string): string | undefined => {
     mkdirSync(duoFile("run"), { recursive: true });
     writeFileSync(duoFile("run/switch.state"), `loading ${kind} ${child.pid}`);
     return `switching to duo: ${main} answers, ${pairs[main]} advises\nloading takes about 3 minutes; /jev switch shows when ready`;
-  } catch { return "cannot start ~/gufo-duo/switch.sh"; }
+  } catch { return "cannot start ~/gufo/tools/duo/switch.sh"; }
 };
 
 export const HELP = [
