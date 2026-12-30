@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
@@ -12,9 +13,12 @@ from typing import Any
 
 from aiohttp import ClientError, ClientSession, ClientTimeout, web
 
+from heavy import Heavy
+
 MARK = "\n\n---\nAdvisor review: "
 END = "\n(end of review)"
 ADVISOR_TIMEOUT_S = 360
+ADVISOR_LOAD_WAIT_S = 150
 ASK = re.compile(r"(?i)#advise\b|\bget (an |some )?(advice|advise|advaise)\b")
 READ_BUFFER = 16_777_216
 SWITCH = Path(__file__).resolve().parent / "switch.sh"
@@ -202,6 +206,7 @@ def title_of(messages: list[dict[str, Any]]) -> str:
 class Duo:
     def __init__(self, config: dict[str, Any], state: Path, main: str, advisor: str) -> None:
         self.judge: Any = None
+        self.heavy: Heavy | None = None
         self.considered: set[str] = set()
         self.judge_ready = False
         self.judge_settled = asyncio.Event()
@@ -251,6 +256,7 @@ class Duo:
         up = [k for k in self.models if await self.healthy(k)]
         return web.json_response({
             "state": "up" if self.main in up else "down",
+            **({"prepare_api": 1} if self.heavy else {}),
             "kind": f"{self.main}-duo" + (f" (asking {self.asking})" if self.asking else ""),
             "model": f"{self.main}, advisor {self.advisor} ({self.mode})",
             "models": [*(f"{m}-duo" for m in self.models if m in self.pairs), *self.solo,
@@ -356,9 +362,22 @@ class Duo:
         except asyncio.TimeoutError:
             proc.terminate()
 
+    async def advisor_ready(self) -> bool:
+        if self.advisor not in self.models or self.advisor == self.main:
+            return False
+        # Just after start the adviser may still be loading beside a model that already answers.
+        pidfile = Path(__file__).resolve().parent / "run" / f"{self.advisor}.pid"
+        for _ in range(ADVISOR_LOAD_WAIT_S):
+            if await self.healthy(self.advisor):
+                return True
+            if not pidfile.exists() or not Path(f"/proc/{pidfile.read_text().strip()}").exists():
+                return False
+            await asyncio.sleep(1)
+        return False
+
     async def ask_advisor(self, brief: str, think: bool = True) -> str:
         assert self.session
-        if self.advisor not in self.models or self.advisor == self.main or not await self.healthy(self.advisor):
+        if not await self.advisor_ready():
             return ""
         if mem_available_gb() < ADVISOR_FLOOR_GB:
             self.log("advisor_skipped", free_gb=mem_available_gb())
@@ -476,7 +495,7 @@ class Duo:
                 continue
             key = hashlib.sha1(f"{i}\0{recent_of(messages[:i + 1])}".encode()).hexdigest()
             if key not in self.advice and i == len(messages) - 1:
-                ready = self.advisor in self.models and self.advisor != self.main and await self.healthy(self.advisor)
+                ready = await self.advisor_ready()
                 think = await self.needs_thought(text_of(message.get("content")), recent_of(messages[:i]))
                 brief = await self.write_brief(messages, body) if ready else ""
                 advice = await self.ask_advisor(
@@ -548,6 +567,10 @@ class Duo:
                 return title_response(reply, bool(body.get("stream")))
             return web.json_response({"error": {"message": "small model unavailable"}}, status=503)
         async with self.lock:
+            if self.heavy:
+                await self.heavy.loaded.wait()
+            # While the adviser loads the GPU stalls the answering model, and requests slow the load.
+            await self.advisor_ready()
             if mem_available_gb() < MAIN_FLOOR_GB:
                 message = f"only {mem_available_gb()} GiB free; restart the pair with duo.sh stop, then start"
                 return web.json_response({"error": {"message": message}}, status=503)
@@ -706,6 +729,10 @@ def build(config: dict[str, Any], state: Path, main: str, advisor: str) -> web.A
     app.router.add_get("/jev-guard/status", duo.status)
     app.router.add_post("/jev-guard/switch", duo.switch)
     app.router.add_post("/jev-guard/judge", duo.judge_question)
+    if "heavy" in config:
+        duo.heavy = Heavy(duo, config["heavy"], Path(__file__).resolve().with_name("duo.sh"))
+        app.router.add_post("/jev-guard/classify", duo.heavy.classify_command)
+        app.router.add_post("/jev-guard/prepare", duo.heavy.prepare_command)
     app.router.add_get("/v1/models", duo.models_list)
     app.router.add_post("/v1/chat/completions", duo.chat)
     app.router.add_route("*", "/{tail:(?!jev-guard).*}", duo.passthrough)
@@ -716,6 +743,7 @@ def main() -> None:
     home = Path(__file__).resolve().parent
     config_path, main_kind, advisor = sys.argv[1:4]
     config = json.loads(Path(config_path).read_text())
+    os.environ["DUO_CONFIG"] = str(Path(config_path).resolve())
     app = build(config, home / "duo.log", main_kind, advisor)
     web.run_app(app, host="127.0.0.1", port=config["port"], print=None, handler_cancellation=True)
 

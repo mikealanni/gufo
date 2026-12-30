@@ -12,6 +12,8 @@ router listens on port 8900 and each model runs on its own port.
   `GUFO_LOG` and `GUFO_BIN`, and skips the guard when `GUFO_GUARD=0`. Duo uses
   `~/run-gufo.sh`; set `DUO_LAUNCHER` for another path. The repository's
   `scripts/run-gufo.sh` selects models with `GUFO_KIND`, so it doesn't work here.
+  The second model loads beside the first, so the launcher has to skip its
+  "another server is running" check when `DUO_COLOAD` is set.
 - Enough memory for both models. The default pair is Qwen4-35B-A3B and Muse
   Glimmer 1.5 30B, with Glimmer's context set to 64K tokens.
 - Optional: the d1-2b judge in `~/models/d1-2b/`. Without it, word rules choose
@@ -77,5 +79,22 @@ for it with no output on screen.
 `/jev switch` runs duo from `~/gufo/tools/duo`. To stop the guard during a switch, duo runs
 `~/jev-stop.sh`; set `DUO_STOP_GUARD` for another script.
 
-The duo router doesn't stop models to make room for heavy shell commands, as
-the guard does.
+## Loading
+
+The models load one after the other, and requests wait until both have loaded:
+the GPU stalls a model that answers while the other loads.
+
+## Heavy commands
+
+When a command in opencode needs the GPU, NPU or RAM the models hold, duo
+unloads both models, waits for the command to finish and loads them again. It
+uses the guard's detection, including d1 for commands the patterns don't know.
+Requests wait during that time.
+
+- The reload skips the warm-up, so the first prompts after it are slower.
+- After a script, duo waits 30 seconds without a matching process before it
+  reloads. After other commands it waits 8 seconds.
+- It reloads once 90 GiB is free (`reload_free_gb` in `duo.json`).
+
+Duo doesn't have the guard's memory and GPU driver watchdogs. It only sees
+commands the opencode plugin reports, not ones you run in your own terminal.
