@@ -27,6 +27,9 @@
 #include "src/runtime/mem/shared_rows.hpp"
 
 namespace gufo::hip {
+namespace {
+constexpr std::size_t kStagingFloorBytes = std::size_t{384} << 20;
+}  // namespace
 
 std::unique_ptr<cache::ComponentCacheResources>
 CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
@@ -420,8 +423,13 @@ CreateHipComponentCacheResources(std::unique_ptr<cache::Adapter> adapter,
       backing->shared->Sweep();
       released = backing->shared->ReleaseFree(bytes);
     }
-    if (released < bytes && backing->pool)
-      released += backing->pool->Surrender(bytes - released);
+    if (released < bytes && backing->pool) {
+      const auto held =
+          backing->pool->CommittedBytes() - backing->pool->SurrenderedBytes();
+      if (held > kStagingFloorBytes)
+        released += backing->pool->Surrender(
+            std::min(bytes - released, held - kStagingFloorBytes));
+    }
     return released;
   };
   result->committed_backing_bytes = [backing]() -> std::size_t {
