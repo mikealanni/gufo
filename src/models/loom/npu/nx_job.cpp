@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -139,24 +140,46 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
         gemm = npu::BfpGemm::Open(state->device, design, kArena);
       }
     }
-    std::vector<std::uint16_t> w(std::size_t(state->cols) * state->width);
+    std::fill_n(state->id, kLayers, -1);
+    const int arenas_used = int(state->gemms.size());
+    std::vector<int> loaded(arenas_used);
+    std::vector<std::exception_ptr> failures(arenas_used);
+    // One thread per arena; each keeps the serial order, so ids match.
+    const auto load = [&](int a) {
+      try {
+        const npu::host::SharePool share(a, arenas_used);
+        std::vector<std::uint16_t> w(std::size_t(state->cols) * state->width);
+        for (int l = 0; l < kLayers; ++l) {
+          if (l * arenas_used / kModelLayers != a)
+            continue;
+          std::ifstream f(weights + "/" + std::to_string(l) + ".bf16",
+                          std::ios::binary);
+          if (!f)
+            continue;
+          const auto bytes = std::streamsize(w.size() * sizeof(std::uint16_t));
+          f.read(reinterpret_cast<char*>(w.data()), bytes);
+          if (f.gcount() != bytes)
+            throw std::runtime_error("short weight file");
+          state->id[l] =
+              state->gemms[a].UploadBf16(state->cols, state->width, w);
+          if (std::getenv("NXP_CHECK"))
+            state->check[l] = w;
+          ++loaded[a];
+        }
+      } catch (...) {
+        failures[a] = std::current_exception();
+      }
+    };
+    {
+      std::vector<std::jthread> workers;
+      for (int a = 0; a < arenas_used; ++a)
+        workers.emplace_back(load, a);
+    }
     int layers = 0;
-    for (int l = 0; l < kLayers; ++l) {
-      state->id[l] = -1;
-      std::ifstream f(weights + "/" + std::to_string(l) + ".bf16",
-                      std::ios::binary);
-      if (!f)
-        continue;
-      const auto bytes = std::streamsize(w.size() * sizeof(std::uint16_t));
-      f.read(reinterpret_cast<char*>(w.data()), bytes);
-      if (f.gcount() != bytes)
-        throw std::runtime_error("short weight file");
-      state->id[l] =
-          state->gemms[l * state->gemms.size() / kModelLayers].UploadBf16(
-              state->cols, state->width, w);
-      if (std::getenv("NXP_CHECK"))
-        state->check[l] = w;
-      ++layers;
+    for (int a = 0; a < arenas_used; ++a) {
+      if (failures[a])
+        std::rethrow_exception(failures[a]);
+      layers += loaded[a];
     }
     if (!layers)
       throw std::runtime_error("no layer weights");
