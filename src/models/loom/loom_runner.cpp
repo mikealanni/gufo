@@ -71,6 +71,10 @@ std::size_t PrefillPiece(std::size_t count, std::size_t step) {
 
 // ---------------------------------------------------------------- state ---
 
+// Tokens of a response's opening drafted for the next one (a chat model's
+// reply header).
+constexpr std::size_t kOpeningTokens = 3;
+
 class LoomState final : public ext::TextRunnerState {
 public:
   LoomState(LoomSlot& slot, loom_text_embed_decoder_t* decoder)
@@ -137,6 +141,13 @@ public:
   std::optional<HostNext> next;
   // SelectNext's sampler, for the Advance that follows it.
   std::unique_ptr<sampling::SamplerState> snapshot;
+  // This request's last prefill step ran on the device, so the row's pending
+  // selection predicts the held prompt token.
+  bool predicted{false};
+  // The pending selection was already reported (an opening's last).
+  bool reported{false};
+  // The response's first tokens, to draft the next response's opening.
+  std::vector<std::int32_t> first;
   std::vector<float> logits;
   // The last raw bytes the request wrote: a lazy tool grammar restricts only
   // once the call marker is in it.
@@ -761,6 +772,9 @@ public:
     loom.generated = 0;
     loom.produced = false;
     loom.unconstrained = false;
+    loom.first.clear();
+    loom.reported = false;
+    loom.predicted = false;
     loom.flushed = false;
     loom.ended = false;
     loom.reasoning = loom.context != nullptr && loom.context->opens_reasoning;
@@ -1045,6 +1059,7 @@ public:
       ext::TextRunnerState& state, std::span<const TextRunnerToken> prompt,
       std::size_t offset, std::size_t max_input_tokens) const override {
     auto& loom = Require(state);
+    loom.predicted = false;
     if (offset != loom.position() || offset >= prompt.size())
       throw std::invalid_argument("loom prefill must continue the row");
     const std::size_t count = std::min(
@@ -1129,6 +1144,7 @@ public:
                   "prefill");
       done += chunk;
     }
+    loom.predicted = last && !input.empty();
     loom.slot->position += count;
     return {.consumed_tokens = count, .decode_ready = last};
   }
@@ -1244,6 +1260,8 @@ public:
     std::vector<std::int32_t> drafts;
     std::vector<std::uint32_t> copied;
     std::vector<std::size_t> copy_starts;
+    // Per active row: whether the epoch is a response's opening.
+    std::vector<bool> opening;
     // Rows whose token the host chose: index, token, the request's sampler
     // after accepting it.
     struct Hosted {
@@ -1259,6 +1277,25 @@ public:
         if (remaining == 0)
           continue;
         auto& sampler = decodes[i].sampler.get();
+        // A response's first epoch: the held prompt token and the previous
+        // response's opening as drafts, in one verify pass. One row only:
+        // beside another row the pass left a wrong state.
+        if (depth != 0 && decodes.size() == 1 &&
+            OpensLocked(loom, sampler, remaining)) {
+          BindLocked(loom, sampler.config());
+          EnsureExtentLocked(loom, depth + 2);
+          drafts.resize(drafts.size() + 16);
+          std::copy(opening_.begin(), opening_.end(), drafts.end() - 16);
+          opening.push_back(true);
+          loom.slot->deferred = -1;
+          active.push_back(i);
+          rows.push_back(loom.row());
+          limits.push_back(static_cast<std::uint32_t>(
+              std::min<std::size_t>(kOpeningTokens + 1, remaining)));
+          copied.push_back(0);
+          copy_starts.push_back(0);
+          continue;
+        }
         PrepareLocked(loom, sampler);
         if (CloseReasoningLocked(loom, steps[i], remaining))
           continue;
@@ -1302,12 +1339,15 @@ public:
             loom, static_cast<std::int32_t>(selection.token),
             sampler.config().temperature > 0.0F, limit ? limit - 1 : 0,
             drafts.data() + drafts.size() - 16, &copy_start);
-        steps[i].selections.push_back(std::move(selection));
+        // The opening already reported this one.
+        if (!std::exchange(loom.reported, false))
+          steps[i].selections.push_back(std::move(selection));
         active.push_back(i);
         rows.push_back(loom.row());
         limits.push_back(limit);
         copied.push_back(copies);
         copy_starts.push_back(copy_start);
+        opening.push_back(false);
       } catch (...) {
         steps[i].failure = std::current_exception();
       }
@@ -1323,6 +1363,10 @@ public:
     const bool copying = offered && copy_gate_.Allow(active.size());
     if (offered && !copying)
       std::fill(copied.begin(), copied.end(), 0);
+    // An opening's drafts bypass the copy gate.
+    for (std::size_t k = 0; k < active.size(); ++k)
+      if (opening[k])
+        copied[k] = kOpeningTokens;
     // Without drafting, every row consumes one token: hosted rows the host's,
     // device rows their own pending selection, which decode_batch feeds
     // them. One epoch then serves both kinds instead of two.
@@ -1408,6 +1452,7 @@ public:
           ran_in(steps[active[k]], active.size());
           auto& loom = Require(decodes[active[k]].state.get());
           CommitLocked(loom);
+          ReportLocked(loom, steps[active[k]]);
           FinishLocked(loom, steps[active[k]], decodes[active[k]].max_tokens);
         }
         return steps;
@@ -1433,7 +1478,10 @@ public:
         auto& step = steps[active[k]];
         ran_in(step, active.size());
         auto& loom = Require(decodes[active[k]].state.get());
-        CommitLocked(loom);
+        const bool opened = opening[k];
+        // An opening has no pending selection to commit.
+        if (!opened)
+          CommitLocked(loom);
         // Every output but the last entered state; the last stays pending.
         // An extra stop among them (LoomModel::ExtraStop: Loom accepts past
         // it) ends the response there; the row cannot rewind, so the tokens
@@ -1453,7 +1501,20 @@ public:
             loom.history.push_back(static_cast<std::int32_t>(token));
         }
         const std::size_t accepted = counts[k] ? counts[k] - 1 : 0;
-        if (copied[k]) {
+        if (opened) {
+          step.draft_rounds = 1;
+          step.draft_tokens = kOpeningTokens;
+          step.draft_accepted_tokens = accepted;
+          // Report the pending selection now: after a header it is the
+          // response's first text. The next epoch consumes it unreported.
+          auto selection = SelectionLocked(loom);
+          if (!selection.stop) {
+            step.selections.push_back(std::move(selection));
+            loom.reported = true;
+          } else if (step.selections.empty()) {
+            step.stop = true;
+          }
+        } else if (copied[k]) {
           // Copied proposals are drafts too (lookup is their subset), as the
           // other runners count them.
           step.draft_rounds = 1;
@@ -1467,7 +1528,15 @@ public:
           step.draft_tokens = depth;
           step.draft_accepted_tokens = accepted;
         }
+        if (!opened)
+          ReportLocked(loom, step);
         FinishLocked(loom, step, decodes[active[k]].max_tokens);
+        for (const auto& selection : step.selections)
+          if (loom.first.size() < kOpeningTokens) {
+            loom.first.push_back(static_cast<std::int32_t>(selection.token));
+            if (loom.first.size() == kOpeningTokens)
+              opening_ = loom.first;
+          }
       }
     } catch (...) {
       const auto failure = std::current_exception();
@@ -1672,6 +1741,47 @@ private:
     next.logprobs =
         sampling::CollectLogprobs(row, token, state.config().logprobs);
     loom.next = std::move(next);
+  }
+
+  // Whether this row's first selections can come from a verify pass that
+  // drafts the previous response's opening.
+  bool OpensLocked(LoomState& loom, sampling::SamplerState& sampler,
+                   std::size_t remaining) const {
+    // Measured and checked on Glimmer's three-token reply header only.
+    if (std::string_view(model_->info().model_id).find("Muse-Glimmer") ==
+            std::string_view::npos ||
+        loom.generated != 0 || !loom.predicted || loom.slot->deferred < 0 ||
+        remaining <= kOpeningTokens + 1 ||
+        // A drafted epoch starts from the row's pending selection, so the held
+        // prompt token must be the one the prefill predicted.
+        loom_text_embed_row_token(model_->embed(), loom.row()) !=
+            loom.slot->deferred ||
+        opening_.size() != kOpeningTokens || sampler.ForcedToken() ||
+        (loom.context != nullptr && loom.context->reasoning_budget))
+      return false;
+    if (!CanConstrain(loom))
+      Unconstrain(loom, sampler);
+    return !HostedLocked(loom, sampler.config());
+  }
+
+  // Nothing left to report after a reported selection (no draft accepted, or
+  // an undrafted epoch): consume one more, so the step reports a token.
+  void ReportLocked(LoomState& loom, ext::TextDecodeStep& step) const {
+    if (!step.selections.empty() || step.stop)
+      return;
+    auto selection = SelectionLocked(loom);
+    if (selection.stop) {
+      step.stop = true;
+      step.terminal_logprobs = std::move(selection.logprobs);
+      return;
+    }
+    EnsureExtentLocked(loom, 2);
+    model_->Run(loom_text_embed_row_decode(model_->embed(), loom.row()),
+                "decode");
+    CommitLocked(loom);
+    if (loom.history_ok)
+      loom.history.push_back(static_cast<std::int32_t>(selection.token));
+    step.selections.push_back(std::move(selection));
   }
 
   std::size_t VocabularyLocked() const {
@@ -2257,6 +2367,8 @@ private:
   bool reasoning_ok_{false};
   // Guarded by the model mutex: whether copy drafts pay for this package.
   mutable CopyGate copy_gate_;
+  // Guarded by the model mutex: the previous response's opening.
+  mutable std::vector<std::int32_t> opening_;
   // Calls Gufo parses raw (Qwen XML or Hermes): the marker that starts one,
   // empty for other dialects; whether they are Qwen XML; the raw reasoning
   // markers around them.
