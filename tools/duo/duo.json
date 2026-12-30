@@ -1,0 +1,20 @@
+{
+  "port": 8900,
+  "main": "qwen4-35b",
+  "advisor": "glimmer",
+  "duo": { "qwen4-35b": "glimmer", "glimmer": "qwen4-35b" },
+  "solo": ["flash-next", "27b", "35b", "qwen4-35b", "glm", "glm-coder", "flint", "flint1.1", "laguna", "inkling", "raon1", "ling32", "ripple", "nemochonk", "glimmer"],
+  "judge": {"guard_dir": "~/gufo/tools/jev", "binary": "~/gufo/tools/npu/gen/gufo-judge", "model": "~/models/d1-2b/d1-2B-Q8_0.gguf", "npu_dir": "~/gufo/tools/npu", "cutoff": 0.4, "model_tight": "~/models/d1-2b/d1-2B-Q4_0.gguf", "tight_below_gb": 8},
+  "models": {
+    "qwen4-35b": {"port": 8912, "env": {"JOBS": "1", "GUFO_JEV": "0", "GUFO_CACHE_RAM_BYTES": "1073741824", "GUFO_CACHE_DIR": "~/gufo-cache-duo/qwen4-35b", "GUFO_CACHE_BYTES": "17179869184"}},
+    "glimmer": {"port": 8911, "first": true, "env": {"CTX": "65536", "JOBS": "1", "GUFO_JEV": "0", "GUFO_CACHE_DIR": "~/gufo-cache-duo/glimmer", "GUFO_CACHE_BYTES": "17179869184"}, "args": ["--cache-ram-bytes", "4294967296"]},
+    "flash-next": {"port": 8913, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "27b": {"port": 8914, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "35b": {"port": 8915, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "laguna": {"port": 8916, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "inkling": {"port": 8917, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "raon1": {"port": 8918, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "ripple": {"port": 8919, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
+    "nemochonk": {"port": 8920, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}, "first": true}
+  }
+}

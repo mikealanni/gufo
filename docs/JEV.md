@@ -23,6 +23,8 @@ machine. It has two parts.
   of memory or the GPU driver wedges.
 - **Model switch.** `/jev switch <model>` reloads gufo as another model;
   clients keep their connection and are pointed at the new model.
+- **Duo mode.** `/jev switch <model>-duo` keeps two models loaded, one advising
+  the other. See [duo mode](internal/duo.md).
 - **Effort control.** The plugin picks the reasoning effort per request, or
   pins it.
 - **Recover.** When a turn fails because gufo restarted or the connection dropped,
@@ -135,6 +137,7 @@ Restart opencode after changing either file.
 | `/jev autoeffort on` | jev picks the reasoning effort |
 | `/jev autoeffort off [level]` | pin the effort (default `low`); levels `none minimal low medium high xhigh max`, `none` disables thinking |
 | `/jev switch <model>` | reload gufo as another model |
+| `/jev switch <model>-duo` | load two models, with the second advising |
 | `/jev goal [text]`, `/jev goal off` | keep working until done (max 3 pushes), or cancel |
 | `/jev feature <name> on\|off` | `command effort goal finish pre recover` |
 | `/jev help` | list the options |

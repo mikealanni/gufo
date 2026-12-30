@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="368" viewBox="0 0 760 368" role="img" aria-labelledby="duo-advice-title">
+<title id="duo-advice-title">Five ways the second model gives advice in duo mode, each with its trigger, gate, input and result.</title>
+<style>
+/* Canonical figure style. Every SVG under docs/ embeds this block verbatim
+   inside its style element; tools/ci/check-docs.py compares it. Colors match the
+   website (gufo.blog) tokens and the blog figure palette. Fonts read the
+   site's variables when the SVG is inlined there and fall back to system
+   fonts inside a GitHub image. */
+.fig-bg { fill: #eceee6; stroke: #c0c5b8; stroke-width: 1; }
+.fig-panel { fill: #f7f8f3; stroke: #c0c5b8; stroke-width: 1; }
+.fig-head { font: 10.5px var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); letter-spacing: 0.06em; text-transform: uppercase; fill: #737a72; }
+.fig-title { font: 11px var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace); fill: #141714; }
+.fig-sub { font: italic 10.5px var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif); fill: #545a54; }
+.fig-note { font: italic 11px var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif); fill: #3a3f3a; }
+.fig-flow { fill: none; stroke: #545a54; stroke-width: 1.2; stroke-opacity: 0.6; }
+.fig-dash { fill: none; stroke: #545a54; stroke-width: 1.2; stroke-dasharray: 5 3; }
+.fig-arrowhead { fill: #545a54; }
+.fig-box { stroke-width: 1.4; }
+.fig-green { fill: #e8efea; stroke: #3f7a4f; }
+.fig-blue { fill: #eaf0f6; stroke: #4f86b8; }
+.fig-teal { fill: #e8f1f1; stroke: #3d8a8a; }
+.fig-amber { fill: #f8efe6; stroke: #c27a2c; }
+.fig-plum { fill: #f3ebf1; stroke: #9a5c8a; }
+.fig-rose { fill: #f6e7ed; stroke: #b8336a; }
+.fig-muted { fill: #e2e5db; stroke: #c0c5b8; }
+</style>
+<defs>
+  <marker id="duo-advice-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+    <path d="M0 0 L8 4 L0 8 z" class="fig-arrowhead"/>
+  </marker>
+</defs>
+<rect x="0.5" y="0.5" width="759" height="367" rx="10" class="fig-bg"/>
+<text x="24" y="30" class="fig-head">When</text>
+<text x="208" y="30" class="fig-head">Gate</text>
+<text x="392" y="30" class="fig-head">Second model reads</text>
+<text x="576" y="30" class="fig-head">Result</text>
+<rect x="24" y="44" width="160" height="44" rx="8" class="fig-box fig-amber"/>
+<text x="104" y="63" class="fig-title" text-anchor="middle">You: get advice</text>
+<text x="104" y="79" class="fig-sub" text-anchor="middle">in your message</text>
+<path d="M184 66 H206" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="208" y="44" width="160" height="44" rx="8" class="fig-box fig-teal"/>
+<text x="288" y="63" class="fig-title" text-anchor="middle">d1: think first?</text>
+<text x="288" y="79" class="fig-sub" text-anchor="middle">yes or no</text>
+<path d="M368 66 H390" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="392" y="44" width="160" height="44" rx="8" class="fig-box fig-plum"/>
+<text x="472" y="63" class="fig-title" text-anchor="middle">a written brief</text>
+<text x="472" y="79" class="fig-sub" text-anchor="middle">plus the chat's end</text>
+<path d="M552 66 H574" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="576" y="44" width="160" height="44" rx="8" class="fig-box fig-green"/>
+<text x="656" y="63" class="fig-title" text-anchor="middle">added to your turn</text>
+<text x="656" y="79" class="fig-sub" text-anchor="middle">information only</text>
+<rect x="24" y="102" width="160" height="44" rx="8" class="fig-box fig-blue"/>
+<text x="104" y="121" class="fig-title" text-anchor="middle">advisor() call</text>
+<text x="104" y="137" class="fig-sub" text-anchor="middle">the model asks</text>
+<path d="M184 124 H206" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="208" y="102" width="160" height="44" rx="8" class="fig-box fig-muted"/>
+<text x="288" y="121" class="fig-title" text-anchor="middle">always runs</text>
+<text x="288" y="137" class="fig-sub" text-anchor="middle">even with advisor-off</text>
+<path d="M368 124 H390" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="392" y="102" width="160" height="44" rx="8" class="fig-box fig-plum"/>
+<text x="472" y="121" class="fig-title" text-anchor="middle">the transcript</text>
+<text x="472" y="137" class="fig-sub" text-anchor="middle">d1 sets thinking</text>
+<path d="M552 124 H574" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="576" y="102" width="160" height="44" rx="8" class="fig-box fig-green"/>
+<text x="656" y="121" class="fig-title" text-anchor="middle">tool result</text>
+<text x="656" y="137" class="fig-sub" text-anchor="middle">the model reads it</text>
+<rect x="24" y="160" width="160" height="44" rx="8" class="fig-box fig-blue"/>
+<text x="104" y="179" class="fig-title" text-anchor="middle">early in a turn</text>
+<text x="104" y="195" class="fig-sub" text-anchor="middle">2 results, no edits</text>
+<path d="M184 182 H206" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="208" y="160" width="160" height="44" rx="8" class="fig-box fig-teal"/>
+<text x="288" y="179" class="fig-title" text-anchor="middle">d1 risk &gt;= 0.40</text>
+<text x="288" y="195" class="fig-sub" text-anchor="middle">once per turn</text>
+<path d="M368 182 H390" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="392" y="160" width="160" height="44" rx="8" class="fig-box fig-plum"/>
+<text x="472" y="179" class="fig-title" text-anchor="middle">the transcript</text>
+<text x="472" y="195" class="fig-sub" text-anchor="middle">no thinking</text>
+<path d="M552 182 H574" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="576" y="160" width="160" height="44" rx="8" class="fig-box fig-green"/>
+<text x="656" y="179" class="fig-title" text-anchor="middle">note on a result</text>
+<text x="656" y="195" class="fig-sub" text-anchor="middle">approach to take</text>
+<rect x="24" y="218" width="160" height="44" rx="8" class="fig-box fig-blue"/>
+<text x="104" y="237" class="fig-title" text-anchor="middle">stuck</text>
+<text x="104" y="253" class="fig-sub" text-anchor="middle">same command fails</text>
+<path d="M184 240 H206" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="208" y="218" width="160" height="44" rx="8" class="fig-box fig-muted"/>
+<text x="288" y="237" class="fig-title" text-anchor="middle">fails twice</text>
+<text x="288" y="253" class="fig-sub" text-anchor="middle">shell tools only</text>
+<path d="M368 240 H390" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="392" y="218" width="160" height="44" rx="8" class="fig-box fig-plum"/>
+<text x="472" y="237" class="fig-title" text-anchor="middle">the transcript</text>
+<text x="472" y="253" class="fig-sub" text-anchor="middle">no thinking</text>
+<path d="M552 240 H574" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="576" y="218" width="160" height="44" rx="8" class="fig-box fig-green"/>
+<text x="656" y="237" class="fig-title" text-anchor="middle">note on a result</text>
+<text x="656" y="253" class="fig-sub" text-anchor="middle">likely cause</text>
+<rect x="24" y="276" width="160" height="44" rx="8" class="fig-box fig-blue"/>
+<text x="104" y="295" class="fig-title" text-anchor="middle">before done</text>
+<text x="104" y="311" class="fig-sub" text-anchor="middle">files were edited</text>
+<path d="M184 298 H206" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="208" y="276" width="160" height="44" rx="8" class="fig-box fig-muted"/>
+<text x="288" y="295" class="fig-title" text-anchor="middle">once per turn</text>
+<text x="288" y="311" class="fig-sub" text-anchor="middle">review or auto</text>
+<path d="M368 298 H390" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="392" y="276" width="160" height="44" rx="8" class="fig-box fig-plum"/>
+<text x="472" y="295" class="fig-title" text-anchor="middle">task, edits, answer</text>
+<text x="472" y="311" class="fig-sub" text-anchor="middle">commands run</text>
+<path d="M552 298 H574" class="fig-flow" marker-end="url(#duo-advice-arrow)"/>
+<rect x="576" y="276" width="160" height="44" rx="8" class="fig-box fig-green"/>
+<text x="656" y="295" class="fig-title" text-anchor="middle">OK: finish</text>
+<text x="656" y="311" class="fig-sub" text-anchor="middle">else: back to work</text>
+<text x="24" y="354" class="fig-note">Early review and stuck notes stop at 2 per turn. The advisor() call and get advice are not counted.</text>
+</svg>
