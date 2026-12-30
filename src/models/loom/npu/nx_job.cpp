@@ -4,6 +4,9 @@
 // holds `shape` ("cols width") and one bf16 [cols][width] file per layer,
 // <layer>.bf16.
 #include <emmintrin.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -16,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -64,9 +68,70 @@ void check_output(const std::uint16_t* a, const std::uint16_t* c,
 }
 
 constexpr std::size_t kArena = std::size_t(1900) << 20;
+// <weights>/arena<i>of<n>.pack: a header page, then arena i as an earlier load
+// packed it.
+constexpr std::size_t kPackHeader = 4096, kPackReaders = 2;
+
+struct Unmap {
+  void operator()(std::byte* p) const { munmap(p, kArena); }
+};
+
+struct File {
+  int fd;
+  ~File() {
+    if (fd >= 0)
+      close(fd);
+  }
+};
+
+// Changes whenever a layer file does.
+std::uint64_t Stamp(const std::string& weights, int cols, int width) {
+  std::uint64_t h = 0xcbf29ce484222325ULL;
+  const auto mix = [&h](std::uint64_t v) { h = (h ^ v) * 0x100000001b3ULL; };
+  mix(std::uint64_t(cols));
+  mix(std::uint64_t(width));
+  for (int l = 0; l < kLayers; ++l) {
+    const std::filesystem::path f = weights + "/" + std::to_string(l) + ".bf16";
+    std::error_code missing;
+    const auto size = std::filesystem::file_size(f, missing);
+    if (missing)
+      continue;
+    mix(std::uint64_t(l));
+    mix(size);
+    mix(std::uint64_t(
+        std::filesystem::last_write_time(f).time_since_epoch().count()));
+  }
+  return h;
+}
+
+bool Transfer(int fd, std::byte* data, std::size_t bytes, bool write) {
+  std::vector<std::thread> threads;
+  std::vector<char> ok(kPackReaders, 1);
+  const std::size_t part = (bytes / kPackReaders + 4095) / 4096 * 4096;
+  for (std::size_t i = 0; i < kPackReaders; ++i)
+    threads.emplace_back([&, i] {
+      std::size_t at = std::min(i * part, bytes);
+      const std::size_t end = std::min(at + part, bytes);
+      while (at < end) {
+        const auto off = off_t(kPackHeader + at);
+        const ssize_t n = write ? pwrite(fd, data + at, end - at, off)
+                                : pread(fd, data + at, end - at, off);
+        if (n <= 0) {
+          ok[i] = 0;
+          return;
+        }
+        at += std::size_t(n);
+      }
+    });
+  for (std::thread& t : threads)
+    t.join();
+  return std::all_of(ok.begin(), ok.end(), [](char c) { return c != 0; });
+}
 
 struct State {
   npu::Device device = npu::Device::Open();
+  // Declared before gemms: they have to outlive the arenas that import them.
+  std::vector<std::unique_ptr<std::byte, Unmap>> packed_arenas;
   std::vector<npu::BfpGemm> gemms;
   int id[kLayers];
   int gate_id[kLayers];
@@ -93,6 +158,69 @@ void flush(const std::uint8_t* at, std::size_t bytes) {
   for (std::size_t o = 0; o < bytes; o += 64)
     __builtin_ia32_clflush(at + o);
   __builtin_ia32_mfence();
+}
+
+// Takes arena `a` as an earlier load packed it; false leaves the state
+// untouched.
+bool Restore(State& state, int a, const std::string& path, std::uint64_t stamp,
+             const std::vector<int>& layers) {
+  const File f{open(path.c_str(), O_RDONLY | O_CLOEXEC)};
+  std::uint64_t head[kPackHeader / 8];
+  if (f.fd < 0 || pread(f.fd, head, sizeof(head), 0) != ssize_t(sizeof(head)))
+    return false;
+  const std::size_t bytes = head[1], count = head[2];
+  if (head[0] != stamp || bytes > kArena || count != layers.size() + 1 ||
+      std::filesystem::file_size(path) != kPackHeader + bytes)
+    return false;
+  void* memory = mmap(nullptr, kArena, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (memory == MAP_FAILED)
+    return false;
+  std::unique_ptr<std::byte, Unmap> arena(static_cast<std::byte*>(memory));
+  madvise(memory, kArena, MADV_HUGEPAGE);
+  if (!Transfer(f.fd, arena.get(), bytes, false))
+    return false;
+  npu::BfpGemm& gemm = state.gemms[a];
+  // The arenas share one device, so they are handed over one at a time.
+  static std::mutex importing;
+  const std::lock_guard lock(importing);
+  try {
+    gemm.UseArena({arena.get(), kArena}, {head + 3, count});
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "nxp: packing again: %s\n", e.what());
+    return false;
+  }
+  state.packed_arenas[a] = std::move(arena);
+  for (const int l : layers)
+    state.id[l] = gemm.Adopt(state.cols, state.width);
+  gemm.FlushArena(0, bytes);
+  return true;
+}
+
+// Best effort: without the file the next load packs again.
+void Save(const npu::BfpGemm& gemm, const std::string& path,
+          std::uint64_t stamp) {
+  const std::vector<std::uint64_t> manifest = gemm.ArenaManifest();
+  std::uint64_t head[kPackHeader / 8]{stamp, gemm.arena_used(),
+                                      manifest.size()};
+  if (manifest.size() + 3 > std::size(head))
+    return;
+  std::copy(manifest.begin(), manifest.end(), head + 3);
+  const std::string tmp = path + ".tmp";
+  bool ok = false;
+  {
+    const File f{
+        open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644)};
+    ok = f.fd >= 0 &&
+         pwrite(f.fd, head, sizeof(head), 0) == ssize_t(sizeof(head)) &&
+         Transfer(f.fd, gemm.arena().data(), gemm.arena_used(), true);
+  }
+  if (ok)
+    ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+  if (!ok) {
+    unlink(tmp.c_str());
+    std::fprintf(stderr, "nxp: could not save %s\n", path.c_str());
+  }
 }
 
 }  // namespace
@@ -142,20 +270,34 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
     }
     std::fill_n(state->id, kLayers, -1);
     const int arenas_used = int(state->gemms.size());
+    // NXP_CHECK needs the unpacked weights.
+    const bool keep = !std::getenv("NXP_CHECK");
+    const std::uint64_t stamp = Stamp(weights, state->cols, state->width);
+    state->packed_arenas.resize(arenas_used);
     std::vector<int> loaded(arenas_used);
     std::vector<std::exception_ptr> failures(arenas_used);
     // One thread per arena; each keeps the serial order, so ids match.
     const auto load = [&](int a) {
       try {
         const npu::host::SharePool share(a, arenas_used);
+        std::vector<int> mine;
+        for (int l = 0; l < kLayers; ++l)
+          if (l * arenas_used / kModelLayers == a &&
+              std::filesystem::exists(weights + "/" + std::to_string(l) +
+                                      ".bf16"))
+            mine.push_back(l);
+        if (mine.empty())
+          return;
+        const std::string pack = weights + "/arena" + std::to_string(a) + "of" +
+                                 std::to_string(arenas_used) + ".pack";
+        if (keep && Restore(*state, a, pack, stamp, mine)) {
+          loaded[a] = int(mine.size());
+          return;
+        }
         std::vector<std::uint16_t> w(std::size_t(state->cols) * state->width);
-        for (int l = 0; l < kLayers; ++l) {
-          if (l * arenas_used / kModelLayers != a)
-            continue;
+        for (const int l : mine) {
           std::ifstream f(weights + "/" + std::to_string(l) + ".bf16",
                           std::ios::binary);
-          if (!f)
-            continue;
           const auto bytes = std::streamsize(w.size() * sizeof(std::uint16_t));
           f.read(reinterpret_cast<char*>(w.data()), bytes);
           if (f.gcount() != bytes)
@@ -166,6 +308,8 @@ extern "C" __attribute__((visibility("default"))) int nxp_open(
             state->check[l] = w;
           ++loaded[a];
         }
+        if (keep)
+          Save(state->gemms[a], pack, stamp);
       } catch (...) {
         failures[a] = std::current_exception();
       }
