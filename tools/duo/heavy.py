@@ -21,6 +21,8 @@ COMMAND_CHARS = 4000
 SEGMENT_CHARS = 300
 # Commands that stop or move the pair themselves.
 OWN_SCRIPTS = re.compile(r"\b(duo|switch)\.sh\b")
+# chmod and shell syntax checks run nothing, whatever the name of the script they are given.
+RUNS_NOTHING = re.compile(r"(^|[;&|\n])[ \t]*(?:chmod|(?:ba)?sh[ \t]+-n)[ \t](?:[^;&|\n<>$`()]|[0-9]?>&[0-9])*(?=$|[;&|\n])")
 
 
 @dataclass
@@ -52,6 +54,9 @@ class Heavy:
         """The part of the command that needs the models unloaded, or an empty string."""
         guard = self.guard
         if OWN_SCRIPTS.search(command) or guard.restarts_server(command):
+            return ""
+        command = RUNS_NOTHING.sub(r"\1 true ", command)
+        if re.fullmatch(r"(?:\btrue\b|[;&|\s])*", command):
             return ""
         verdict, segment = guard.classify(command)
         by_judge = False
