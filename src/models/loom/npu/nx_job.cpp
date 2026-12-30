@@ -177,7 +177,6 @@ bool Restore(State& state, int a, const std::string& path, std::uint64_t stamp,
   if (memory == MAP_FAILED)
     return false;
   std::unique_ptr<std::byte, Unmap> arena(static_cast<std::byte*>(memory));
-  madvise(memory, kArena, MADV_HUGEPAGE);
   if (!Transfer(f.fd, arena.get(), bytes, false))
     return false;
   npu::BfpGemm& gemm = state.gemms[a];
