@@ -74,8 +74,7 @@ for it with no output on screen.
 | `/jev switch advisor-review` | before done only |
 | `/jev switch advisor-off` | no automatic advice; `advisor()` and "get advice" still work |
 
-`/jev switch` finds duo in `~/gufo-duo`. Link it there once, with `ln -s
-"$PWD/tools/duo" ~/gufo-duo`. To stop the guard during a switch, duo runs
+`/jev switch` runs duo from `~/gufo/tools/duo`. To stop the guard during a switch, duo runs
 `~/jev-stop.sh`; set `DUO_STOP_GUARD` for another script.
 
 The duo router doesn't stop models to make room for heavy shell commands, as

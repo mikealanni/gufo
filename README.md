@@ -4,6 +4,25 @@ Fast local inference for AMD Strix Halo (Ryzen AI MAX+ 395, Radeon 8060S
 `gfx1151`), with prefill shared between the GPU and the Ryzen AI NPU and
 speculative decoding on top. Fork of [gufo-org/gufo](https://github.com/gufo-org/gufo) (MIT).
 
+## New: two models, one advising the other
+
+Duo mode keeps two models loaded behind one port, such as Qwen4-35B-A3B and Muse
+Glimmer 1.5. One answers and the other advises it, and you switch which is which
+without reloading either. Everything stays on your machine.
+
+![Five ways the second model gives advice in duo mode, each with its trigger, gate, input and result.](docs/figures/duo-advice.svg)
+
+- **You ask:** put "get advice" in your message.
+- **The model asks:** it calls the `advisor()` tool in opencode.
+- **On its own:** an early review of risky tasks, help when the same command
+  fails twice, and a review after file edits.
+
+A small local judge (d1-2b) decides which tasks get the early review and when
+the advisor thinks first. Duo needs your own launch script for the models:
+see [duo mode](docs/internal/duo.md) for setup and `/jev switch`.
+
+## Models
+
 | Model | Weights tested | NPU prefill | Speculative decode |
 | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | UD-Q4_K_XL | linear-attention and attention projections | MTP (embedded head), DFlash2, auto |
