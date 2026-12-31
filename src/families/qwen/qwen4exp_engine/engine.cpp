@@ -36,6 +36,7 @@
 #include "src/runtime/distributed/tp_communicator.hpp"
 
 namespace gufo::models::qwen4exp {
+
 namespace {
 
 // The narrow prompt pass is the weight source's PreferredPrefillChunk():
@@ -1966,6 +1967,12 @@ Dflash2::Request Session::D2Request(const PendingDecode& pending,
     rq.temperature = cfg.temperature;
     rq.top_p = cfg.top_p > 0 && cfg.top_p < 1 ? cfg.top_p : 1.0F;
     rq.min_p = cfg.min_p > 0 ? cfg.min_p : 0.0F;
+    if (cfg.penalties_enabled()) {
+      rq.penalties = pending.draft_sampler->penalties();
+      rq.repeat = cfg.repeat_penalty;
+      rq.frequency = cfg.frequency_penalty;
+      rq.presence = cfg.presence_penalty;
+    }
     // the proposal stream's own uniforms (PrepareDecode's draft_rng)
     std::uint64_t rng = pending.draft_rng;
     for (auto& u : rq.u)
@@ -2535,7 +2542,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
   std::array<std::span<const sampling::LogitCandidate>,
              rocm::Executor::kWideRows - 1>
       candidates{};
-  if (gpu_verification && !gpu_greedy) {
+  if (gpu_verification && !gpu_greedy &&
+      !exec.TakeVerificationCandidates(std::span(candidates).first(k - 1))) {
     // Accepting the anchor may activate a tool grammar, reasoning budget,
     // or exceed the bounded penalty workspace. Keep the complete-row path.
     if (!rocm::Executor::CanCompactMtpVerification(sampler) ||
@@ -2882,6 +2890,27 @@ bool Session::DecodeStep(std::size_t max_tokens,
           std::min<std::size_t>(7, exec.max_logit_rows()) &&
       !request.sampler->config().penalties_enabled();
   exec.SetVerifyArgmaxWanted(verify_tail);
+  std::optional<sampling::SamplerState> staged;
+  if (pending.speculative && pending.sampled && pending.gpu_verification &&
+      pending.chain.size() >= 2 &&
+      pending.chain.size() <= exec.max_speculative()) {
+    staged = sampler;
+    staged->Accept(static_cast<sampling::TokenId>(pending.chain.front()));
+  }
+  exec.StageVerificationCandidates(
+      staged ? &*staged : nullptr,
+      staged ? std::span<const std::int32_t>(pending.chain).subspan(1)
+             : std::span<const std::int32_t>{});
+  // Logprobs and a restricting grammar can read logits far below the largest.
+  const auto restricted = [&] {
+    const auto mask = staged->CachedConstraintBitmask();
+    return staged->ForcedToken() || (mask && mask->restricts);
+  };
+  struct SketchHeadScope {
+    const rocm::Executor& executor;
+    ~SketchHeadScope() { executor.SetSketchHead(false); }
+  } sketch_scope{exec};
+  exec.SetSketchHead(staged && !sampler.config().logprobs && !restricted());
   if (pending.chain.size() > exec.max_verify()) {
     // A wide copy (PrepareDecode).
     if (!pending.gpu_verification)
@@ -2898,12 +2927,14 @@ bool Session::DecodeStep(std::size_t max_tokens,
                  pending.speculative ? rocm::Executor::ForwardMode::kVerify
                                      : rocm::Executor::ForwardMode::kDecode,
                  error_msg)) {
+    exec.StageVerificationCandidates(nullptr, {});
     return false;
   }
   // The verification pass recorded its own unpenalized argmax into the
   // pinned buffer when opted in above.
   if (verify_tail)
     pending.batch_predictions = exec.VerifyArgmaxHost();
+  exec.SetSketchHead(false);
   const auto stage_t2 = std::chrono::steady_clock::now();
   const bool ok = FinishDecode(request, pending, error_msg);
   valid_ = ok;

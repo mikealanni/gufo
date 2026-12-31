@@ -79,7 +79,7 @@ constexpr qwen4exp::MtpCostTable kMtpCosts{
 // sampled (5 seeds).
 constexpr double kFromFlashNext = 17.52 / 31.6;
 constexpr qwen4exp::Dflash2PolicyTable kDflash2Policy{
-    .one = {0.0, 17.52, 20.46, 23.37, 26.10, 28.74, 31.19, 34.11, 37.99},
+    .one = {0.0, 16.70, 18.10, 20.30, 21.90, 23.50, 24.90, 26.40, 27.80},
     .base = {0.0, 31.6 * kFromFlashNext, 46.8 * kFromFlashNext,
              53.4 * kFromFlashNext, 65.0 * kFromFlashNext,
              76.7 * kFromFlashNext, 85.6 * kFromFlashNext,

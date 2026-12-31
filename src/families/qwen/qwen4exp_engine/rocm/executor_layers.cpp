@@ -179,6 +179,21 @@ bool Executor::DenseF16Route(const DeviceTensor& w,
 bool Executor::HeadQ6K(const float* x, float* out, std::uint32_t n_tokens,
                        std::string* error_msg) const {
   const DeviceTensor& w = model_->output_q6k();
+  if (sketch_head_ && n_tokens <= kVecBatch) {
+    Q8Input q;
+    if (!Quantize(x, n_tokens, w.cols, &q, error_msg))
+      return false;
+    if (qwen4exp_mmq_q6_K_sketch_rows_preq(
+            head_sketch_.codes, head_sketch_.scales, head_sketch_.row_scales,
+            w.data, q.data, out, head_sketch_.counters,
+            static_cast<int>(w.rows), static_cast<int>(n_tokens),
+            static_cast<int>(w.cols), static_cast<int>(w.rows), kHeadMargin,
+            stream_) != 0) {
+      AssignError(error_msg, "Q6_K output head sketch failed");
+      return false;
+    }
+    return true;
+  }
   const auto kRows = static_cast<std::uint32_t>(qwen4exp_mmq_q6_K_head_rows());
   for (std::uint32_t r0 = 0; r0 < n_tokens; r0 += kRows) {
     const std::uint32_t rows = std::min(kRows, n_tokens - r0);
@@ -2732,7 +2747,7 @@ bool Executor::DefaultMtpHead(const DeviceMixer& head, const float* res,
                                  : model_->output().rows;
   if (!HcMix(head, res, false, s_.mixed, nullptr, 1, error_msg) ||
       !(draft != nullptr
-            ? DraftLogits(*draft, s_.mixed, s_.logits, token && !candidates,
+            ? DraftLogits(*draft, s_.mixed, s_.logits, token || candidates,
                           error_msg)
             : Dense(model_->output(), s_.mixed, s_.logits, 1, error_msg))) {
     return false;

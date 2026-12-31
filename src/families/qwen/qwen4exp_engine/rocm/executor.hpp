@@ -808,6 +808,18 @@ public:
       std::span<std::span<const sampling::LogitCandidate>> rows,
       const sampling::SamplerState& sampler,
       std::span<const std::int32_t> drafts, std::string* error_msg) const;
+  /// Selects the sampled candidates of the next synchronized pass behind it,
+  /// before its one wait. `sampler` has accepted the anchor and outlives the
+  /// pass; null clears the request.
+  void SetSketchHead(bool enabled) const noexcept {
+    sketch_head_ = enabled && head_sketch_.codes != nullptr;
+  }
+  void StageVerificationCandidates(
+      const sampling::SamplerState* sampler,
+      std::span<const std::int32_t> drafts) const noexcept;
+  /// The staged pass's candidate rows, or false when it selected none.
+  [[nodiscard]] bool TakeVerificationCandidates(
+      std::span<std::span<const sampling::LogitCandidate>> output) const;
 
   /// A session's complete context as one host byte payload: recurrent and
   /// PLE state, KV and indexer caches up to the position, and the draft
@@ -850,7 +862,10 @@ public:
   [[nodiscard]] bool LoomHeadLogits(std::span<const std::uint8_t> row,
                                     float* logits,
                                     std::string* error_msg) const;
-  void ClearLoomGpuImport() const { loom_gpu_image_ = nullptr; }
+  void ClearLoomGpuImport() const {
+    loom_gpu_image_ = nullptr;
+    ReleaseLoomImage();
+  }
   void ImportLoomRegion(const std::uint8_t* image, const SnapshotHeader& h,
                         void* device, std::uint64_t bytes, const char* what,
                         std::uint32_t& linear, std::uint32_t& ordinal) const;
@@ -948,6 +963,10 @@ private:
   mutable const std::uint8_t* loom_gpu_image_ = nullptr;
   mutable const std::uint8_t* loom_reg_ptr_ = nullptr;
   mutable std::size_t loom_reg_len_ = 0;
+  /// Ends the image's GPU registration. The kernel evicts this process's
+  /// queues whenever it reclaims or compacts registered shared memory, even
+  /// pinned, so the image stays registered only while it is imported.
+  void ReleaseLoomImage() const;
   Executor() = default;
 
   /// One session's state as the core allocates it (mem::SessionState), and
@@ -1268,6 +1287,12 @@ private:
                bool candidates, std::string* error_msg, std::uint32_t pool_grid,
                const float* hidden_source, MtpTrace* trace, bool kv_only,
                bool draft_subset) const;
+  bool QueueStagedCandidates(std::string* error_msg) const;
+  bool QueueVerificationCandidates(const sampling::SamplerState& sampler,
+                                   std::span<const std::int32_t> drafts,
+                                   std::string* error_msg) const;
+  void VerificationCandidateRows(
+      std::span<std::span<const sampling::LogitCandidate>> output) const;
   /// Runs `body` eagerly, or as the session's captured graph for `key`
   /// when `graph` is set. A prefix may leave its work queued so the host
   /// can wait for disk reads while the GPU computes it.
@@ -1763,6 +1788,11 @@ private:
   sampling::LogitCandidate* verification_candidates_{nullptr};
   sampling::LogitCandidate* verification_candidates_host_{nullptr};
   mutable std::vector<sampling::TokenPenalty> verification_penalty_host_;
+  sampling::TokenPenalty* verification_penalty_pinned_{nullptr};
+  mutable std::array<std::uint32_t, 8> verification_offsets_{};
+  mutable const sampling::SamplerState* verify_sampler_{nullptr};
+  mutable std::span<const std::int32_t> verify_drafts_;
+  mutable bool verify_candidates_queued_{false};
   /// Allocated only when concurrent decoding is first requested.
   mutable float* batch_logits_{nullptr};
   mutable Session::Control* batch_controls_{nullptr};
@@ -1935,16 +1965,19 @@ private:
   std::uint32_t mtp_head_rows_{0};
   std::uint32_t mtp_tail_rows_{0};
   std::uint32_t mtp_tail_base_{0};
-  /// Two-bit sketch of the draft head rows (Q6_K output only): greedy draft
-  /// steps read it instead of the head and rescore the rows near the largest
-  /// sketch logit exactly. Null codes without one.
-  struct DraftSketch {
-    const void* codes{nullptr};
-    const void* scales{nullptr};
-    const float* row_scales{nullptr};
+  /// Two-bit sketch of a Q6_K output head: a compact sampled verification
+  /// reads it instead of the head and scores the rows within kHeadMargin of
+  /// the largest sketch logit exactly; the rest keep their sketch logits.
+  /// Null codes without one.
+  struct HeadSketch {
+    void* codes{nullptr};
+    void* scales{nullptr};
+    float* row_scales{nullptr};
     std::uint32_t* counters{nullptr};
   };
-  DraftSketch mtp_sketch_;
+  static constexpr float kHeadMargin = 14.0F;
+  HeadSketch head_sketch_;
+  mutable bool sketch_head_{false};
   [[nodiscard]] std::uint32_t MtpTokenId(
       std::uint32_t index, bool full_vocab = false) const noexcept {
     if (full_vocab)

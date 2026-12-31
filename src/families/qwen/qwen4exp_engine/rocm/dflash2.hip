@@ -785,7 +785,11 @@ __global__ void __launch_bounds__(kTkThreads)
 __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
   __shared__ float red[8][kTopK];
   __shared__ int pred;  // the candidate chosen for the previous proposal
+  __shared__ int picked[7];
   const SelectSeq& q = b.seq[blockIdx.x];
+  const bool penalized =
+      q.temperature > 0.f &&
+      (q.repeat != 1.f || q.frequency != 0.f || q.presence != 0.f);
   const int r = threadIdx.x, w = r / 32, l = r % 32;
   // a proposal's successor rows and hidden value do not depend on the
   // previous pick: the next proposal's load while this one is chosen
@@ -821,7 +825,33 @@ __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
       for (int x = 0; x < 8; ++x)
         t += red[x][c];
       const float z = q.vals[j * kTopK + c] + t;
-      const float sc = cap > 0.f ? cap * tanhf(z / cap) : z;
+      float sc = cap > 0.f ? cap * tanhf(z / cap) : z;
+      if (penalized) {
+        const unsigned id = (unsigned)q.ids[j * kTopK + c];
+        int lo = 0, hi = q.penalty_count;
+        while (lo < hi) {
+          const int mid = lo + (hi - lo) / 2;
+          if (q.penalties[mid].token < id)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+        unsigned generated = 0, repeated = 0;
+        if (lo < q.penalty_count && q.penalties[lo].token == id) {
+          generated = q.penalties[lo].generated;
+          repeated = q.penalties[lo].repeated;
+        }
+        for (int x = 0; x < j; ++x)
+          if ((unsigned)picked[x] == id) {
+            ++generated;
+            ++repeated;
+          }
+        if (repeated != 0)
+          sc = sc > 0.f ? sc / q.repeat : sc * q.repeat;
+        sc -= q.frequency * (float)generated;
+        if (generated != 0)
+          sc -= q.presence;
+      }
       float mx = sc;
 #pragma unroll
       for (int o = 8; o > 0; o /= 2)
@@ -905,6 +935,7 @@ __global__ void __launch_bounds__(256) k_select(float cap, SelectBatch b) {
         q.tokens[j] = tok;
         q.conf[j] = conf;
         pred = chosen;
+        picked[j] = tok;
       }
     }
     __syncthreads();

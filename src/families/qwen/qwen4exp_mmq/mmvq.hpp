@@ -45,6 +45,17 @@ void mul_mat_vec_q4k_sketch_rows_dispatch(
     uint32_t* counters, int k, int rows, int tokens, int input_stride,
     int output_stride, float margin, hipStream_t stream);
 
+// The same for the Q6_K output head: rows within `margin` of the largest
+// sketch logit get mul_mat_q6k_head_wmma_dispatch's logit bit for bit.
+void mul_mat_vec_q6k_sketch_rows_dispatch(
+    const void* codes, const void* scales, const float* row_scales,
+    const void* weights, const block_q8_1* input, float* output,
+    uint32_t* counters, int k, int rows, int tokens, int input_stride,
+    int output_stride, float margin, hipStream_t stream);
+void sketch_q6k_build_dispatch(const void* weights, void* codes, void* scales,
+                               float* row_scales, int k, int rows,
+                               hipStream_t stream);
+
 void mul_mat_vec_q4k_sketch_dispatch(const void* codes, const void* scales,
                                      const float* row_scales,
                                      const void* weights,

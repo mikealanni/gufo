@@ -158,6 +158,9 @@ void Top16OfList(hipStream_t s, const float* v, const int* id, int rows,
 /// successor rows of every candidate, the predecessor rows of every
 /// candidate (a proposal's choice is the next one's predecessor) and of the
 /// anchor.
+struct TokenPenalty {
+  unsigned token, generated, repeated;
+};
 struct SelectSeq {
   const float* vals;  // [7][16]
   const int* ids;     // [7][16]
@@ -173,6 +176,11 @@ struct SelectSeq {
   float top_p;
   float min_p;
   float u[7];
+  /// Sampled: the target's penalties on the scores, by ascending token
+  /// (device; the block's own picks count too). Any proposal stays exact.
+  const TokenPenalty* penalties = nullptr;
+  int penalty_count = 0;
+  float repeat = 1.f, frequency = 0.f, presence = 0.f;
 };
 inline constexpr int kMaxSelect = 8;
 struct SelectBatch {

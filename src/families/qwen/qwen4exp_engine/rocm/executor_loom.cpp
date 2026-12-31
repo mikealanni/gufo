@@ -264,6 +264,13 @@ void Executor::ImportLoomRegion(const std::uint8_t* image,
   }
 }
 
+void Executor::ReleaseLoomImage() const {
+  if (loom_reg_ptr_ != nullptr)
+    (void)hipHostUnregister(const_cast<std::uint8_t*>(loom_reg_ptr_));
+  loom_reg_ptr_ = nullptr;
+  loom_reg_len_ = 0;
+}
+
 bool Executor::PrepareLoomGpuImport(const Session& session,
                                     std::span<const std::uint8_t> image,
                                     std::span<const std::int32_t> tokens,
@@ -285,10 +292,7 @@ bool Executor::PrepareLoomGpuImport(const Session& session,
     return false;
   }
   if (image.data() != loom_reg_ptr_ || image.size() > loom_reg_len_) {
-    if (loom_reg_ptr_)
-      (void)hipHostUnregister(const_cast<std::uint8_t*>(loom_reg_ptr_));
-    loom_reg_ptr_ = nullptr;
-    loom_reg_len_ = 0;
+    ReleaseLoomImage();
     if (!Check(hipHostRegister(const_cast<std::uint8_t*>(image.data()),
                                image.size(),
                                hipHostRegisterMapped | hipHostRegisterPortable |

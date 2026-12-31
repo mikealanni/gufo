@@ -671,16 +671,16 @@ bool Executor::MtpHeads(std::span<const MtpHeadItem> items,
                                        (slot[i] - subset_rows) * vocab;
   };
   const Scratch base = s_;
-  // Rows that only want a greedy token read the prefix through its two-bit
-  // sketch, as one-session drafts do (DraftLogits).
-  bool greedy_subset = subset_rows != 0;
+  // Rows that want a greedy token or sampling candidates read the prefix
+  // through its two-bit sketch, as one-session drafts do (DraftLogits).
+  bool sketch_subset = subset_rows != 0;
   for (std::uint32_t i = 0; i < n; ++i)
-    if (slot[i] < subset_rows && (items[i].output.candidates != nullptr ||
-                                  items[i].output.token == nullptr))
-      greedy_subset = false;
+    if (slot[i] < subset_rows && items[i].output.candidates == nullptr &&
+        items[i].output.token == nullptr)
+      sketch_subset = false;
   const auto prefix_logits = [&](float* staged) {
     bool sketched = false;
-    if (greedy_subset &&
+    if (sketch_subset &&
         !DraftSketchLogits(base.mixed, subset_rows, staged, &sketched, error))
       return false;
     return sketched ||

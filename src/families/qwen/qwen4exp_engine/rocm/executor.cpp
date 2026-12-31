@@ -598,6 +598,10 @@ void Session::Reset(bool reuse_scratch) {
 }
 
 Executor::~Executor() {
+  if (loom_reg_ptr_ != nullptr) {
+    (void)hipStreamSynchronize(stream_);
+    ReleaseLoomImage();
+  }
   if (gdn_chunk_scratch_ != nullptr) {
     (void)hipStreamSynchronize(stream_);
     (void)hipFree(gdn_chunk_scratch_);
@@ -1145,6 +1149,30 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
       return nullptr;
     }
     const auto rows = std::min<std::size_t>(7, e->options_.max_speculative - 1);
+    if (const auto& head = e->model_->output_q6k();
+        rows != 0 && !head.empty() && head.cols == 2048) {
+      const std::size_t groups = std::size_t{head.rows} * (head.cols / 32);
+      auto& sketch = e->head_sketch_;
+      const auto counters =
+          static_cast<std::size_t>(qwen4exp_mmq_q4_K_sketch_counters());
+      sketch.scales = Alloc<std::uint8_t>(a, groups, error_msg);
+      sketch.row_scales = Alloc<float>(a, head.rows, error_msg);
+      sketch.counters = Alloc<std::uint32_t>(a, counters, error_msg);
+      sketch.codes = Alloc<std::uint64_t>(a, groups, error_msg);
+      if (sketch.scales == nullptr || sketch.row_scales == nullptr ||
+          sketch.counters == nullptr || sketch.codes == nullptr)
+        return nullptr;
+      if (qwen4exp_mmq_q6_K_sketch_build(
+              head.data, sketch.codes, sketch.scales, sketch.row_scales,
+              static_cast<int>(head.rows), static_cast<int>(head.cols),
+              e->stream_) != 0 ||
+          !Check(hipMemsetAsync(sketch.counters, 0,
+                                counters * sizeof(std::uint32_t), e->stream_),
+                 "output head sketch counters", error_msg) ||
+          !Check(hipStreamSynchronize(e->stream_), "output head sketch",
+                 error_msg))
+        return nullptr;
+    }
     if (rows != 0) {
       e->verification_ids_ = Alloc<std::uint32_t>(
           a, rows * MtpCandidateWorkspaceSize(c.vocab_size), error_msg);
@@ -1164,6 +1192,11 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
                      &e->verification_candidates_host_,
                      candidates * sizeof(sampling::LogitCandidate)),
                  "pinned verification candidates", error_msg) ||
+          !Check(
+              e->host_allocations_.Allocate(
+                  &e->verification_penalty_pinned_,
+                  rows * kCompactPenaltyLimit * sizeof(sampling::TokenPenalty)),
+              "pinned verification penalties", error_msg) ||
           !Check(hip::AllocateDevice(&e->verification_penalties_,
                                      rows * kCompactPenaltyLimit *
                                          sizeof(sampling::TokenPenalty)),

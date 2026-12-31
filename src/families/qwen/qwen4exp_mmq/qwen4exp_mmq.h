@@ -96,6 +96,17 @@ int qwen4exp_mmq_q4_K_sketch_rows_preq(const void* codes, const void* scales,
                                        uint32_t* counters, int M, int N, int K,
                                        int out_stride, float margin,
                                        hipStream_t stream);
+// The same for the Q6_K output head: rescored rows get
+// qwen4exp_mmq_q6_K_head_wmma_preq's logits.
+int qwen4exp_mmq_q6_K_sketch_rows_preq(const void* codes, const void* scales,
+                                       const float* row_scales, const void* W,
+                                       const void* X_q8, float* out,
+                                       uint32_t* counters, int M, int N, int K,
+                                       int out_stride, float margin,
+                                       hipStream_t stream);
+int qwen4exp_mmq_q6_K_sketch_build(const void* W, void* codes, void* scales,
+                                   float* row_scales, int M, int K,
+                                   hipStream_t stream);
 // Device counter words of the Q4_K draft head sketch.
 int qwen4exp_mmq_q4_K_sketch_counters(void);
 

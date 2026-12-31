@@ -97,6 +97,10 @@ struct Dflash2::Impl {
   // pinned transfers
   int* h_in = nullptr;
   char* h_out = nullptr;
+  /// kMaxPenalties entries per session.
+  static constexpr std::size_t kMaxPenalties = 8192;
+  d2::TokenPenalty* d_penalties = nullptr;
+  d2::TokenPenalty* h_penalties = nullptr;
   std::size_t h_out_bytes = 0;
 
   // Single-session Propose() HIP graph cache (Embed through DequantRows256).
@@ -151,6 +155,8 @@ struct Dflash2::Impl {
       (void)hipHostFree(h_in);
     if (h_out)
       (void)hipHostFree(h_out);
+    if (h_penalties)
+      (void)hipHostFree(h_penalties);
   }
 
   /// y[i] = W[i] x for `n` matrices of one input (F16 rows of `k`
@@ -311,6 +317,11 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.d_tok = D.Alloc<int>(R);
     D.d_conf = D.Alloc<float>(R);
     D.d_mass = D.Alloc<unsigned>(R * d2::kTopK);
+    constexpr std::size_t kPenalties = d2::kMaxSelect * Impl::kMaxPenalties;
+    D.d_penalties = D.Alloc<d2::TokenPenalty>(kPenalties);
+    Check(hipHostMalloc(reinterpret_cast<void**>(&D.h_penalties),
+                        kPenalties * sizeof(d2::TokenPenalty)),
+          "drafter penalties");
     // GEMV activation scratch: kInjectRows rows of up to feat() inputs
     const std::size_t qrows = kInjectRows;
     D.qa = D.Alloc<char>(qrows * sh.feat());
@@ -852,6 +863,24 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
     q.top_p = req[g].top_p;
     q.min_p = req[g].min_p;
     std::memcpy(q.u, req[g].u.data(), sizeof q.u);
+    const auto& penalties = req[g].penalties;
+    if (req[g].sampled && penalties.size() <= Impl::kMaxPenalties) {
+      const std::size_t at =
+          static_cast<std::size_t>(sb.count - 1) * Impl::kMaxPenalties;
+      static_assert(sizeof(d2::TokenPenalty) == sizeof(sampling::TokenPenalty));
+      if (!penalties.empty()) {
+        std::memcpy(D.h_penalties + at, penalties.data(),
+                    penalties.size_bytes());
+        Check(hipMemcpyAsync(D.d_penalties + at, D.h_penalties + at,
+                             penalties.size_bytes(), hipMemcpyHostToDevice, s),
+              "drafter penalties");
+      }
+      q.penalties = D.d_penalties + at;
+      q.penalty_count = static_cast<int>(penalties.size());
+      q.repeat = req[g].repeat;
+      q.frequency = req[g].frequency;
+      q.presence = req[g].presence;
+    }
   }
   d2::Select(s, D.softcap, sb);
   // one transfer: tokens, confidences, candidate ids, masses (hrows rows)

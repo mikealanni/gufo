@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <gufo/ext/sampling.hpp>
 #include <memory>
 #include <span>
 #include <string>
@@ -152,6 +153,9 @@ public:
     /// greedy drafts too (Session::D2Constrain).
     bool constrained = false;
     float temperature = 1.f, top_p = 1.f, min_p = 0.f;
+    /// The target's penalties once the anchor is accepted; read by Propose.
+    std::span<const sampling::TokenPenalty> penalties{};
+    float repeat = 1.f, frequency = 0.f, presence = 0.f;
     std::array<float, kMaxDraft> u{};
     /// Independent uniforms for a draft the grammar refuses
     /// (FitDflash2Block).

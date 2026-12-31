@@ -129,6 +129,9 @@ bool Executor::Run(Session& session, std::uint64_t key, bool graph,
   }
   if (synchronize && std::exchange(step_prefetch_, false))
     PrefetchStep();
+  if (synchronize && verify_sampler_ != nullptr &&
+      !QueueStagedCandidates(error_msg))
+    return false;
   return !synchronize || Drained("forward", error_msg);
 }
 
@@ -361,7 +364,8 @@ bool Executor::Forward(Session& session, std::span<const std::int32_t> tokens,
       (static_cast<std::uint64_t>(sparse) << 33) |
       (std::uint64_t{logits != nullptr} << 34) | (std::uint64_t{chain} << 36) |
       (std::uint64_t{fused_steer} << 37) |
-      (std::uint64_t{verify_argmax_wanted_ && speculative} << 38);
+      (std::uint64_t{verify_argmax_wanted_ && speculative} << 38) |
+      (std::uint64_t{sketch_head_} << 39);
   if (fused_steer &&
       session.steer_graph_identity_ != plan->SteeringGraphIdentity()) {
     for (auto it = session.graphs_.begin(); it != session.graphs_.end();) {
@@ -1966,6 +1970,8 @@ bool Executor::RestoreSnapshot(Session& session,
     session.Reset();
     return false;
   }
+  if (loom_img != nullptr)
+    ReleaseLoomImage();
   if (fork_transfer)
     fork_transfer->Finish();
   session.RestoreVisionLayout(layout, stream_);
@@ -2160,6 +2166,54 @@ bool Executor::SampledMtpCandidates(
     AssignError(error_msg, "invalid compact MTP verification request");
     return false;
   }
+  if (!QueueVerificationCandidates(sampler, drafts, error_msg) ||
+      !Drained("compact verification", error_msg))
+    return false;
+  VerificationCandidateRows(output);
+  return true;
+}
+
+void Executor::StageVerificationCandidates(
+    const sampling::SamplerState* sampler,
+    std::span<const std::int32_t> drafts) const noexcept {
+  verify_sampler_ = sampler;
+  verify_drafts_ = drafts;
+  verify_candidates_queued_ = false;
+}
+
+bool Executor::QueueStagedCandidates(std::string* error_msg) const {
+  const auto* sampler = std::exchange(verify_sampler_, nullptr);
+  const auto drafts = std::exchange(verify_drafts_, {});
+  if (drafts.empty() || drafts.size() > 7 ||
+      drafts.size() >= options_.max_speculative ||
+      verification_ids_ == nullptr || !CanCompactMtpVerification(*sampler))
+    return true;
+  verify_candidates_queued_ =
+      QueueVerificationCandidates(*sampler, drafts, error_msg);
+  return verify_candidates_queued_;
+}
+
+bool Executor::TakeVerificationCandidates(
+    std::span<std::span<const sampling::LogitCandidate>> output) const {
+  if (!std::exchange(verify_candidates_queued_, false))
+    return false;
+  VerificationCandidateRows(output);
+  return true;
+}
+
+void Executor::VerificationCandidateRows(
+    std::span<std::span<const sampling::LogitCandidate>> output) const {
+  const auto& offsets = verification_offsets_;
+  for (std::size_t row = 0; row < output.size(); ++row)
+    output[row] = {
+        verification_candidates_host_ + row * kMtpCandidates + offsets[row],
+        kMtpCandidates + offsets[row + 1] - offsets[row]};
+}
+
+bool Executor::QueueVerificationCandidates(
+    const sampling::SamplerState& sampler, std::span<const std::int32_t> drafts,
+    std::string* error_msg) const {
+  const auto rows = drafts.size();
   auto& penalties = verification_penalty_host_;
   penalties.clear();
   GreedyPenaltyRows batch{};
@@ -2225,11 +2279,13 @@ bool Executor::SampledMtpCandidates(
     }
   }
   batch.penalties = verification_penalties_;
+  std::ranges::copy(penalties, verification_penalty_pinned_);
   if (!penalties.empty() &&
-      !Check(hipMemcpyAsync(verification_penalties_, penalties.data(),
-                            penalties.size() * sizeof(penalties[0]),
-                            hipMemcpyHostToDevice, stream_),
-             "compact verification penalties", error_msg))
+      !Check(
+          hipMemcpyAsync(verification_penalties_, verification_penalty_pinned_,
+                         penalties.size() * sizeof(penalties[0]),
+                         hipMemcpyHostToDevice, stream_),
+          "compact verification penalties", error_msg))
     return false;
   VerificationCandidates(VerificationLogits(), batch, verification_ids_,
                          verification_scratch_ids_, verification_candidates_,
@@ -2237,19 +2293,15 @@ bool Executor::SampledMtpCandidates(
                          mask_active ? verification_allowed_masks_ : nullptr,
                          mask_stride, mask_active);
   const auto count = rows * kMtpCandidates + penalties.size();
-  const bool copied = Check(
-      hipMemcpyAsync(verification_candidates_host_, verification_candidates_,
-                     count * sizeof(sampling::LogitCandidate),
-                     hipMemcpyDeviceToHost, stream_),
-      "compact verification candidates", error_msg);
-  const bool completed = Drained("compact verification", error_msg);
-  if (!copied || !completed)
+  std::ranges::copy(batch.offsets, verification_offsets_.begin());
+  if (!Check(hipMemcpyAsync(verification_candidates_host_,
+                            verification_candidates_,
+                            count * sizeof(sampling::LogitCandidate),
+                            hipMemcpyDeviceToHost, stream_),
+             "compact verification candidates", error_msg)) {
+    (void)hipStreamSynchronize(stream_);
     return false;
-  for (std::size_t row = 0; row < rows; ++row)
-    output[row] = {
-        verification_candidates_host_ + row * kMtpCandidates +
-            batch.offsets[row],
-        kMtpCandidates + batch.offsets[row + 1] - batch.offsets[row]};
+  }
   return true;
 }
 
