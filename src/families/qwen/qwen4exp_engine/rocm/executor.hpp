@@ -862,6 +862,9 @@ public:
       Session& session, std::span<std::uint8_t> image,
       std::span<const std::int32_t> tokens, std::size_t held,
       std::string* error_msg) const;
+  /// Brings the n-gram rows of tokens [first, last) into the file cache.
+  void AdviseNgramRows(std::span<const std::int32_t> tokens, std::size_t first,
+                       std::size_t last) const;
   [[nodiscard]] static bool LoomImageHasRow(std::size_t image_bytes,
                                             std::size_t tokens);
   /// Final-norm and vocabulary logits for one Loom residual row (bf16).

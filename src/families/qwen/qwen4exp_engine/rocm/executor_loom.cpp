@@ -308,6 +308,18 @@ std::uint8_t* Executor::RegisterLoomImage(std::span<const std::uint8_t> image,
   return static_cast<std::uint8_t*>(dev);
 }
 
+void Executor::AdviseNgramRows(std::span<const std::int32_t> tokens,
+                               std::size_t first, std::size_t last) const {
+  if (ngram_ == nullptr)
+    return;
+  NgramHistory history;
+  for (std::size_t i = 0; i < history.prev.size() && i < first; ++i)
+    history.prev[i] = tokens[first - 1 - i];
+  std::vector<std::uint32_t> rows((last - first) * config().ple_heads);
+  HashNgramRows(config(), history, tokens.subspan(first, last - first), rows);
+  ngram_->AdviseRows(rows);
+}
+
 std::size_t Executor::ExportLoomImage(Session& session,
                                       std::span<std::uint8_t> image,
                                       std::span<const std::int32_t> tokens,

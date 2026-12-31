@@ -1,0 +1,208 @@
+--- a/runtime/src/iree/hal/driver/amd/gpu/queue/file_transfer.c
++++ b/runtime/src/iree/hal/driver/amd/gpu/queue/file_transfer.c
+@@ -14,6 +14,11 @@
+ #include "iree/hal/driver/amd/status.h"
+ #include "iree/hal/utils/memory_file.h"
+ 
++#include <errno.h>
++#include <pthread.h>
++#include <stdlib.h>
++#include <unistd.h>
++
+ #define IREE_HAL_AMD_GPU_FILE_WINDOW_CAPACITY 32
+ #define IREE_HAL_AMD_GPU_FILE_DRAINING (INT64_C(1) << 32)
+ #define IREE_HAL_AMD_GPU_FILE_METADATA_READY (INT64_C(1) << 33)
+@@ -945,6 +950,180 @@
+   }
+ }
+ 
++// Row gather: a long list of small rows from one native file into host-mapped
++// memory is read in place by a few threads. The staged route would issue one
++// device copy per row.
++#define IREE_HAL_AMD_GPU_FILE_GATHER_MIN_RECORDS 256
++#define IREE_HAL_AMD_GPU_FILE_GATHER_CHUNK 256
++#define IREE_HAL_AMD_GPU_FILE_GATHER_THREADS 32
++
++typedef struct iree_hal_amd_gpu_file_gather_t {
++  iree_hal_amd_gpu_file_transfer_t* operation;
++  const iree_hal_file_transfer_record_t* records;
++  iree_hal_buffer_mapping_t mapping;
++  uint64_t file_offset;
++  uint64_t file_length;
++  uint64_t count;
++  int fd;
++  iree_atomic_int64_t next;
++  iree_atomic_int32_t error;
++  iree_atomic_int32_t users;
++} iree_hal_amd_gpu_file_gather_t;
++
++static struct {
++  pthread_mutex_t mutex;
++  pthread_cond_t wake;
++  iree_hal_amd_gpu_file_gather_t* job;
++  uint64_t serial;
++  int threads;
++} g_file_gather = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
++
++static void iree_hal_amd_gpu_file_gather_run(
++    iree_hal_amd_gpu_file_gather_t* job) {
++  const uint64_t capacity = job->mapping.contents.data_length;
++  for (;;) {
++    const uint64_t begin = (uint64_t)iree_atomic_fetch_add(
++        &job->next, IREE_HAL_AMD_GPU_FILE_GATHER_CHUNK,
++        iree_memory_order_relaxed);
++    if (begin >= job->count) return;
++    const uint64_t end =
++        iree_min(job->count, begin + IREE_HAL_AMD_GPU_FILE_GATHER_CHUNK);
++    for (uint64_t i = begin; i < end; ++i) {
++      const uint64_t* words = job->records[i].words;
++      const uint64_t length = words[2];
++      if (!length) continue;
++      if (words[0] > job->file_length ||
++          length > job->file_length - words[0] || words[1] > capacity ||
++          length > capacity - words[1]) {
++        iree_atomic_store(&job->error, ERANGE, iree_memory_order_relaxed);
++        continue;
++      }
++      uint64_t done = 0;
++      while (done < length) {
++        const ssize_t n =
++            pread(job->fd, job->mapping.contents.data + words[1] + done,
++                  length - done, (off_t)(job->file_offset + words[0] + done));
++        if (n > 0) {
++          done += (uint64_t)n;
++        } else if (n == 0 || errno != EINTR) {
++          iree_atomic_store(&job->error, n ? errno : EIO,
++                            iree_memory_order_relaxed);
++          break;
++        }
++      }
++    }
++  }
++}
++
++static void iree_hal_amd_gpu_file_gather_leave(
++    iree_hal_amd_gpu_file_gather_t* job) {
++  if (iree_atomic_fetch_sub(&job->users, 1, iree_memory_order_acq_rel) != 1) {
++    return;
++  }
++  iree_hal_amd_gpu_file_transfer_t* operation = job->operation;
++  const int error = iree_atomic_load(&job->error, iree_memory_order_relaxed);
++  iree_status_t status =
++      error ? iree_make_status(iree_status_code_from_errno(error),
++                               "reading file rows failed")
++            : iree_hal_buffer_mapping_flush_range(
++                  &job->mapping, 0, job->mapping.contents.data_length);
++  status = iree_status_join(status, iree_hal_buffer_unmap_range(&job->mapping));
++  free(job);
++  if (iree_status_is_ok(status)) {
++    operation->executor->add_effects(
++        operation->executor->queue,
++        (iree_hal_memory_effects_t){
++            IREE_HAL_MEMORY_EFFECT_GLOBAL_ACQUIRE_FROM_SYSTEM},
++        operation->after);
++  }
++  iree_hal_amd_gpu_file_transfer_complete(operation, status);
++}
++
++static void* iree_hal_amd_gpu_file_gather_thread(void* arg) {
++  (void)arg;
++  uint64_t seen = 0;
++  for (;;) {
++    pthread_mutex_lock(&g_file_gather.mutex);
++    while (!g_file_gather.job || g_file_gather.serial == seen) {
++      pthread_cond_wait(&g_file_gather.wake, &g_file_gather.mutex);
++    }
++    iree_hal_amd_gpu_file_gather_t* job = g_file_gather.job;
++    seen = g_file_gather.serial;
++    iree_atomic_fetch_add(&job->users, 1, iree_memory_order_relaxed);
++    pthread_mutex_unlock(&g_file_gather.mutex);
++    iree_hal_amd_gpu_file_gather_run(job);
++    // Every row is claimed: stop admitting threads before the last one leaves.
++    pthread_mutex_lock(&g_file_gather.mutex);
++    if (g_file_gather.job == job) {
++      g_file_gather.job = NULL;
++      iree_atomic_fetch_sub(&job->users, 1, iree_memory_order_relaxed);
++    }
++    pthread_mutex_unlock(&g_file_gather.mutex);
++    iree_hal_amd_gpu_file_gather_leave(job);
++  }
++  return NULL;
++}
++
++// Takes ownership of the operation when it returns true.
++static bool iree_hal_amd_gpu_file_gather_begin(
++    iree_hal_amd_gpu_file_transfer_t* operation,
++    const iree_hal_file_transfer_record_t* records, uint64_t count) {
++  const iree_hal_file_transfer_batch_t* batch = &operation->batch;
++  if (operation->access != IREE_HAL_MEMORY_ACCESS_READ || operation->before ||
++      count < IREE_HAL_AMD_GPU_FILE_GATHER_MIN_RECORDS ||
++      batch->files.count != 1 || batch->buffers.count != 1 ||
++      operation->files[0].kind != IREE_HAL_AMD_GPU_FILE_BINDING_ASYNC ||
++      operation->files[0].async.handle->primitive.type !=
++          IREE_ASYNC_PRIMITIVE_TYPE_FD) {
++    return false;
++  }
++  for (uint64_t i = 0; i < count; ++i) {
++    if (records[i].words[2] && records[i].words[3]) return false;
++  }
++  iree_hal_amd_gpu_file_gather_t* job = calloc(1, sizeof(*job));
++  if (!job) return false;
++  const iree_hal_buffer_binding_t target = batch->buffers.bindings[0];
++  iree_status_t status = iree_hal_buffer_map_range(
++      target.buffer, IREE_HAL_MAPPING_MODE_SCOPED, IREE_HAL_MEMORY_ACCESS_WRITE,
++      IREE_HAL_BUFFER_MAP_FLAG_NONE, target.offset, target.length,
++      &job->mapping);
++  if (!iree_status_is_ok(status)) {
++    iree_status_free(status);
++    free(job);
++    return false;
++  }
++  job->operation = operation;
++  job->records = records;
++  job->count = count;
++  job->file_offset = batch->files.bindings[0].offset;
++  job->file_length = batch->files.bindings[0].length;
++  job->fd = operation->files[0].async.handle->primitive.value.fd;
++  iree_atomic_store(&job->users, 1, iree_memory_order_relaxed);
++  pthread_mutex_lock(&g_file_gather.mutex);
++  while (g_file_gather.threads < IREE_HAL_AMD_GPU_FILE_GATHER_THREADS) {
++    pthread_t thread;
++    if (pthread_create(&thread, NULL, iree_hal_amd_gpu_file_gather_thread,
++                       NULL)) {
++      break;
++    }
++    pthread_detach(thread);
++    ++g_file_gather.threads;
++  }
++  const bool busy = g_file_gather.job != NULL || !g_file_gather.threads;
++  if (!busy) {
++    g_file_gather.job = job;
++    ++g_file_gather.serial;
++    pthread_cond_broadcast(&g_file_gather.wake);
++  }
++  pthread_mutex_unlock(&g_file_gather.mutex);
++  if (busy) {
++    iree_status_free(iree_hal_buffer_unmap_range(&job->mapping));
++    free(job);
++    return false;
++  }
++  return true;
++}
++
+ static void iree_hal_amd_gpu_file_pipeline_begin(void* user_data,
+                                                  iree_status_t status) {
+   iree_hal_amd_gpu_file_transfer_t* operation = user_data;
+@@ -989,6 +1168,12 @@
+       }
+     }
+   }
++  if (iree_status_is_ok(status) && !download &&
++      list->type == IREE_HAL_FILE_TRANSFER_LIST_TYPE_INDIRECT &&
++      iree_hal_amd_gpu_file_gather_begin(operation, iterator.records,
++                                         iterator.count)) {
++    return;
++  }
+   iree_hal_file_transfer_range_t first = {0};
+   if (iree_status_is_ok(status)) {
+     status = iree_hal_file_transfer_iterator_peek(&iterator, &first);

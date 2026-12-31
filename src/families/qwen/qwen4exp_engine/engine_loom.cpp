@@ -17,6 +17,8 @@
 #include <fstream>
 #include <future>
 #include <mutex>
+#include <stop_token>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -51,6 +53,10 @@ constexpr bool LoomContinueIsFaster(std::size_t sent, std::size_t tail) {
 /// Copying the engine's state into Loom costs as much as reading this many
 /// tokens there.
 constexpr std::size_t kLoomPushTokens = 450;
+/// Threads that fetch the prompt's n-gram rows ahead of Loom, which reads them
+/// from the same file, and the tokens each takes at a time.
+constexpr std::size_t kLoomRowThreads = 16;
+constexpr std::size_t kLoomRowChunk = 128;
 constexpr std::size_t kLoomHotImageBytes = 512ull << 20;
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
@@ -541,6 +547,19 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   const std::size_t prefix =
       loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
   const auto loom_start = std::chrono::steady_clock::now();
+  std::atomic<std::size_t> next_row{common};
+  std::vector<std::jthread> row_threads;
+  for (std::size_t i = 0; i < kLoomRowThreads; ++i) {
+    row_threads.emplace_back([&](const std::stop_token& stop) {
+      while (!stop.stop_requested()) {
+        const std::size_t first = next_row.fetch_add(kLoomRowChunk);
+        if (first >= prefix)
+          return;
+        model_->executor_->AdviseNgramRows(
+            prompt, first, std::min(first + kLoomRowChunk, prefix));
+      }
+    });
+  }
   std::size_t pushed = 0;
   if (loom_continue && LoomPushes(prefix, LoomSidecar::Get().ResidentPrefix(
                                               prompt.first(prefix)))) {

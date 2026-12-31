@@ -178,6 +178,9 @@ public:
                                std::span<const NgramGatherOwner> owners = {});
   [[nodiscard]] bool WaitRead();
 
+  /// Asks the OS to bring rows into its file cache without waiting for them.
+  void AdviseRows(std::span<const std::uint32_t> rows) const noexcept;
+
   /// The storage holding the rows; probes their read latency only when the
   /// OS does not say and the rows are contiguous (split rows have no single
   /// range to sample, so they stay unknown). Call before serving: the probe

@@ -656,6 +656,19 @@ bool NgramTable::StartRead(std::span<const std::uint32_t> rows,
   return true;
 }
 
+void NgramTable::AdviseRows(
+    std::span<const std::uint32_t> rows) const noexcept {
+  if constexpr (platform::kAdviseReachesOs) {
+    if (resident_ || read_row_)
+      return;
+    for (const std::uint32_t row : rows) {
+      platform::Advise(file_, platform::AdviseHint::kWillNeed,
+                       base_offset_ + std::uint64_t{row} * row_bytes_,
+                       row_bytes_);
+    }
+  }
+}
+
 bool NgramTable::WaitRead() {
   std::unique_lock<std::mutex> lock(mutex_);
   if (!active_) {
