@@ -32,6 +32,7 @@
 #include "iree/tooling/device_util.h"
 #include "loom/runtime/device/device.h"
 #include "loom/runtime/execution/execution.h"
+#include "loom/runtime/execution/workspace.h"
 #include "loom/runtime/host/host.h"
 #include "loom/runtime/storage/memory.h"
 #include "loom/runtime/storage/snapshot.h"
@@ -139,6 +140,8 @@ struct loom_text_embed_t {
   // Reserved consumed-position high-water per row; zero when unreserved.
   uint64_t* extents;
   loom_serve_text_model_t* model;
+  // Step size whose working memory the pool holds, zero before the first.
+  size_t workspace_step;
   // The package's image component and its projector, when it has vision.
   loom_service_finite_component_t* image;
   loom_serve_text_media_projector_t* projector;
@@ -1274,6 +1277,31 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_reset(loom_text_embed_t* embed,
                loom_serve_text_row_reset(loom_text_embed_row(embed, row)));
 }
 
+// Every prefill step size has working memory of its own (3 to 6 GB), and the
+// pool keeps each one mapped. Unmaps the last size's before another size runs,
+// so that all sizes share the same pages.
+static iree_status_t loom_text_embed_share_workspace(loom_text_embed_t* embed,
+                                                     size_t count) {
+  const size_t kFineTokens = 512;
+  const size_t kSmallTokens = 1024;
+  if (count <= kSmallTokens) {
+    return iree_ok_status();
+  }
+  size_t step = (count + kFineTokens - 1) / kFineTokens * kFineTokens;
+  if (step <= embed->prefill_capacity / 2) {
+    step = iree_math_round_up_to_pow2_u64(count);
+  }
+  if (step == embed->workspace_step) {
+    return iree_ok_status();
+  }
+  embed->workspace_step = step;
+  iree_device_size_t retained_bytes = 0;
+  return loom_runtime_workspace_trim(
+      loom_runtime_pool_workspace(
+          loom_runtime_device_group_pool_at(embed->group, 0)),
+      &retained_bytes);
+}
+
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill(loom_text_embed_t* embed,
                                                        uint32_t row,
                                                        const int32_t* tokens,
@@ -1282,7 +1310,10 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill(loom_text_embed_t* embed,
   iree_status_t status = iree_ok_status();
   for (size_t offset = 0; offset < count && iree_status_is_ok(status);) {
     const size_t chunk = iree_min(count - offset, embed->prefill_capacity);
-    status = loom_serve_text_row_prefill(handle, chunk, tokens + offset);
+    status = loom_text_embed_share_workspace(embed, chunk);
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_text_row_prefill(handle, chunk, tokens + offset);
+    }
     offset += chunk;
     embed->last_residual_row = (uint32_t)(chunk - 1);
   }
@@ -2654,7 +2685,10 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill_request(
                    ? loom_serve_text_media_request_input(request->media)
                    : NULL,
   };
-  iree_status_t status = loom_serve_text_model_epoch(embed->model, 1, &span);
+  iree_status_t status = loom_text_embed_share_workspace(embed, count);
+  if (iree_status_is_ok(status)) {
+    status = loom_serve_text_model_epoch(embed->model, 1, &span);
+  }
   if (iree_status_is_ok(status) && request->media) {
     loom_serve_text_media_request_consume(request->media, offset + count);
   }
