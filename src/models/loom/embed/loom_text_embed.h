@@ -229,6 +229,13 @@ int loom_text_embed_checkpoint_export(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,
     uint8_t* image, size_t capacity, size_t* out_size,
     loom_text_embed_checkpoint_info_t* out_info);
+
+// As loom_text_embed_checkpoint_export, for an image that already holds the
+// pages before first_page.
+int loom_text_embed_checkpoint_export_from(
+    loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,
+    uint32_t first_page, uint8_t* image, size_t capacity, size_t* out_size,
+    loom_text_embed_checkpoint_info_t* out_info);
 // Reads [offset, offset + length) of a resident checkpoint's image.
 int loom_text_embed_checkpoint_read(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* checkpoint,

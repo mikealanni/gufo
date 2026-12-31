@@ -1707,9 +1707,12 @@ bool Executor::RestoreSnapshot(Session& session,
   if (!EnsureKv(session, h.position, h.mtp_position, error_msg))
     return false;
   // The payload overwrites these rows: never in a page a checkpoint shares.
-  if (!UnshareKv(session, false, 0, h.position, 0, 0, h.blocks, 0, error_msg) ||
-      !UnshareKv(session, true, 0, h.mtp_position, 0, 0, h.mtp_blocks, 0,
-                 error_msg))
+  const std::array<std::uint32_t, 4> loom_keep =
+      loom_gpu_image_ != nullptr ? loom_keep_ : std::array<std::uint32_t, 4>{};
+  if (!UnshareKv(session, false, loom_keep[0], h.position, loom_keep[0],
+                 loom_keep[2], h.blocks, loom_keep[2], error_msg) ||
+      !UnshareKv(session, true, loom_keep[1], h.mtp_position, loom_keep[1],
+                 loom_keep[3], h.mtp_blocks, loom_keep[3], error_msg))
     return false;
   if (h.position - h.blocks * h.compress_ratio > session.index_capacity_) {
     AssignError(error_msg, "unpooled indexer rows exceed the ring capacity");
@@ -1804,6 +1807,12 @@ bool Executor::RestoreSnapshot(Session& session,
     draft_keep = common[1];
     trunk_blocks = common[2];
     draft_blocks = common[3];
+  }
+  if (loom_gpu_image_ != nullptr) {
+    trunk_keep = loom_keep[0];
+    draft_keep = loom_keep[1];
+    trunk_blocks = loom_keep[2];
+    draft_blocks = loom_keep[3];
   }
   trunk_blocks = h.compress_ratio
                      ? std::min(trunk_blocks, trunk_keep / h.compress_ratio)
@@ -1970,8 +1979,6 @@ bool Executor::RestoreSnapshot(Session& session,
     session.Reset();
     return false;
   }
-  if (loom_img != nullptr)
-    ReleaseLoomImage();
   if (fork_transfer)
     fork_transfer->Finish();
   session.RestoreVisionLayout(layout, stream_);

@@ -847,15 +847,21 @@ public:
                                       std::size_t prefix,
                                       std::string* error_msg) const;
   /// Header-only payload for a GPU import of a registered Loom image.
-  [[nodiscard]] bool PrepareLoomGpuImport(const Session& session,
-                                          std::span<const std::uint8_t> image,
-                                          std::span<const std::int32_t> tokens,
-                                          std::vector<std::uint8_t>* out,
-                                          std::size_t prefix,
-                                          std::uint64_t* payload_bytes,
-                                          std::string* error_msg) const;
+  [[nodiscard]] bool PrepareLoomGpuImport(
+      const Session& session, std::span<const std::uint8_t> image,
+      std::size_t image_capacity, std::span<const std::int32_t> tokens,
+      std::vector<std::uint8_t>* out, std::size_t prefix,
+      std::uint64_t* payload_bytes, std::size_t keep,
+      std::string* error_msg) const;
   /// Whether a Loom image for `tokens` ends with the last residual row.
   static void SetLoomDraftLayout(bool draft);
+  /// Writes the session's state to `image` as Loom stores it, the reverse of
+  /// PrepareLoomGpuImport, except the pages of its first `held` tokens, which
+  /// the image already has. Returns the image bytes, or 0 on failure.
+  [[nodiscard]] std::size_t ExportLoomImage(
+      Session& session, std::span<std::uint8_t> image,
+      std::span<const std::int32_t> tokens, std::size_t held,
+      std::string* error_msg) const;
   [[nodiscard]] static bool LoomImageHasRow(std::size_t image_bytes,
                                             std::size_t tokens);
   /// Final-norm and vocabulary logits for one Loom residual row (bf16).
@@ -961,12 +967,18 @@ private:
   friend class ext::qwen::qwen4exp::DefaultStages;
 
   mutable const std::uint8_t* loom_gpu_image_ = nullptr;
+  /// Trunk rows, draft rows, trunk blocks and draft blocks the next Loom
+  /// import leaves as the session has them.
+  mutable std::array<std::uint32_t, 4> loom_keep_{};
   mutable const std::uint8_t* loom_reg_ptr_ = nullptr;
   mutable std::size_t loom_reg_len_ = 0;
   /// Ends the image's GPU registration. The kernel evicts this process's
   /// queues whenever it reclaims or compacts registered shared memory, even
   /// pinned, so the image stays registered only while it is imported.
   void ReleaseLoomImage() const;
+  [[nodiscard]] std::uint8_t* RegisterLoomImage(
+      std::span<const std::uint8_t> image, std::size_t capacity,
+      std::string* error_msg) const;
   Executor() = default;
 
   /// One session's state as the core allocates it (mem::SessionState), and

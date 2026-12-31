@@ -1980,12 +1980,16 @@ static void* loom_stage_run(void* arg) {
   return NULL;
 }
 
+#define LOOM_IMAGE_IMPORT_STEP (512ull << 20)
+
+// The imported image stays registered and grows in whole steps: registering
+// it again for every checkpoint costs more than copying into it.
 static bool loom_text_embed_direct_export(
     loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
-    uint8_t* image) {
+    uint8_t* image, iree_device_size_t capacity, bool upload) {
   iree_device_size_t total = 0;
   for (iree_host_size_t i = 0; i < plan->count; ++i)
-    total += plan->image[i].length;
+    total = iree_max(total, plan->image[i].offset + plan->image[i].length);
   static uint8_t* cached_ptr;
   static iree_device_size_t cached_len;
   static iree_hal_buffer_t* cached_imp;
@@ -1993,8 +1997,11 @@ static bool loom_text_embed_direct_export(
   struct timespec ta, tb, tc;
   clock_gettime(CLOCK_MONOTONIC, &ta);
   iree_status_t st = iree_ok_status();
-  const iree_device_size_t want = (total + 4095) & ~4095ull;
-  if (cached_imp && cached_ptr == image && cached_len == want) {
+  const iree_device_size_t need = (total + 4095) & ~4095ull;
+  const iree_device_size_t want =
+      iree_max(need, iree_min(capacity & ~4095ull,
+                              iree_device_align(need, LOOM_IMAGE_IMPORT_STEP)));
+  if (cached_imp && cached_ptr == image && cached_len >= need) {
     imp = cached_imp;
   } else {
     if (cached_imp) {
@@ -2024,13 +2031,15 @@ static bool loom_text_embed_direct_export(
     const loom_runtime_snapshot_range_t* d = &plan->device[i];
     regs[n] = (iree_hal_transfer_region_t){
         .row_length = d->length, .row_count = 1, .slice_count = 1};
+    iree_hal_buffer_t* device =
+        *loom_serve_text_state_allocation(state, d->buffer_index);
+    const iree_device_size_t at = plan->image[i].offset;
     ops[n] = (iree_hal_transfer_operation_t){
         .type = IREE_HAL_TRANSFER_OPERATION_TYPE_COPY,
-        .copy = {.source_buffer =
-                     *loom_serve_text_state_allocation(state, d->buffer_index),
-                 .source_offset = d->offset,
-                 .target_buffer = imp,
-                 .target_offset = plan->image[i].offset,
+        .copy = {.source_buffer = upload ? imp : device,
+                 .source_offset = upload ? at : d->offset,
+                 .target_buffer = upload ? device : imp,
+                 .target_offset = upload ? d->offset : at,
                  .region = &regs[n]}};
     if (++n == 64) {
       st = loom_runtime_execution_transfer(state->execution, n, ops, &comp);
@@ -2142,7 +2151,7 @@ static bool loom_text_embed_stage_export(
 // waits for the transfers.
 static iree_status_t loom_text_embed_image_transfer(
     loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
-    uint8_t* image, bool upload) {
+    uint8_t* image, iree_device_size_t capacity, bool upload) {
   if (!upload && getenv("LOOM_BIGTEST")) {
     for (int bi = 0; bi < LOOM_SERVE_TEXT_STORAGE_ALLOCATION_COUNT; ++bi) {
       iree_hal_buffer_t* bb = *loom_serve_text_state_allocation(state, bi);
@@ -2227,8 +2236,8 @@ static iree_status_t loom_text_embed_image_transfer(
       iree_status_ignore(st2);
     }
   }
-  if (!upload && getenv("LOOM_DIRECTEXPORT") &&
-      loom_text_embed_direct_export(state, plan, image))
+  if (getenv("LOOM_DIRECTEXPORT") &&
+      loom_text_embed_direct_export(state, plan, image, capacity, upload))
     return iree_ok_status();
   if (!upload && getenv("LOOM_STAGEEXPORT") &&
       loom_text_embed_stage_export(state, plan, image))
@@ -2296,6 +2305,14 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export(
     loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* handle,
     uint8_t* image, size_t capacity, size_t* out_size,
     loom_text_embed_checkpoint_info_t* out_info) {
+  return loom_text_embed_checkpoint_export_from(embed, handle, 0, image,
+                                                capacity, out_size, out_info);
+}
+
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export_from(
+    loom_text_embed_t* embed, const loom_text_embed_checkpoint_t* handle,
+    uint32_t first_page, uint8_t* image, size_t capacity, size_t* out_size,
+    loom_text_embed_checkpoint_info_t* out_info) {
   const loom_serve_text_checkpoint_t* checkpoint =
       (const loom_serve_text_checkpoint_t*)handle;
   loom_serve_text_state_t* state = loom_text_embed_state(embed);
@@ -2322,7 +2339,20 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_export(
                               "checkpoint image needs %" PRIu64 " bytes",
                               (uint64_t)size);
   } else {
-    status = loom_text_embed_image_transfer(state, &plan, image, false);
+    loom_text_embed_image_layout_t layout;
+    loom_text_embed_image_layout(embed, &layout);
+    const uint64_t held = layout.fixed_bytes + first_page * layout.page_bytes;
+    iree_host_size_t kept = 0;
+    for (iree_host_size_t i = 0; i < plan.count; ++i) {
+      const uint64_t at = plan.image[i].offset;
+      if (at >= layout.fixed_bytes && at < held)
+        continue;
+      plan.device[kept] = plan.device[i];
+      plan.image[kept++] = plan.image[i];
+    }
+    plan.count = kept;
+    status =
+        loom_text_embed_image_transfer(state, &plan, image, capacity, false);
     if (iree_status_is_ok(status) && getenv("LOOM_RESROW") &&
         size + 16384 <= capacity) {
       iree_hal_transfer_region_t region = {
@@ -2403,7 +2433,7 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_read(
                               (uint64_t)size);
   } else if (length) {
     loom_text_embed_image_plan_clip(&plan, offset, length);
-    status = loom_text_embed_image_transfer(state, &plan, out, false);
+    status = loom_text_embed_image_transfer(state, &plan, out, 0, false);
   }
   loom_text_embed_image_plan_free(state, &plan);
   EMBED_RETURN(embed, status);
@@ -2414,11 +2444,6 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_create(
     size_t size, loom_text_embed_checkpoint_t** out_checkpoint) {
   *out_checkpoint = NULL;
   loom_serve_text_state_t* state = loom_text_embed_state(embed);
-  if (!state->memory.buffers[1]) {
-    EMBED_RETURN(
-        embed, iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
-                                "checkpoint images need elastic pooled state"));
-  }
   if (info->position == 0 || info->position > state->storage.blocks_per_row *
                                                   state->storage.block_size) {
     EMBED_RETURN(embed, iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -2488,7 +2513,9 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_create(
   loom_text_embed_image_plan_t plan;
   status = loom_text_embed_image_plan(state, index, endpoint->recurrent_slot,
                                       needed, endpoint->blocks, &plan);
-  bool admitted = false;
+  // A fixed pool's backing is always there.
+  const bool fixed = !state->memory.buffers[1];
+  bool admitted = fixed;
   if (iree_status_is_ok(status) && loom_text_embed_image_size(&plan) != size) {
     status =
         iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
@@ -2496,12 +2523,12 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_create(
                          size, (uint64_t)loom_text_embed_image_size(&plan));
   }
   loom_runtime_memory_range_t* commitments = NULL;
-  if (iree_status_is_ok(status)) {
+  if (iree_status_is_ok(status) && !fixed) {
     status =
         iree_allocator_malloc_array(state->host_allocator, plan.count + 1,
                                     sizeof(*commitments), (void**)&commitments);
   }
-  if (iree_status_is_ok(status)) {
+  if (iree_status_is_ok(status) && !fixed) {
     iree_host_size_t count = 0;
     for (iree_host_size_t i = 0; i < plan.count; ++i) {
       loom_runtime_virtual_buffer_t* buffer =
@@ -2587,7 +2614,8 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_write(
   if (!iree_status_is_ok(status))
     EMBED_RETURN(embed, status);
   loom_text_embed_image_plan_clip(&plan, offset - first * page, length);
-  status = loom_text_embed_image_transfer(state, &plan, (uint8_t*)bytes, true);
+  status =
+      loom_text_embed_image_transfer(state, &plan, (uint8_t*)bytes, 0, true);
   loom_text_embed_image_plan_free(state, &plan);
   EMBED_RETURN(embed, status);
 }

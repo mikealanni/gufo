@@ -3,11 +3,13 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 extern "C" {
 #include "embed/loom_text_embed.h"
@@ -16,6 +18,20 @@ static double Ms(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 #define SYM(name) reinterpret_cast<decltype(&name)>(dlsym(h, #name))
+// Replaces row 0's state with the image's.
+static int Resume(void* h, loom_text_embed_t* e, const std::uint8_t* image, std::size_t position, std::size_t bytes) {
+  // The row's own pages go first: the pool holds one row.
+  if (int rc = SYM(loom_text_embed_row_reset)(e, 0)) return rc;
+  loom_text_embed_checkpoint_info_t info{};
+  info.position = info.source_position = static_cast<std::uint32_t>(position);
+  loom_text_embed_checkpoint_t* cp = nullptr;
+  if (int rc = SYM(loom_text_embed_checkpoint_create)(e, &info, bytes, &cp)) return rc;
+  int rc = SYM(loom_text_embed_checkpoint_write)(e, cp, 0, image, bytes);
+  int restored = 0;
+  if (!rc) rc = SYM(loom_text_embed_row_restore)(e, 0, cp, &restored);
+  SYM(loom_text_embed_checkpoint_release)(e, cp);
+  return rc ? rc : !restored;
+}
 int main(int argc, char** argv) {
   if (argc < 4) return 2;
   void* h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -25,7 +41,7 @@ int main(int argc, char** argv) {
   auto begin = SYM(loom_text_embed_row_begin);
   auto prefill = SYM(loom_text_embed_row_prefill);
   auto pin = SYM(loom_text_embed_row_pin);
-  auto exp = SYM(loom_text_embed_checkpoint_export);
+  auto exp = SYM(loom_text_embed_checkpoint_export_from);
   auto rel = SYM(loom_text_embed_checkpoint_release);
   auto row_end = SYM(loom_text_embed_row_end);
   auto row_reset = SYM(loom_text_embed_row_reset);
@@ -66,7 +82,9 @@ int main(int argc, char** argv) {
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(cap))) return 5;
   auto* map = static_cast<std::uint8_t*>(mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
   if (map == MAP_FAILED) return 6;
-  madvise(map, cap < (512ull << 20) ? cap : (512ull << 20), MADV_POPULATE_WRITE);
+  constexpr std::size_t kGrowStep = 512ull << 20;
+  std::size_t populated = cap < kGrowStep ? cap : kGrowStep;
+  madvise(map, populated, MADV_POPULATE_WRITE);
   std::printf("READY %zu\n", cap);
   std::fflush(stdout);
   char line[1024];
@@ -117,13 +135,36 @@ int main(int argc, char** argv) {
     char tp[512], ip[512], cmd[16];
     std::size_t n = 0;
     if (std::sscanf(line, "%15s %511s %zu %511s", cmd, tp, &n, ip) != 4 ||
-        (std::strcmp(cmd, "PREFILL") && std::strcmp(cmd, "EXTEND"))) { std::printf("OK 1 0 0 0\n"); std::fflush(stdout); continue; }
-    const bool extend = !std::strcmp(cmd, "EXTEND");
+        (std::strcmp(cmd, "PREFILL") && std::strcmp(cmd, "EXTEND") && std::strcmp(cmd, "RESUME"))) { std::printf("OK 1 0 0 0\n"); std::fflush(stdout); continue; }
+    const bool resume = !std::strcmp(cmd, "RESUME");
+    const bool extend = resume || !std::strcmp(cmd, "EXTEND");
+    if (resume) {
+      std::size_t held = 0, image_bytes = 0;
+      int failed = std::sscanf(line, "%*s %*s %*s %*s %zu %zu", &held, &image_bytes) != 2 || image_bytes > cap;
+      if (!failed) failed = Resume(h, e, map, held, image_bytes);
+      if (failed) {
+        std::fprintf(stderr, "resume: %s\n", SYM(loom_text_embed_error)(e));
+        row_reset(e, 0);
+        resident.clear();
+        std::printf("OK 4 0 0 0\n");
+        std::fflush(stdout);
+        continue;
+      }
+      resident.assign(held, 0);
+    }
     if (extend && resident.empty()) { std::printf("OK 3 0 0 0\n"); std::fflush(stdout); continue; }
     tokens.resize(n);
     FILE* f = std::fopen(tp, "rb");
     if (!f || std::fread(tokens.data(), 4, n, f) != n) { if (f) std::fclose(f); std::printf("OK 2 0 0 0\n"); std::fflush(stdout); continue; }
     std::fclose(f);
+    const std::size_t continued = extend ? resident.size() : 0;
+    // The image's new pages are allocated while the prompt runs.
+    const std::size_t image_end = std::min(cap, (lay.fixed_bytes + lay.page_bytes * ((continued + n) / lay.block_size + 1) + kGrowStep * 5 / 4 - 1) / kGrowStep * kGrowStep);
+    std::thread allocate;
+    if (image_end > populated) {
+      allocate = std::thread([map, from = populated, image_end] { madvise(map + from, image_end - from, MADV_POPULATE_WRITE); });
+      populated = image_end;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     int rc = 0;
     if (extend) {
@@ -135,6 +176,7 @@ int main(int argc, char** argv) {
     if (!rc) rc = prefill(e, 0, tokens.data(), n);
     if (rc) std::fprintf(stderr, "prefill rc=%d: %s\n", rc, SYM(loom_text_embed_error)(e));
     const double pf = Ms(t0);
+    if (allocate.joinable()) allocate.join();
     const auto t1 = std::chrono::steady_clock::now();
     std::size_t bytes = 0;
     if (!rc) {
@@ -144,7 +186,8 @@ int main(int argc, char** argv) {
       rc = pin(e, 0, &cp);
       if (!rc) {
         loom_text_embed_checkpoint_info_t info{};
-        rc = exp(e, cp, map, cap, &bytes, &info);
+        // The image already holds the full pages this run continued from.
+        rc = exp(e, cp, static_cast<std::uint32_t>(continued / lay.block_size), map, cap, &bytes, &info);
         rel(e, cp);
       }
     }

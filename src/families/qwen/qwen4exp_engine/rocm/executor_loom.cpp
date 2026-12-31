@@ -33,6 +33,10 @@ constexpr std::uint64_t kLoomConvOffset = 2097152;
 constexpr std::uint64_t kLoomRawTailBase = 64536832;
 constexpr std::uint64_t kLoomRawTailStride = 768;
 constexpr std::uint64_t kLoomResidualRowBytes = 16384;
+constexpr std::uint64_t kLoomPackedPlaneBytes = 1152;
+constexpr std::uint64_t kLoomPleTokenBase = 64389120;
+constexpr std::uint64_t kLoomPleHistoryBase = 64389376;
+constexpr std::size_t kLoomRegisterStep = 512ull << 20;
 
 float LoomBf16(const std::uint8_t* p) {
   std::uint16_t v;
@@ -224,6 +228,14 @@ void Executor::ImportLoomRegion(const std::uint8_t* image,
                                 std::uint32_t& ordinal) const {
   const std::string_view w(what);
   const bool draft_layout = g_loom_draft_layout.load(std::memory_order_relaxed);
+  const auto raw_tail = [&](std::uint32_t rows, bool wrap) {
+    const std::uint64_t n = bytes / sizeof(float);
+    const std::uint64_t skip =
+        wrap ? std::uint64_t{rows} * h.indexer_head_dim - n : 0;
+    LoomImportIndexer(image + kLoomRawTailBase + ordinal * kLoomRawTailStride +
+                          skip * sizeof(std::uint16_t),
+                      static_cast<float*>(device), n, stream_);
+  };
   if (w == "conv state") {
     LoomImportConv(image + linear * kLoomLinearStride + kLoomConvOffset,
                    static_cast<float*>(device), h.conv_elems, stream_);
@@ -232,33 +244,32 @@ void Executor::ImportLoomRegion(const std::uint8_t* image,
                    std::uint64_t{h.state_elems} * sizeof(float), stream_);
     ++linear;
   } else if (w == "K cache" || w == "V cache") {
-    LoomImportKv(image, device, h.kv_row, h.position, LoomFixedBytes(),
-                 LoomPageBytes(), kLoomPlaneBytes, ordinal, w == "K cache",
-                 stream_);
-  } else if (w == "indexer keys") {
-    const auto rows = h.position - h.blocks * h.compress_ratio;
-    LoomImportIndexer(image + kLoomRawTailBase + ordinal * kLoomRawTailStride,
-                      static_cast<float*>(device),
-                      std::uint64_t{rows} * h.indexer_head_dim, stream_);
+    LoomImportKv(image, device, h.kv_row, loom_keep_[0], h.position,
+                 LoomFixedBytes(), LoomPageBytes(), kLoomPlaneBytes, ordinal,
+                 w == "K cache", stream_);
+  } else if (w == "PLE history") {
+    LoomImportConv(image + kLoomPleHistoryBase, static_cast<float*>(device),
+                   h.ple_elems, stream_);
+  } else if (w == "indexer tail" || w == "indexer wrap") {
+    raw_tail(h.position - h.blocks * h.compress_ratio, w == "indexer wrap");
   } else if (w == "pooled block keys") {
-    LoomImportPooled(image, device, h.indexer_head_dim, h.blocks,
+    LoomImportPooled(image, device, h.indexer_head_dim, loom_keep_[2], h.blocks,
                      LoomFixedBytes(), LoomPageBytes(),
                      kLoomMainPlanes * kLoomPlaneBytes,
                      ordinal * kLoomIndexPlaneBytes, stream_);
     ++ordinal;
   } else if (draft_layout && (w == "draft K cache" || w == "draft V cache")) {
-    LoomImportKv(image, device, h.kv_row, h.mtp_position,
+    LoomImportKv(image, device, h.kv_row, loom_keep_[1], h.mtp_position,
                  LoomFixedBytes() + kLoomDraftPlaneOffset, LoomPageBytes(),
                  kLoomPlaneBytes, 0, w == "draft K cache", stream_);
-  } else if (draft_layout && w == "draft indexer keys") {
-    const auto rows = h.mtp_position - h.mtp_blocks * h.compress_ratio;
-    LoomImportIndexer(image + kLoomRawTailBase + ordinal * kLoomRawTailStride,
-                      static_cast<float*>(device),
-                      std::uint64_t{rows} * h.indexer_head_dim, stream_);
+  } else if (draft_layout &&
+             (w == "draft indexer tail" || w == "draft indexer wrap")) {
+    raw_tail(h.mtp_position - h.mtp_blocks * h.compress_ratio,
+             w == "draft indexer wrap");
   } else if (draft_layout && w == "draft pooled keys") {
-    LoomImportPooled(image, device, h.indexer_head_dim, h.mtp_blocks,
-                     LoomFixedBytes(), LoomPageBytes(), kLoomDraftIndexOffset,
-                     0, stream_);
+    LoomImportPooled(image, device, h.indexer_head_dim, loom_keep_[3],
+                     h.mtp_blocks, LoomFixedBytes(), LoomPageBytes(),
+                     kLoomDraftIndexOffset, 0, stream_);
   } else if (bytes != 0) {
     (void)hipMemsetAsync(device, 0, bytes, stream_);
   }
@@ -271,13 +282,131 @@ void Executor::ReleaseLoomImage() const {
   loom_reg_len_ = 0;
 }
 
-bool Executor::PrepareLoomGpuImport(const Session& session,
-                                    std::span<const std::uint8_t> image,
-                                    std::span<const std::int32_t> tokens,
-                                    std::vector<std::uint8_t>* out,
-                                    std::size_t prefix,
-                                    std::uint64_t* payload_bytes,
-                                    std::string* error_msg) const {
+std::uint8_t* Executor::RegisterLoomImage(std::span<const std::uint8_t> image,
+                                          std::size_t capacity,
+                                          std::string* error_msg) const {
+  auto* const host = const_cast<std::uint8_t*>(image.data());
+  if (image.data() != loom_reg_ptr_ || image.size() > loom_reg_len_) {
+    ReleaseLoomImage();
+    // Registering costs more than the import itself, so the image stays
+    // registered and grows in whole steps.
+    const auto registered =
+        std::max(image.size(),
+                 std::min(capacity, (image.size() + kLoomRegisterStep - 1) /
+                                        kLoomRegisterStep * kLoomRegisterStep));
+    if (!Check(hipHostRegister(host, registered,
+                               hipHostRegisterMapped | hipHostRegisterPortable),
+               "loom image register", error_msg))
+      return nullptr;
+    loom_reg_ptr_ = image.data();
+    loom_reg_len_ = registered;
+  }
+  void* dev = nullptr;
+  if (!Check(hipHostGetDevicePointer(&dev, host, 0),
+             "loom image device pointer", error_msg))
+    return nullptr;
+  return static_cast<std::uint8_t*>(dev);
+}
+
+std::size_t Executor::ExportLoomImage(Session& session,
+                                      std::span<std::uint8_t> image,
+                                      std::span<const std::int32_t> tokens,
+                                      std::size_t held,
+                                      std::string* error_msg) const {
+  if (!MaterializeGdn(session, error_msg))
+    return 0;
+  SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
+                                        session.mtp_enabled(), session);
+  h.blocks = session.blocks_;
+  if (session.mtp_enabled()) {
+    h.mtp_position = session.mtp_.position;
+    h.mtp_blocks = session.mtp_.blocks;
+  }
+  const std::uint64_t pages =
+      (tokens.size() + kLoomPageTokens - 1) / kLoomPageTokens;
+  const std::uint64_t bytes = LoomFixedBytes() + pages * LoomPageBytes();
+  if (tokens.size() < 2 || h.position != tokens.size() || h.image_count != 0 ||
+      bytes > image.size()) {
+    AssignError(error_msg, "session does not match the loom image");
+    return 0;
+  }
+  std::uint8_t* const dev =
+      RegisterLoomImage(image.first(bytes), image.size(), error_msg);
+  if (dev == nullptr)
+    return 0;
+  const bool draft_layout = g_loom_draft_layout.load(std::memory_order_relaxed);
+  const auto fixed = LoomFixedBytes();
+  const auto page = LoomPageBytes();
+  const std::uint64_t first = held / kLoomPageTokens * kLoomPageTokens;
+  const std::uint64_t first_block = first / h.compress_ratio;
+  std::uint32_t linear = 0;
+  std::uint32_t ordinal = 0;
+  const auto raw_tail = [&](void* device, std::uint64_t n, std::uint32_t rows,
+                            bool wrap) {
+    const std::uint64_t skip =
+        wrap ? std::uint64_t{rows} * h.indexer_head_dim - n : 0;
+    LoomExportRows(static_cast<const float*>(device),
+                   dev + kLoomRawTailBase + ordinal * kLoomRawTailStride +
+                       skip * sizeof(std::uint16_t),
+                   n, stream_);
+  };
+  const auto visit = [&](void* device, std::uint64_t, std::uint64_t region,
+                         const char* what, std::uint64_t, bool, bool) {
+    const std::string_view w(what);
+    if (w == "conv state") {
+      LoomExportRows(static_cast<const float*>(device),
+                     dev + linear * kLoomLinearStride + kLoomConvOffset,
+                     h.conv_elems, stream_);
+    } else if (w == "recurrent state") {
+      LoomImportCopy(device, dev + linear * kLoomLinearStride, region, stream_);
+      ++linear;
+    } else if (w == "PLE history") {
+      LoomExportRows(static_cast<const float*>(device),
+                     dev + kLoomPleHistoryBase, h.ple_elems, stream_);
+    } else if (w == "K cache" || w == "V cache") {
+      LoomExportKv(dev, device, h.kv_row, first, h.position, fixed, page,
+                   kLoomPlaneBytes, ordinal, w == "K cache", stream_);
+    } else if (w == "indexer tail" || w == "indexer wrap") {
+      raw_tail(device, region / sizeof(float),
+               h.position - h.blocks * h.compress_ratio, w == "indexer wrap");
+    } else if (w == "pooled block keys") {
+      LoomExportPooled(
+          dev, device, h.indexer_head_dim, first_block, h.blocks, fixed, page,
+          kLoomMainPlanes * kLoomPlaneBytes + ordinal * kLoomIndexPlaneBytes,
+          kLoomMainPlanes * (kLoomPlaneBytes + kLoomIndexPlaneBytes) +
+              ordinal * kLoomPackedPlaneBytes,
+          stream_);
+      ++ordinal;
+    } else if (draft_layout && (w == "draft K cache" || w == "draft V cache")) {
+      LoomExportKv(dev, device, h.kv_row, first, h.mtp_position,
+                   fixed + kLoomDraftPlaneOffset, page, kLoomPlaneBytes, 0,
+                   w == "draft K cache", stream_);
+    } else if (draft_layout &&
+               (w == "draft indexer tail" || w == "draft indexer wrap")) {
+      raw_tail(device, region / sizeof(float),
+               h.mtp_position - h.mtp_blocks * h.compress_ratio,
+               w == "draft indexer wrap");
+    } else if (draft_layout && w == "draft pooled keys") {
+      LoomExportPooled(dev, device, h.indexer_head_dim, first_block,
+                       h.mtp_blocks, fixed, page, kLoomDraftIndexOffset,
+                       kLoomDraftIndexOffset + kLoomIndexPlaneBytes, stream_);
+    }
+    return true;
+  };
+  if (WalkSnapshot(h, &session, visit) == 0 ||
+      !Check(hipStreamSynchronize(stream_), "loom export sync", error_msg))
+    return 0;
+  const std::int32_t recent[2] = {tokens[tokens.size() - 2], tokens.back()};
+  std::memcpy(image.data() + kLoomPleTokenBase, recent, sizeof(recent));
+  return bytes;
+}
+
+bool Executor::PrepareLoomGpuImport(
+    const Session& session, std::span<const std::uint8_t> image,
+    std::size_t image_capacity, std::span<const std::int32_t> tokens,
+    std::vector<std::uint8_t>* out, std::size_t prefix,
+    std::uint64_t* payload_bytes, std::size_t keep,
+    std::string* error_msg) const {
   const auto position = static_cast<std::uint32_t>(tokens.size());
   if (position == 0) {
     AssignError(error_msg, "loom import needs at least one token");
@@ -291,21 +420,8 @@ bool Executor::PrepareLoomGpuImport(const Session& session,
     AssignError(error_msg, "loom image size does not match its position");
     return false;
   }
-  if (image.data() != loom_reg_ptr_ || image.size() > loom_reg_len_) {
-    ReleaseLoomImage();
-    if (!Check(hipHostRegister(const_cast<std::uint8_t*>(image.data()),
-                               image.size(),
-                               hipHostRegisterMapped | hipHostRegisterPortable |
-                                   hipHostRegisterReadOnly),
-               "loom image register", error_msg))
-      return false;
-    loom_reg_ptr_ = image.data();
-    loom_reg_len_ = image.size();
-  }
-  void* dev = nullptr;
-  if (!Check(hipHostGetDevicePointer(
-                 &dev, const_cast<std::uint8_t*>(image.data()), 0),
-             "loom image device pointer", error_msg))
+  std::uint8_t* const dev = RegisterLoomImage(image, image_capacity, error_msg);
+  if (dev == nullptr)
     return false;
   SnapshotHeader h = MakeSnapshotHeader(config(), model_->trunk_heads(),
                                         session.mtp_enabled(), session);
@@ -324,7 +440,13 @@ bool Executor::PrepareLoomGpuImport(const Session& session,
   out->assign(prefix + sizeof(h), 0);
   std::memcpy(out->data() + prefix, &h, sizeof(h));
   *payload_bytes = bytes;
-  loom_gpu_image_ = static_cast<const std::uint8_t*>(dev);
+  const auto kept = std::min(static_cast<std::uint32_t>(keep),
+                             std::min(session.position_, position));
+  const auto kept_draft =
+      session.mtp_enabled() ? std::min(kept, session.mtp_.position) : 0;
+  loom_keep_ = {kept, kept_draft, kept / h.compress_ratio,
+                kept_draft / h.compress_ratio};
+  loom_gpu_image_ = dev;
   return true;
 }
 

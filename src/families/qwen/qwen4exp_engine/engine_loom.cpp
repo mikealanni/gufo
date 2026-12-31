@@ -44,11 +44,13 @@ constexpr double kLoomPrefillBaseSeconds = 60.0;
 constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
 constexpr int kLoomExitWaitMs = 5000;
 /// Whether Loom reading `sent` tokens beats the engine reading `tail`: about
-/// 4,000 against 3,100 tokens/s, plus 0.2 s to import the state. Loom also
-/// rereads what the engine prefilled since Loom's last run.
+/// 0.48 s and 4,800 tokens/s against 0.12 s and 2,800 tokens/s at depth.
 constexpr bool LoomContinueIsFaster(std::size_t sent, std::size_t tail) {
-  return sent * 4 + 3200 <= tail * 5;
+  return sent * 7 + 12000 <= tail * 12;
 }
+/// Copying the engine's state into Loom costs as much as reading this many
+/// tokens there.
+constexpr std::size_t kLoomPushTokens = 450;
 constexpr std::size_t kLoomHotImageBytes = 512ull << 20;
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
@@ -80,7 +82,9 @@ public:
     fallocate(image_fd_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
               static_cast<off_t>(kLoomHotImageBytes),
               static_cast<off_t>(capacity_ - kLoomHotImageBytes));
+    populated_ = kLoomHotImageBytes;
   }
+  [[nodiscard]] std::size_t ImageCapacity() const { return capacity_; }
   [[nodiscard]] std::size_t ResidentPrefix(
       std::span<const std::int32_t> tokens) const {
     std::scoped_lock lock(resident_mutex_);
@@ -97,6 +101,20 @@ public:
       std::span<const std::int32_t> tokens) {
     return Run("EXTEND", tokens, ResidentPrefix(tokens));
   }
+  /// The image to write a session's state to before Resume, empty when Loom is
+  /// not up.
+  [[nodiscard]] std::span<std::uint8_t> WritableImage() {
+    std::scoped_lock lock(mutex_);
+    if (!Start() || !usable_.load(std::memory_order_relaxed))
+      return {};
+    return {static_cast<std::uint8_t*>(map_), capacity_};
+  }
+  /// Continues from the first `held` tokens' state in the image.
+  [[nodiscard]] std::span<const std::uint8_t> Resume(
+      std::span<const std::int32_t> tokens, std::size_t held,
+      std::size_t image_bytes) {
+    return Run("RESUME", tokens, held, image_bytes);
+  }
 
   void ClearResident() {
     std::scoped_lock lock(resident_mutex_);
@@ -111,9 +129,9 @@ private:
 
   [[nodiscard]] std::span<const std::uint8_t> Run(
       const char* command, std::span<const std::int32_t> tokens,
-      std::size_t skip) {
+      std::size_t skip, std::size_t image_bytes = 0) {
     std::scoped_lock lock(mutex_);
-    const bool extend = skip != 0;
+    const bool extend = skip != 0 && image_bytes == 0;
     if (!Start() || !usable_.load(std::memory_order_relaxed)) {
       ClearResident();
       return {};
@@ -127,8 +145,9 @@ private:
       out.write(reinterpret_cast<const char*>(sent.data()),
                 static_cast<std::streamsize>(sent.size_bytes()));
     }
-    std::fprintf(to_child_, "%s %s %zu %s\n", command, tokens_path.c_str(),
-                 sent.size(), image_path_.c_str());
+    std::fprintf(to_child_, "%s %s %zu %s %zu %zu\n", command,
+                 tokens_path.c_str(), sent.size(), image_path_.c_str(), skip,
+                 image_bytes);
     std::fflush(to_child_);
     char line[512];
     int rc = 1;
@@ -146,9 +165,13 @@ private:
       return {};
     }
     SetResident(tokens);
-    if (bytes > kLoomHotImageBytes)
-      madvise(static_cast<std::uint8_t*>(map_) + kLoomHotImageBytes,
-              bytes - kLoomHotImageBytes, MADV_POPULATE_READ);
+    if (bytes > populated_) {
+      constexpr std::size_t kPage = 4096;
+      const auto from = populated_ / kPage * kPage;
+      madvise(static_cast<std::uint8_t*>(map_) + from, bytes - from,
+              MADV_POPULATE_READ);
+      populated_ = bytes;
+    }
     return {static_cast<const std::uint8_t*>(map_), bytes};
   }
 
@@ -346,7 +369,8 @@ private:
       Abort("image is missing");
       return false;
     }
-    map_ = mmap(nullptr, capacity_, PROT_READ, MAP_SHARED, image_fd_, 0);
+    map_ = mmap(nullptr, capacity_, PROT_READ | PROT_WRITE, MAP_SHARED,
+                image_fd_, 0);
     if (map_ == MAP_FAILED)
       map_ = nullptr;
     else
@@ -373,6 +397,7 @@ private:
   void* map_{nullptr};
   int share_socket_{-1};
   std::size_t capacity_{0};
+  std::size_t populated_{kLoomHotImageBytes};
 };
 
 }  // namespace
@@ -412,9 +437,22 @@ void Session::ReleaseLoomImage() {
   LoomSidecar::Get().ReleaseImage();
 }
 
+std::size_t Session::LoomSentTokens(std::size_t prefix,
+                                    std::size_t resident) const {
+  return LoomPushes(prefix, resident)
+             ? prefix - tokens_.size() + kLoomPushTokens
+             : prefix - resident;
+}
+
+bool Session::LoomPushes(std::size_t prefix, std::size_t resident) const {
+  return resident == 0 ||
+         prefix - resident > prefix - tokens_.size() + kLoomPushTokens;
+}
+
 bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
   constexpr std::size_t kLoomDraftTail = 16;
   if (!LoomSidecar::Get().Enabled() || tokens_.empty() ||
+      !session_->VisionLayout().images.empty() ||
       prompt.size() <= tokens_.size() + kLoomDraftTail ||
       prompt.size() > LoomSidecar::Get().WholePromptTokens() ||
       !std::equal(tokens_.begin(), tokens_.end(), prompt.begin()))
@@ -424,8 +462,8 @@ bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
       loom_whole ? prompt.size() : prompt.size() - kLoomDraftTail;
   const std::size_t resident =
       LoomSidecar::Get().ResidentPrefix(prompt.first(prefix));
-  return resident != 0 && LoomContinueIsFaster(prefix - resident,
-                                               prompt.size() - tokens_.size());
+  return LoomContinueIsFaster(LoomSentTokens(prefix, resident),
+                              prompt.size() - tokens_.size());
 }
 
 void Session::SetLoomRouting(bool enabled) {
@@ -443,9 +481,9 @@ bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
   std::uint64_t gpu_bytes = 0;
   const bool gpu_import = true;
   if (gpu_import) {
-    if (!model_->executor_->PrepareLoomGpuImport(*session_, image, tokens,
-                                                 &loom_payload_, prefix,
-                                                 &gpu_bytes, error_msg))
+    if (!model_->executor_->PrepareLoomGpuImport(
+            *session_, image, LoomSidecar::Get().ImageCapacity(), tokens,
+            &loom_payload_, prefix, &gpu_bytes, tokens_.size(), error_msg))
       return false;
   } else if (!model_->executor_->BuildLoomPayload(
                  *session_, image, tokens, &loom_payload_, prefix, error_msg))
@@ -488,6 +526,9 @@ bool Session::ImportLoomImage(std::span<const std::uint8_t> image,
 bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
                           std::size_t& common, bool* loom_tail) {
   *loom_tail = false;
+  // Loom reads token IDs only.
+  if (!session_->VisionLayout().images.empty())
+    return false;
   constexpr std::size_t kLoomDraftTail = 16;
   const std::size_t kLoomMinTail = kLoomDraftTail;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
@@ -500,7 +541,24 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   const std::size_t prefix =
       loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
   const auto loom_start = std::chrono::steady_clock::now();
+  std::size_t pushed = 0;
+  if (loom_continue && LoomPushes(prefix, LoomSidecar::Get().ResidentPrefix(
+                                              prompt.first(prefix)))) {
+    std::string push_error;
+    pushed = model_->executor_->ExportLoomImage(
+        *session_, LoomSidecar::Get().WritableImage(), tokens_,
+        LoomSidecar::Get().ResidentPrefix(tokens_), &push_error);
+    if (pushed == 0) {
+      LoomSidecar::Get().ClearResident();
+      std::fprintf(stderr, "[loom] state push failed (%s), using the engine\n",
+                   push_error.c_str());
+      return false;
+    }
+  }
   auto loom_job = std::async(std::launch::async, [&] {
+    if (pushed != 0)
+      return LoomSidecar::Get().Resume(prompt.first(prefix), tokens_.size(),
+                                       pushed);
     return loom_continue ? LoomSidecar::Get().Extend(prompt.first(prefix))
                          : LoomSidecar::Get().Prefill(prompt.first(prefix));
   });

@@ -490,6 +490,11 @@ public:
   /// Whether the Loom prefill sidecar is configured.
   [[nodiscard]] static bool LoomConfigured();
   [[nodiscard]] static std::size_t LoomWholePromptTokens();
+  /// Whether Loom gets this session's state copied in, rather than reading
+  /// every token since its own copy, and the tokens that amounts to.
+  [[nodiscard]] bool LoomPushes(std::size_t prefix, std::size_t resident) const;
+  [[nodiscard]] std::size_t LoomSentTokens(std::size_t prefix,
+                                           std::size_t resident) const;
   [[nodiscard]] bool LoomContinues(std::span<const std::int32_t> prompt) const;
   static void ReleaseLoomImage();
   /// Routes long prompts through the Loom sidecar (default) or the engine.
