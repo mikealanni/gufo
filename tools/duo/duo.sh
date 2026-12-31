@@ -89,6 +89,14 @@ launch() {
   shift
   mport=$(field "c[\"models\"][\"$kind\"][\"port\"]")
   bin=$(wrapper "$kind")
+  # Without free 2 MiB blocks each page of growing chat memory costs about a second of compaction.
+  sudo -n /usr/local/sbin/gufo-defrag 2>/dev/null || true
+  # A server that just stopped leaves tasks freeing its memory, and the launcher refuses to start beside them.
+  local i
+  for i in $(seq 30); do
+    [ "$(ps -eo stat --no-headers | grep -c '^D')" -lt 5 ] && break
+    sleep 1
+  done
   local -a env_args=(GUFO_GUARD=0 "GUFO_MODEL=$kind" "PORT=$mport" HOST=127.0.0.1 "GUFO_LOG=$LOG"
     "GUFO_BIN=$bin" "GUFO_QWEN4_BIN=$bin" "GUFO_INKLING_BIN=$bin")
   while IFS= read -r line; do [ -n "$line" ] && env_args+=("${line/=\~\//=$HOME/}"); done \
