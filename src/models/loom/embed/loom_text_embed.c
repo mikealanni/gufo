@@ -1277,14 +1277,20 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_reset(loom_text_embed_t* embed,
                loom_serve_text_row_reset(loom_text_embed_row(embed, row)));
 }
 
-// Every prefill step size has working memory of its own (3 to 6 GB), and the
-// pool keeps each one mapped. Unmaps the last size's before another size runs,
-// so that all sizes share the same pages.
+// Every prefill step size has working memory of its own (3 to 6 GB), and an
+// elastic pool keeps each one mapped. Unmaps the last size's before another
+// size runs, so that all sizes share the same pages.
 static iree_status_t loom_text_embed_share_workspace(loom_text_embed_t* embed,
                                                      size_t count) {
   const size_t kFineTokens = 512;
   const size_t kSmallTokens = 1024;
   if (count <= kSmallTokens) {
+    return iree_ok_status();
+  }
+  loom_runtime_pool_t* pool =
+      loom_runtime_device_group_pool_at(embed->group, 0);
+  // A fixed pool already runs every size in one allocation.
+  if (!loom_runtime_pool_memory(pool)) {
     return iree_ok_status();
   }
   size_t step = (count + kFineTokens - 1) / kFineTokens * kFineTokens;
@@ -1296,10 +1302,8 @@ static iree_status_t loom_text_embed_share_workspace(loom_text_embed_t* embed,
   }
   embed->workspace_step = step;
   iree_device_size_t retained_bytes = 0;
-  return loom_runtime_workspace_trim(
-      loom_runtime_pool_workspace(
-          loom_runtime_device_group_pool_at(embed->group, 0)),
-      &retained_bytes);
+  return loom_runtime_workspace_trim(loom_runtime_pool_workspace(pool),
+                                     &retained_bytes);
 }
 
 LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_prefill(loom_text_embed_t* embed,
@@ -2357,7 +2361,8 @@ static void loom_text_embed_image_plan_clip(loom_text_embed_image_plan_t* plan,
     const iree_device_size_t end = begin + plan->image[i].length;
     const iree_device_size_t low = iree_max(begin, offset);
     const iree_device_size_t high = iree_min(end, offset + length);
-    if (low >= high) continue;
+    if (low >= high)
+      continue;
     plan->device[count] = plan->device[i];
     plan->device[count].offset += low - begin;
     plan->device[count].length = high - low;
@@ -2560,10 +2565,10 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_checkpoint_write(
   const uint64_t fixed = layout.fixed_bytes, page = layout.page_bytes;
   const uint64_t size = fixed + endpoint->block_count * page;
   if (offset > size || length > size - offset) {
-    EMBED_RETURN(embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                         "checkpoint image write past %" PRIu64
-                                         " bytes",
-                                         size));
+    EMBED_RETURN(
+        embed, iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                                "checkpoint image write past %" PRIu64 " bytes",
+                                size));
   }
   if (!length)
     return 0;
