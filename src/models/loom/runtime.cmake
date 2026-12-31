@@ -85,7 +85,12 @@ else()
   set(_gufo_loom_patch)
   if(GUFO_LOOM_NPU)
     set(_gufo_loom_patch PATCH_COMMAND
-      patch -p1 -i ${CMAKE_CURRENT_LIST_DIR}/npu/hrx-npu.patch)
+      patch -p1 -i ${CMAKE_CURRENT_LIST_DIR}/npu/hrx-npu.patch
+      COMMAND ${CMAKE_COMMAND} -E copy
+      ${CMAKE_CURRENT_LIST_DIR}/npu/kernel_bank.h
+      ${CMAKE_CURRENT_LIST_DIR}/npu/kernel_loops.h
+      ${CMAKE_CURRENT_LIST_DIR}/npu/kernel_loops.inc
+      <SOURCE_DIR>/runtime/src/iree/hal/driver/amd/gpu/)
   endif()
   ExternalProject_Add(gufo_loom_runtime
     URL https://github.com/ROCm/hrx-system/archive/${GUFO_LOOM_HRX_REVISION}.tar.gz

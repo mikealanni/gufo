@@ -1320,3 +1320,36 @@ diff -ruN a/loom/src/loom/serve/service/text/control.c b/loom/src/loom/serve/ser
    %ordinal = scalar.addi %first, %j : i32
    %records = func.call @capacity(%k, %limit) : (i32, i32) -> (i32)
    func.return %ordinal, %records : i32, i32
+--- a/runtime/src/iree/hal/driver/amd/gpu/executable.c	2026-12-30 23:46:39.238526975 -0600
++++ b/runtime/src/iree/hal/driver/amd/gpu/executable.c	2026-12-30 23:46:39.301705479 -0600
+@@ -673,6 +673,8 @@
+   return status;
+ }
+ 
++#include "kernel_loops.h"
++
+ static iree_status_t iree_hal_amd_gpu_executable_load_image(
+     iree_hal_amd_gpu_executable_t* executable,
+     const iree_hal_amd_gpu_executable_options_t* options,
+@@ -704,6 +706,11 @@
+     }
+     byte_length = iree_max(byte_length, end);
+   }
++  const bool replace_loops = options->target->version.major == 11 &&
++                             options->target->version.minor == 5 &&
++                             options->target->version.stepping == 1;
++  const uint64_t loop_offset = byte_length;
++  if (replace_loops) byte_length += GUFO_LOOP_ROOM;
+   iree_hal_amd_gpu_pm4_dispatch_program_t packet_program = {0};
+   uint64_t packet_program_offset = 0;
+   if (variant->packet_program) {
+@@ -807,6 +814,9 @@
+                                                        imports_offset),
+       image->segment_count, mappings);
+   iree_allocator_free(executable->host_allocator, storage);
++  if (replace_loops && iree_status_is_ok(status)) {
++    gufo_loop_apply(&executable->image, contents.data, (size_t)loop_offset);
++  }
+   const amdf_queue_format_features_t format_features =
+       executable->context->families[options->native_family_ordinal]
+           .format_features;
