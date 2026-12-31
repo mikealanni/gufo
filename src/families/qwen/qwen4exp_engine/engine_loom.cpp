@@ -43,7 +43,12 @@ constexpr double kLoomStartSeconds = 180.0;
 constexpr double kLoomPrefillBaseSeconds = 60.0;
 constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
 constexpr int kLoomExitWaitMs = 5000;
-constexpr std::size_t kLoomContinueTail = 4096;
+/// Whether Loom reading `sent` tokens beats the engine reading `tail`: about
+/// 4,000 against 3,100 tokens/s, plus 0.2 s to import the state. Loom also
+/// rereads what the engine prefilled since Loom's last run.
+constexpr bool LoomContinueIsFaster(std::size_t sent, std::size_t tail) {
+  return sent * 4 + 3200 <= tail * 5;
+}
 constexpr std::size_t kLoomHotImageBytes = 512ull << 20;
 
 /// Optional Loom prefill sidecar (GUFO_LOOM_SIDECAR=<helper>): a separate
@@ -93,14 +98,15 @@ public:
     return Run("EXTEND", tokens, ResidentPrefix(tokens));
   }
 
+  void ClearResident() {
+    std::scoped_lock lock(resident_mutex_);
+    resident_.clear();
+  }
+
 private:
   void SetResident(std::span<const std::int32_t> tokens) {
     std::scoped_lock lock(resident_mutex_);
     resident_.assign(tokens.begin(), tokens.end());
-  }
-  void ClearResident() {
-    std::scoped_lock lock(resident_mutex_);
-    resident_.clear();
   }
 
   [[nodiscard]] std::span<const std::uint8_t> Run(
@@ -394,6 +400,14 @@ std::size_t Session::LoomWholePromptTokens() {
   return LoomSidecar::Get().WholePromptTokens();
 }
 
+bool Session::ApplyDueLptune(std::string* error_msg) {
+  if (!std::exchange(lptune_due_, false))
+    return true;
+  // Loom's copy of the state never sees the edit, so it cannot be continued.
+  LoomSidecar::Get().ClearResident();
+  return model_->executor_->ApplyLptune(*session_, error_msg);
+}
+
 void Session::ReleaseLoomImage() {
   LoomSidecar::Get().ReleaseImage();
 }
@@ -401,17 +415,17 @@ void Session::ReleaseLoomImage() {
 bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
   constexpr std::size_t kLoomDraftTail = 16;
   if (!LoomSidecar::Get().Enabled() || tokens_.empty() ||
-      prompt.size() < tokens_.size() + kLoomContinueTail ||
+      prompt.size() <= tokens_.size() + kLoomDraftTail ||
       prompt.size() > LoomSidecar::Get().WholePromptTokens() ||
       !std::equal(tokens_.begin(), tokens_.end(), prompt.begin()))
     return false;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const std::size_t prefix =
-      loom_whole ? prompt.size()
-                 : prompt.size() - kLoomDraftTail;
+      loom_whole ? prompt.size() : prompt.size() - kLoomDraftTail;
   const std::size_t resident =
       LoomSidecar::Get().ResidentPrefix(prompt.first(prefix));
-  return resident != 0 && prefix >= resident + kLoomContinueTail;
+  return resident != 0 && LoomContinueIsFaster(prefix - resident,
+                                               prompt.size() - tokens_.size());
 }
 
 void Session::SetLoomRouting(bool enabled) {
@@ -477,10 +491,7 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   constexpr std::size_t kLoomDraftTail = 16;
   const std::size_t kLoomMinTail = kLoomDraftTail;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
-  // Loom continues from its own copy of the state, which never saw an LPTune
-  // edit: with the adapter loaded the engine prefills each new tail itself.
-  const bool loom_continue = common > 0 && LoomContinues(prompt) &&
-                             std::getenv("GUFO_LPTUNE") == nullptr;
+  const bool loom_continue = common > 0 && LoomContinues(prompt);
   constexpr std::size_t kLoomColdPrompt = 2048;
   if (!loom_continue &&
       !(common == 0 && tokens_.empty() && prompt.size() >= kLoomColdPrompt &&
@@ -497,8 +508,7 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
          std::future_status::ready) {
     const auto round_start = std::chrono::steady_clock::now();
     const auto& hook = core::WaitHook();
-    const bool yielded = model_->executor_->RunYieldHook() ||
-                         (hook && hook());
+    const bool yielded = model_->executor_->RunYieldHook() || (hook && hook());
     if (!yielded || std::chrono::steady_clock::now() - round_start <
                         std::chrono::milliseconds(1))
       loom_job.wait_for(std::chrono::milliseconds(1));

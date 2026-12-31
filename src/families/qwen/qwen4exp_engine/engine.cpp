@@ -1418,8 +1418,7 @@ bool Session::Evaluate(std::int32_t token, std::string* error_msg) {
     AssignError(error_msg, "session context is full");
     return false;
   }
-  if (std::exchange(lptune_due_, false) &&
-      !model_->executor_->ApplyLptune(*session_, error_msg)) {
+  if (!ApplyDueLptune(error_msg)) {
     return false;
   }
   valid_ = false;
@@ -2210,8 +2209,7 @@ bool Session::PrepareDecode(const DecodeRequest& request,
   }
   if (anchor_logprobs)
     result->logprobs.push_back(std::move(*anchor_logprobs));
-  if (std::exchange(lptune_due_, false) &&
-      !model_->executor_->ApplyLptune(*session_, error_msg)) {
+  if (!ApplyDueLptune(error_msg)) {
     return false;
   }
   const auto sp_q1 = std::chrono::steady_clock::now();
@@ -3231,8 +3229,7 @@ bool Session::EvaluateBatchImpl(std::span<const AdvanceRequest> requests,
     exec.ClearDflashFeatures(false);
   std::vector<rocm::Executor::BatchItem> items;
   for (const auto& r : requests) {
-    if (std::exchange(r.session->lptune_due_, false) &&
-        !exec.ApplyLptune(*r.session->session_, error_msg))
+    if (!r.session->ApplyDueLptune(error_msg))
       return false;
     items.push_back({r.session->session_.get(), {&r.token, 1}, false});
   }

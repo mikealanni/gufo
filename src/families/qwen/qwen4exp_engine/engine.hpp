@@ -664,6 +664,7 @@ private:
 public:
   /// Whether the next generated token's state is edited (GUFO_LPTUNE).
   void ArmLptune(bool on) noexcept;
+  [[nodiscard]] bool ApplyDueLptune(std::string* error_msg);
 
 private:
   ContinuationHooks* continuation_hooks_{nullptr};

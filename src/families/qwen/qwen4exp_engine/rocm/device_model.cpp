@@ -407,7 +407,8 @@ struct Uploader {
     if (only != nullptr && (std::string(only) == "none" ||
                             (std::string(only) == "experts" && !experts) ||
                             (std::string(only) == "dense" && experts)))
-      return TrySecond(t, d) || (std::getenv("GUFO_LOOM_TILED") && TryTiled(t, d));
+      return TrySecond(t, d) ||
+             (std::getenv("GUFO_LOOM_TILED") && TryTiled(t, d));
     if (shard_base == 0 && External().base != nullptr &&
         (experts || size >= kMinSharedBytes)) {
       const auto it = External().ranges.find(std::string(t.name));
@@ -454,7 +455,8 @@ struct Uploader {
         return true;
       }
     }
-    return TrySecond(t, d) || (std::getenv("GUFO_LOOM_TILED") && TryTiled(t, d));
+    return TrySecond(t, d) ||
+           (std::getenv("GUFO_LOOM_TILED") && TryTiled(t, d));
   }
 
   static void TileGroup(const std::uint8_t* rows4, std::size_t kblocks,
@@ -1076,8 +1078,9 @@ struct Uploader {
     // re-encoded as one Q8_0 tensor, which is what each part takes on its own.
     // Stacking them lets the draft block keep the fused projection and its
     // cache-only catch-up.
-    const bool k_stack =
-        type == core::GgmlType::kQ5_K || type == core::GgmlType::kQ6_K;
+    const bool q4k_stack = type == core::GgmlType::kQ4_K;
+    const bool k_stack = type == core::GgmlType::kQ5_K ||
+                         type == core::GgmlType::kQ6_K || q4k_stack;
     for (const TensorRef* t : parts) {
       if (RejectFormat(*t))
         return d;
@@ -1086,7 +1089,7 @@ struct Uploader {
            !k_stack && !widen) ||
           (k_stack && t->experts != 1)) {
         Fail(
-            "stacked upload needs F32, BF16, Q8_0 or single-expert Q5_K/Q6_K "
+            "stacked upload needs F32, BF16, Q8_0 or single-expert Q4_K-Q6_K "
             "tensors of one shape");
         return d;
       }
@@ -1105,8 +1108,8 @@ struct Uploader {
       bytes += size + kTailMargin;
       std::size_t offset = 0;
       std::size_t raw_offset = 0;
-      if (type == core::GgmlType::kQ6_K &&
-          std::getenv("GUFO_NO_Q6K_MIXERS") == nullptr) {
+      if (q4k_stack || (type == core::GgmlType::kQ6_K &&
+                        std::getenv("GUFO_NO_Q6K_MIXERS") == nullptr)) {
         std::size_t raw_size = 0;
         bool whole = true;
         for (const TensorRef* t : parts) {
@@ -1168,7 +1171,7 @@ struct Uploader {
         FinishStack(ptr, size, type,
                     (type == core::GgmlType::kQ8_0 && !expand_q8) || k_stack,
                     (*parts.begin())->cols, rows);
-    stacked.raw_q6k = raw_stack;
+    (q4k_stack ? stacked.raw_q4k : stacked.raw_q6k) = raw_stack;
     return stacked;
   }
 
@@ -1676,11 +1679,19 @@ struct Uploader {
       }
       return true;
     };
+    const auto q4k_pair = [](const TensorRef& a, const TensorRef& b) {
+      const auto whole = [](const TensorRef& t) {
+        return !t.empty() && t.format_state == nullptr && t.experts == 1 &&
+               t.type == core::GgmlType::kQ4_K && t.cols % 256 == 0;
+      };
+      return whole(a) && whole(b) && a.cols == b.cols;
+    };
     if (split && l.linear) {
       SplitLinear(l, d);
     } else if (split) {
       SplitAttention(l, d);
-    } else if (l.linear && stackable({&l.ssm_qkv, &l.ssm_gate})) {
+    } else if (l.linear && (stackable({&l.ssm_qkv, &l.ssm_gate}) ||
+                            q4k_pair(l.ssm_qkv, l.ssm_gate))) {
       d.ssm_in = Stack({&l.ssm_qkv, &l.ssm_gate});
     } else if (l.linear && Halvable({&l.ssm_qkv, &l.ssm_gate})) {
       d.ssm_in = HalfProjection({&l.ssm_qkv, &l.ssm_gate});
