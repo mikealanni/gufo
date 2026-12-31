@@ -66,6 +66,9 @@ FAILURE = re.compile(
     r"|exit (code|status):? [1-9]|command not found|AssertionError")
 SHELL_TOOLS = ("bash", "shell", "execute", "run", "terminal")
 EDIT_TOOLS = ("edit", "write", "patch", "apply_patch", "multiedit")
+JEV_LOG = Path("~/.gufo/jev-log").expanduser()
+EFFORT_LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+DEFAULT_EFFORT = "low"
 ERRORS = (OSError, asyncio.TimeoutError, ClientError, KeyError, IndexError, TypeError, ValueError)
 HOP = {"host", "content-length", "transfer-encoding", "connection", "content-encoding"}
 
@@ -74,6 +77,22 @@ def text_of(content: Any) -> str:
     if isinstance(content, list):
         return " ".join(str(p.get("text", "")) for p in content if isinstance(p, dict))
     return content if isinstance(content, str) else ""
+
+
+def pinned_effort() -> str | None:
+    try:
+        level = (JEV_LOG / "autoeffort-off").read_text().strip().lower()
+    except OSError:
+        return None
+    return level if level in EFFORT_LEVELS else DEFAULT_EFFORT
+
+
+def pin_effort(body: dict[str, Any]) -> None:
+    kwargs = body.get("chat_template_kwargs")
+    chosen = {*body, *(kwargs if isinstance(kwargs, dict) else {})}
+    level = pinned_effort()
+    if level and not chosen & {"reasoning_effort", "thinking", "enable_thinking"}:
+        body["reasoning_effort"] = level
 
 
 def append_text(message: dict[str, Any], extra: str) -> None:
@@ -208,6 +227,15 @@ class Duo:
         self.judge: Any = None
         self.heavy: Heavy | None = None
         self.considered: set[str] = set()
+        self.lptune: Any = None
+        if "judge" in config:
+            sys.path.insert(0, str(Path(config["judge"]["guard_dir"]).expanduser()))
+            try:
+                import lptune
+
+                self.lptune = lptune
+            except ImportError as error:
+                print(f"lptune is off: {error}", file=sys.stderr)
         self.judge_ready = False
         self.judge_settled = asyncio.Event()
         self.cutoff = 0.5
@@ -263,6 +291,8 @@ class Duo:
                        *(f"advisor-{m}" for m in ADVISOR_MODES)],
             "mem_available_gb": mem_available_gb(),
             "judge": False,
+            "default_effort": os.environ.get("GUFO_EFFORT", DEFAULT_EFFORT),
+            "pinned_effort": pinned_effort(),
             "stops": 0,
         })
 
@@ -290,7 +320,20 @@ class Duo:
             self.advisor = self.main
         self.main = main
         self.log("switch", main=self.main, advisor=self.advisor)
-        return web.json_response({"kind": kind, "note": f"{main} answers (advisor: {self.advisor})"})
+        note = f"{main} answers (advisor: {self.advisor})"
+        if int(data.get("ctx_k") or 0):
+            note += "; the context size was ignored: duo sets it in duo.json"
+        return web.json_response({"kind": kind, "note": note})
+
+    async def add_lptune(self, body: dict[str, Any], path: str) -> None:
+        if self.lptune is None:
+            return
+        judge = self.judge if self.judge_ready else None
+        model = await self.model_id(self.main)
+        raw = json.dumps(body).encode()
+        decided = json.loads(await self.lptune.apply(judge, model, path, raw, lambda line: self.log("lptune", text=line)))
+        if "lptune" in decided:
+            body["lptune"] = decided["lptune"]
 
     async def judge_yes(self, question: str) -> float | None:
         # A request right after start waits for the judge instead of being decided without it.
@@ -575,6 +618,8 @@ class Duo:
                 message = f"only {mem_available_gb()} GiB free; restart the pair with duo.sh stop, then start"
                 return web.json_response({"error": {"message": message}}, status=503)
             visible = json.loads(json.dumps(messages))
+            pin_effort(body)
+            await self.add_lptune(body, request.path)
             await self.add_advice(messages)
             await self.add_asked(messages, body)
             body["messages"] = self.expand(messages)
