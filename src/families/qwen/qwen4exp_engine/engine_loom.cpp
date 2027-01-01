@@ -240,7 +240,7 @@ public:
     if (!started_ || share_socket_ < 0)
       return;
     constexpr int kFirstRoot = 0;
-    constexpr int kEmbeddingRoot = 4;
+    constexpr int kLastRoot = 8;
     ExportedRoot main_root;
     if (!ExportRoot(kFirstRoot, main_root)) {
       std::fprintf(stderr, "[loom-share] export failed\n");
@@ -252,12 +252,20 @@ public:
       std::fprintf(stderr, "[loom-share] import failed: %s\n", error.c_str());
       return;
     }
-    ExportedRoot embedding_root;
-    if (ExportRoot(kEmbeddingRoot, embedding_root) &&
-        !rocm::SetExternalSecondRoot(embedding_root.fd, embedding_root.total,
-                                     &error)) {
-      std::fprintf(stderr, "[loom-share] second root import failed: %s\n",
-                   error.c_str());
+    for (int root = kFirstRoot + 1; root <= kLastRoot; ++root) {
+      ExportedRoot embedding_root;
+      if (!ExportRoot(root, embedding_root))
+        return;
+      if (embedding_root.total == main_root.total) {
+        close(embedding_root.fd);
+        continue;
+      }
+      if (!rocm::SetExternalSecondRoot(embedding_root.fd, embedding_root.total,
+                                       &error)) {
+        std::fprintf(stderr, "[loom-share] second root import failed: %s\n",
+                     error.c_str());
+      }
+      return;
     }
   }
 
