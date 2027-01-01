@@ -3,6 +3,8 @@
 #ifndef GUFO_LOOM_CACHE_HPP_
 #define GUFO_LOOM_CACHE_HPP_
 
+#include <deque>
+
 #include "loom_model.hpp"
 
 namespace gufo::loom {
@@ -47,7 +49,7 @@ public:
   std::vector<bool> restore_have;
   std::size_t restore_private_bytes{0};
   // Image mode: the state pinned for a capture that copies while the row
-  // goes on, and the one queued behind it.
+  // goes on, and those queued behind it.
   struct Pin {
     std::shared_ptr<loom_text_embed_checkpoint_t> checkpoint;
     std::size_t position{0};
@@ -55,7 +57,7 @@ public:
     std::uint64_t row_position{0};
   };
   Pin frozen;
-  Pin queued;
+  std::deque<Pin> queued;
 
 private:
   std::uint32_t row_;

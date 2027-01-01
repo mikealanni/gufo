@@ -1065,7 +1065,7 @@ public:
     const std::size_t count = std::min(
         prompt.size() - offset, std::max<std::size_t>(max_input_tokens, 1));
     const bool last = offset + count == prompt.size();
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockDecode();
     auto* embed = model_->embed();
     // The pool holds sessions x --context tokens: a row's slack stays within
     // its own share, or concurrent rows run the pool dry.
@@ -1552,7 +1552,7 @@ public:
     if (!images_)
       return false;
     auto& loom = Require(state);
-    std::lock_guard lock(model_->mutex());
+    const auto lock = model_->LockDecode();
     auto* embed = model_->embed();
     const std::uint64_t position =
         loom_text_embed_row_position(embed, loom.row());
@@ -1562,8 +1562,8 @@ public:
     if (model_->Run(loom_text_embed_row_pin(embed, loom.row(), &checkpoint),
                     "pin", 1) != 0)
       return false;
-    auto& pin =
-        loom.slot->frozen.checkpoint ? loom.slot->queued : loom.slot->frozen;
+    auto& pin = loom.slot->frozen.checkpoint ? loom.slot->queued.emplace_back()
+                                             : loom.slot->frozen;
     pin.checkpoint.reset(
         checkpoint, [model = model_](loom_text_embed_checkpoint_t* pinned) {
           std::lock_guard guard(model->mutex());
@@ -1577,7 +1577,11 @@ public:
 
   void ThawCheckpoint(ext::TextRunnerState& state) const override {
     auto& slot = *Require(state).slot;
-    slot.frozen = std::exchange(slot.queued, {});
+    slot.frozen = {};
+    if (!slot.queued.empty()) {
+      slot.frozen = std::move(slot.queued.front());
+      slot.queued.pop_front();
+    }
   }
 
   [[nodiscard]] std::size_t CheckpointPosition(
@@ -1656,7 +1660,7 @@ private:
 
   void ResetRowLocked(LoomState& loom) const {
     loom.slot->frozen = {};
-    loom.slot->queued = {};
+    loom.slot->queued.clear();
     loom_text_embed_row_end(model_->embed(), loom.row());
     model_->Run(loom_text_embed_row_reset(model_->embed(), loom.row()),
                 "reset");

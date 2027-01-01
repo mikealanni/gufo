@@ -4,6 +4,7 @@
 #include <cassert>
 #include <charconv>
 #include <chrono>
+#include <deque>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -748,9 +749,63 @@ struct TextRunnerPool::Request::Impl {
   // Drops pins no capture will read.
   void Unfreeze() noexcept {
     while (frozen) {
-      runner->ThawCheckpoint(dynamic_cast<TextRunnerState&>(lease->state()));
-      frozen = queued;
-      queued = false;
+      Thaw();
+      if (frozen)
+        pins.pop_front();
+    }
+  }
+
+  // Ends the current pin; the next queued one, if any, takes its place.
+  void Thaw() noexcept {
+    runner->ThawCheckpoint(dynamic_cast<TextRunnerState&>(lease->state()));
+    frozen = !pins.empty();
+  }
+
+  // Pins this position behind the capture still copying, so that prefill goes
+  // on and the copy waits its turn.
+  bool QueuePin(std::optional<SnapshotPurpose> boundary) noexcept {
+    constexpr std::size_t kMaxPins = 16;
+    if (!frozen || pins.size() >= kMaxPins)
+      return false;
+    try {
+      pins.push_back({prefill_offset, boundary});
+      if (runner->FreezeCheckpoint(
+              dynamic_cast<TextRunnerState&>(lease->state())))
+        return true;
+      pins.pop_back();
+    } catch (...) {
+      if (!pins.empty() && pins.back().position == prefill_offset)
+        pins.pop_back();
+    }
+    return false;
+  }
+
+  [[nodiscard]] bool TargetPinned() const noexcept {
+    return std::ranges::any_of(
+        pins, [](const Pin& pin) { return !pin.boundary.has_value(); });
+  }
+
+  bool StartPinnedBoundary() noexcept {
+    if (snapshot_future.valid() || pins.empty() || !pins.front().boundary)
+      return false;
+    const auto pin = pins.front();
+    pins.pop_front();
+    LaunchBoundary(pin.position, *pin.boundary);
+    return true;
+  }
+
+  void LaunchBoundary(std::size_t position, SnapshotPurpose purpose) noexcept {
+    try {
+      snapshot_future =
+          std::async(std::launch::async, [this, position, purpose] {
+            CaptureBoundarySnapshotNow(position, purpose);
+            return std::unique_ptr<ContinuationSnapshot>{};
+          });
+      boundary_capture = true;
+    } catch (...) {
+      // Optional caching must not fail the request if a worker cannot start.
+      if (frozen)
+        Thaw();
     }
   }
 
@@ -768,6 +823,8 @@ struct TextRunnerPool::Request::Impl {
                        std::future_status::ready)
         return false;
       FinishSnapshot();
+      if (StartPinnedBoundary())
+        return wait;
     }
     if (!prompt_snapshot_attempted)
       StartPromptSnapshot(wait);
@@ -778,16 +835,16 @@ struct TextRunnerPool::Request::Impl {
       FinishSnapshot();
     }
     if (prompt_snapshot_attempted && snapshot_tokens.size() < prompt.size() &&
-        (prefill_offset == snapshot_tokens.size() || queued)) {
-      if (queued)
+        (prefill_offset == snapshot_tokens.size() || TargetPinned())) {
+      if (TargetPinned())
         stable_prefix_position = 0;
       AdvancePromptTarget();
-      if (queued) {
-        StartPromptSnapshot(wait);
-        return wait;
-      }
     }
-    return false;
+    if (pins.empty())
+      return false;
+    if (!StartPinnedBoundary())
+      StartPromptSnapshot(wait);
+    return wait;
   }
 
   void AdvancePromptTarget() noexcept {
@@ -822,16 +879,18 @@ struct TextRunnerPool::Request::Impl {
   }
 
   void StartPromptSnapshot(bool wait) noexcept {
-    const bool pinned = queued;
-    queued = false;
-    StartCapture(wait, pinned);
+    const bool pinned = !pins.empty() && !pins.front().boundary;
+    const auto position = pinned ? pins.front().position : prefill_offset;
+    if (pinned)
+      pins.pop_front();
+    StartCapture(wait, pinned, position);
     // A pin without a capture would report the row at its old position.
     if (pinned && !snapshot_future.valid())
-      Unfreeze();
+      Thaw();
   }
 
-  void StartCapture(bool wait, bool pinned) noexcept {
-    if (prompt_snapshot_attempted || prefill_offset != snapshot_tokens.size()) {
+  void StartCapture(bool wait, bool pinned, std::size_t position) noexcept {
+    if (prompt_snapshot_attempted || position != snapshot_tokens.size()) {
       return;
     }
     prompt_snapshot_attempted = true;
@@ -936,10 +995,8 @@ struct TextRunnerPool::Request::Impl {
   void FinishSnapshot() noexcept {
     const bool pinned = frozen;
     const auto thaw = [&] {
-      if (!pinned)
-        return;
-      runner->ThawCheckpoint(dynamic_cast<TextRunnerState&>(lease->state()));
-      frozen = queued;
+      if (pinned)
+        Thaw();
     };
     if (!boundary_capture) {
       FinishPromptSnapshot();
@@ -958,7 +1015,18 @@ struct TextRunnerPool::Request::Impl {
   void CaptureBoundarySnapshot(
       std::size_t position,
       SnapshotPurpose purpose = SnapshotPurpose::kHistory) noexcept {
-    if (!overlap_snapshots) {
+    // Peers wait for a branch point, so it never queues behind other copies.
+    if (purpose != SnapshotPurpose::kBranchPoint && QueuePin(purpose))
+      return;
+    if (snapshot_future.valid())
+      CapturePromptSnapshot();
+    try {
+      frozen = runner->FreezeCheckpoint(
+          dynamic_cast<TextRunnerState&>(lease->state()));
+    } catch (...) {
+      return;
+    }
+    if (!overlap_snapshots && !frozen) {
       // A single execution slot has no peer work to overlap with the copy.
       CaptureBoundarySnapshotNow(position, purpose);
       return;
@@ -966,18 +1034,7 @@ struct TextRunnerPool::Request::Impl {
     // The scheduler already parks leases with a pending snapshot. Reuse that
     // path so allocation, eviction and copying do not stall unrelated users.
     // Direct callers and cancellation join before touching this lease again.
-    try {
-      frozen = runner->FreezeCheckpoint(
-          dynamic_cast<TextRunnerState&>(lease->state()));
-      snapshot_future =
-          std::async(std::launch::async, [this, position, purpose] {
-            CaptureBoundarySnapshotNow(position, purpose);
-            return std::unique_ptr<ContinuationSnapshot>{};
-          });
-      boundary_capture = true;
-    } catch (...) {
-      // Optional caching must not fail the request if a worker cannot start.
-    }
+    LaunchBoundary(position, purpose);
   }
 
   void CaptureBoundarySnapshotNow(
@@ -1106,7 +1163,13 @@ struct TextRunnerPool::Request::Impl {
   std::chrono::steady_clock::time_point snapshot_start;
   std::future<std::unique_ptr<ContinuationSnapshot>> snapshot_future;
   bool frozen{false};
-  bool queued{false};
+  // States pinned behind the one being captured, oldest first: a checkpoint
+  // with its purpose, or (without one) a prompt snapshot target.
+  struct Pin {
+    std::size_t position;
+    std::optional<SnapshotPurpose> boundary;
+  };
+  std::deque<Pin> pins;
   bool capture_prepared{false};
 };
 
@@ -1622,23 +1685,21 @@ TextPrefillStep TextRunnerPool::Request::Prefill(std::size_t max_input_tokens,
     }
     impl_->AdvancePromptTarget();
   }
-  // A new capture first waits for the one still copying. The complete
-  // prompt's is instead queued behind it with a pin of its own.
-  if (!reached_frontier && impl_->snapshot_future.valid() &&
-      (impl_->prefill_offset == impl_->snapshot_tokens.size() ||
-       (!impl_->checkpoints.empty() &&
-        impl_->checkpoints.front() <= impl_->prefill_offset)))
-    impl_->CapturePromptSnapshot();
-  if (reached_frontier && impl_->frozen &&
-      (impl_->boundary_capture ||
-       impl_->snapshot_tokens.size() < impl_->prompt.size())) {
-    impl_->queued = impl_->runner->FreezeCheckpoint(state);
-    if (!impl_->queued)
+  // Prompt targets reached while an earlier state still copies are queued
+  // behind it with a pin of their own, or wait for it when none is left.
+  if (reached_frontier) {
+    if (impl_->frozen &&
+        (impl_->boundary_capture || !impl_->pins.empty() ||
+         impl_->snapshot_tokens.size() < impl_->prompt.size()) &&
+        !impl_->QueuePin(std::nullopt))
       impl_->CapturePromptSnapshot();
-  }
-  if (!reached_frontier &&
-      impl_->prefill_offset == impl_->snapshot_tokens.size())
+  } else if (impl_->prefill_offset == impl_->snapshot_tokens.size() &&
+             (impl_->prompt_snapshot_attempted ||
+              !impl_->QueuePin(std::nullopt))) {
+    if (impl_->snapshot_future.valid())
+      impl_->CapturePromptSnapshot();
     impl_->CapturePromptSnapshot(false);
+  }
   // Checkpoints this step captured in place are behind its frontier.
   while (!impl_->checkpoints.empty() &&
          impl_->checkpoints.front() < impl_->prefill_offset)
