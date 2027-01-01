@@ -10,6 +10,7 @@ stalls the engine prefills the prompt itself.
 | `loom-npu.patch` | Changes to the Loom extension's `loom_text_embed.c` and `loom_cache.hpp`: the XDNA device, the NPU exchange and the resident row the helper uses. Applies to the Loom extension at gufo-org/gufo `90660a766`. |
 | `loom-file-gather.patch` | Change to the Loom runtime's `file_transfer.c`: reads long lists of small rows (the n-gram table) in place on threads instead of one GPU copy per row. |
 | `gate-npu.py` | Lets steps of up to N tokens run on the GPU alone; run it once on a prepared package with N = 4096. |
+| `widen-npu-step.py` | Lets the NPU work on steps of 16,384 tokens and adds the `-pf16k` presets. One 16k step reads the expert weights once where two 8k steps read them twice. |
 | `prepare-package.py` | Adds the 256k/512k presets (8192-token chunks, with and without the draft head's state) and the 512k NPU exchange base to an installed package. |
 
 ## Build the directory
