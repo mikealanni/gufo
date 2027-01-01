@@ -1353,3 +1353,28 @@ diff -ruN a/loom/src/loom/serve/service/text/control.c b/loom/src/loom/serve/ser
    const amdf_queue_format_features_t format_features =
        executable->context->families[options->native_family_ordinal]
            .format_features;
+--- a/loom/src/loom/runtime/device/pool.c
++++ b/loom/src/loom/runtime/device/pool.c
+@@ -163,7 +163,8 @@
+   // exact virtual ranges; physical parent geometry does not round logical
+   // storage or workspace demand up to a whole parent.
+   const iree_hal_pool_reservation_request_t range = {
+-      .allocation_size = pool->weight_geometry.minimum_size,
++      .allocation_size = iree_max(options->workspace_range,
++                                  pool->weight_geometry.minimum_size),
+       .min_alignment = 256,
+   };
+   return loom_runtime_workspace_create_from_virtual(
+--- a/loom/src/loom/runtime/device/pool.h
++++ b/loom/src/loom/runtime/device/pool.h
+@@ -68,6 +68,10 @@
+   // Minimum reusable state-page backing to acquire at pool creation, in bytes.
+   // This one-time warmup is charged to memory_limit and remains reclaimable.
+   uint64_t memory_prewarm_bytes;
++#define LOOM_RUNTIME_POOL_WORKSPACE_RANGE 1
++  // Elastic workspace block shared by all smaller requests, in bytes; zero
++  // maps each large request by itself.
++  iree_device_size_t workspace_range;
+   // Fixed workspace sanitizer policy, qualified by the HAL child allocator.
+   iree_hal_asan_pool_options_t asan;
+   // Required backing domain for both ordinary and elastic physical sources.

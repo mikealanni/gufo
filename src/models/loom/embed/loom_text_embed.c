@@ -140,6 +140,8 @@ struct loom_text_embed_t {
   // Reserved consumed-position high-water per row; zero when unreserved.
   uint64_t* extents;
   loom_serve_text_model_t* model;
+  // Every prefill size shares one workspace block (LOOM_WORKSPACE_MIB).
+  bool shared_workspace;
   // Step size whose working memory the pool holds, zero before the first.
   size_t workspace_step;
   // The package's image component and its projector, when it has vision.
@@ -297,6 +299,15 @@ static iree_status_t loom_text_embed_open_devices(
   // need elastic backing.
   embed->devices.pools[0].options.elastic = elastic || options->memory_bytes;
   embed->devices.pools[0].options.memory_limit = options->memory_bytes;
+#ifdef LOOM_RUNTIME_POOL_WORKSPACE_RANGE
+  const char* workspace_mib = getenv("LOOM_WORKSPACE_MIB");
+  if (workspace_mib && embed->devices.pools[0].options.elastic) {
+    embed->devices.pools[0].options.workspace_range =
+        (iree_device_size_t)strtoull(workspace_mib, NULL, 10) << 20;
+    embed->shared_workspace =
+        embed->devices.pools[0].options.workspace_range != 0;
+  }
+#endif
   if (getenv("LOOM_POOL_NODE0"))
     embed->devices.pools[0].options.placement = (loom_runtime_pool_placement_t){
         .kind = LOOM_RUNTIME_POOL_PLACEMENT_HOST_NUMA, .ordinal = 0};
@@ -327,6 +338,9 @@ static iree_status_t loom_text_embed_open_devices(
   if (iree_status_is_ok(status) && getenv("LOOM_ARENA_NODE0")) {
     loom_runtime_pool_options_t o2 = embed->devices.pools[0].options;
     o2.elastic = 0;
+#ifdef LOOM_RUNTIME_POOL_WORKSPACE_RANGE
+    o2.workspace_range = 0;
+#endif
     o2.placement = (loom_runtime_pool_placement_t){
         .kind = LOOM_RUNTIME_POOL_PLACEMENT_HOST_NUMA, .ordinal = 0};
     loom_runtime_pool_binding_t b2 = embed->devices.pools[0].binding;
@@ -1279,12 +1293,13 @@ LOOM_TEXT_EMBED_EXPORT int loom_text_embed_row_reset(loom_text_embed_t* embed,
 
 // Every prefill step size has working memory of its own (3 to 6 GB), and an
 // elastic pool keeps each one mapped. Unmaps the last size's before another
-// size runs, so that all sizes share the same pages.
+// size runs, so that all sizes share the same pages. With LOOM_WORKSPACE_MIB
+// every size already runs in one block of that size, which stays mapped.
 static iree_status_t loom_text_embed_share_workspace(loom_text_embed_t* embed,
                                                      size_t count) {
   const size_t kFineTokens = 512;
   const size_t kSmallTokens = 1024;
-  if (count <= kSmallTokens) {
+  if (embed->shared_workspace || count <= kSmallTokens) {
     return iree_ok_status();
   }
   loom_runtime_pool_t* pool =
