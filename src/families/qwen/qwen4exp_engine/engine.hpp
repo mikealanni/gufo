@@ -492,6 +492,7 @@ public:
   [[nodiscard]] static std::size_t LoomWholePromptTokens();
   /// Whether Loom gets this session's state copied in, rather than reading
   /// every token since its own copy, and the tokens that amounts to.
+  [[nodiscard]] std::size_t LoomTail() const noexcept;
   [[nodiscard]] bool LoomPushes(std::size_t prefix, std::size_t resident) const;
   [[nodiscard]] std::size_t LoomSentTokens(std::size_t prefix,
                                            std::size_t resident) const;

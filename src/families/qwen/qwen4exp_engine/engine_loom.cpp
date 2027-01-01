@@ -46,13 +46,16 @@ constexpr double kLoomPrefillBaseSeconds = 60.0;
 constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
 constexpr int kLoomExitWaitMs = 5000;
 /// Whether Loom reading `sent` tokens beats the engine reading `tail`: about
-/// 0.48 s and 4,800 tokens/s against 0.12 s and 2,800 tokens/s at depth.
+/// 0.28 s and 4,200 tokens/s against 0.11 s and 3,100 tokens/s at depth.
 constexpr bool LoomContinueIsFaster(std::size_t sent, std::size_t tail) {
-  return sent * 7 + 12000 <= tail * 12;
+  return sent * 3 + 2100 <= tail * 4;
 }
 /// Copying the engine's state into Loom costs as much as reading this many
 /// tokens there.
-constexpr std::size_t kLoomPushTokens = 450;
+constexpr std::size_t kLoomPushTokens = 150;
+/// Prompt tokens the engine reads itself after Loom, to fill the draft head's
+/// rows; at most what one decode pass takes.
+constexpr std::size_t kLoomDraftTail = 16;
 /// Threads that fetch the prompt's n-gram rows ahead of Loom, which reads them
 /// from the same file, and the tokens each takes at a time.
 constexpr std::size_t kLoomRowThreads = 16;
@@ -455,17 +458,22 @@ bool Session::LoomPushes(std::size_t prefix, std::size_t resident) const {
          prefix - resident > prefix - tokens_.size() + kLoomPushTokens;
 }
 
+std::size_t Session::LoomTail() const noexcept {
+  return std::min<std::size_t>(kLoomDraftTail,
+                               model_->executor_->max_speculative());
+}
+
 bool Session::LoomContinues(std::span<const std::int32_t> prompt) const {
-  constexpr std::size_t kLoomDraftTail = 16;
+  const std::size_t loom_tail = LoomTail();
   if (!LoomSidecar::Get().Enabled() || tokens_.empty() ||
       !session_->VisionLayout().images.empty() ||
-      prompt.size() <= tokens_.size() + kLoomDraftTail ||
+      prompt.size() <= tokens_.size() + loom_tail ||
       prompt.size() > LoomSidecar::Get().WholePromptTokens() ||
       !std::equal(tokens_.begin(), tokens_.end(), prompt.begin()))
     return false;
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const std::size_t prefix =
-      loom_whole ? prompt.size() : prompt.size() - kLoomDraftTail;
+      loom_whole ? prompt.size() : prompt.size() - loom_tail;
   const std::size_t resident =
       LoomSidecar::Get().ResidentPrefix(prompt.first(prefix));
   return LoomContinueIsFaster(LoomSentTokens(prefix, resident),
@@ -535,31 +543,17 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
   // Loom reads token IDs only.
   if (!session_->VisionLayout().images.empty())
     return false;
-  constexpr std::size_t kLoomDraftTail = 16;
-  const std::size_t kLoomMinTail = kLoomDraftTail;
+  const std::size_t min_tail = LoomTail();
   const bool loom_whole = !MtpEnabled() && !D2Enabled();
   const bool loom_continue = common > 0 && LoomContinues(prompt);
   constexpr std::size_t kLoomColdPrompt = 2048;
   if (!loom_continue &&
       !(common == 0 && tokens_.empty() && prompt.size() >= kLoomColdPrompt &&
-        prompt.size() > kLoomMinTail && LoomSidecar::Get().Enabled()))
+        prompt.size() > min_tail && LoomSidecar::Get().Enabled()))
     return false;
   const std::size_t prefix =
-      loom_whole ? prompt.size() : prompt.size() - kLoomMinTail;
+      loom_whole ? prompt.size() : prompt.size() - min_tail;
   const auto loom_start = std::chrono::steady_clock::now();
-  std::atomic<std::size_t> next_row{common};
-  std::vector<std::jthread> row_threads;
-  for (std::size_t i = 0; i < kLoomRowThreads; ++i) {
-    row_threads.emplace_back([&](const std::stop_token& stop) {
-      while (!stop.stop_requested()) {
-        const std::size_t first = next_row.fetch_add(kLoomRowChunk);
-        if (first >= prefix)
-          return;
-        model_->executor_->AdviseNgramRows(
-            prompt, first, std::min(first + kLoomRowChunk, prefix));
-      }
-    });
-  }
   std::size_t pushed = 0;
   if (loom_continue && LoomPushes(prefix, LoomSidecar::Get().ResidentPrefix(
                                               prompt.first(prefix)))) {
@@ -573,6 +567,19 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
                    push_error.c_str());
       return false;
     }
+  }
+  std::atomic<std::size_t> next_row{common};
+  std::vector<std::jthread> row_threads;
+  for (std::size_t i = 0; i < kLoomRowThreads; ++i) {
+    row_threads.emplace_back([&](const std::stop_token& stop) {
+      while (!stop.stop_requested()) {
+        const std::size_t first = next_row.fetch_add(kLoomRowChunk);
+        if (first >= prefix)
+          return;
+        model_->executor_->AdviseNgramRows(
+            prompt, first, std::min(first + kLoomRowChunk, prefix));
+      }
+    });
   }
   auto loom_job = std::async(std::launch::async, [&] {
     if (pushed != 0)

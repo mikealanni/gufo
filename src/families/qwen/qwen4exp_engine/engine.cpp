@@ -1390,8 +1390,8 @@ bool Session::SyncImpl(
     return true;
   valid_ = false;
   const bool decode_tail =
-      (loom_tail || (common > 0 && boundaries.empty() &&
-                     checkpoints == nullptr && !capture)) &&
+      boundaries.empty() &&
+      (loom_tail || (common > 0 && checkpoints == nullptr && !capture)) &&
       prompt.size() - common <= model_->executor_->max_speculative();
   const bool ok = Feed(prompt.subspan(common), error_msg, !decode_tail,
                        boundaries, checkpoints, capture_ms, next, capture);
