@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "src/families/qwen/kernels/ops/token.hpp"
+#include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_sampling.hpp"
 #include "src/families/qwen/qwen4exp_engine/qwen4exp_continuation_hooks.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/blaslt.hpp"
@@ -391,7 +392,14 @@ public:
     /// (DflashFeatures) at these layers (Dflash2::TargetLayers; incoai's
     /// Flash-Next drafter: 6, 16, 26, 36 and 46, whose inputs are the
     /// completed outputs of layers 5..45); all zero: none.
-    std::array<std::uint32_t, 5> dflash2_layers{};
+    std::array<std::uint32_t, 7> dflash2_layers{};
+    /// The features a row carries: one per capture layer, and with
+    /// `drafter_head` the output head's input after them.
+    std::uint32_t dflash2_slots{5};
+    bool drafter_head{false};
+    /// A DSpine2 drafter beside the DFlash2 one: its capture layers' mixed
+    /// reads, then the output head's input (DflashFeatures::spine).
+    std::array<std::uint32_t, 7> spine_layers{};
     /// The features are each layer's mixed read, the hyper-connection mix its
     /// attention consumes, rather than the four-stream mean of the residual
     /// entering it (Dflash2::Feature).
@@ -431,6 +439,10 @@ public:
     const _Float16* data{nullptr};
     std::array<DflashRange, kMaxPassCheckpoints + 1> ranges{};
     std::uint32_t count{0};
+    /// The second drafter's rows: pass rows [spine_first, ...) from here (a
+    /// prompt pass keeps its last kSpineRows).
+    const _Float16* spine{nullptr};
+    std::uint32_t spine_first{0};
     /// The buffer row of pass row `r`, or -1 when it was not captured.
     [[nodiscard]] std::int64_t Row(std::uint32_t r) const noexcept {
       for (std::uint32_t i = 0; i < count; ++i)
@@ -458,10 +470,18 @@ public:
       return dflash_last_[1];
     DflashFeatures f;
     f.data = dflash_small_;
+    f.spine = spine_small_;
     f.ranges[0] = {0, kWideRows, 0};
     f.count = 1;
     return f;
   }
+  /// The session state a DSpine2 drafter reads at the committed position:
+  /// the K/V caches of `attention` and the recurrent states of `recurrent`.
+  [[nodiscard]] bool DrafterInputs(const Session& session,
+                                   std::span<const std::uint32_t> attention,
+                                   std::span<const std::uint32_t> recurrent,
+                                   ds2::TargetState* out,
+                                   std::string* error_msg) const;
   void ClearDflashFeatures(bool prompt) const noexcept {
     dflash_last_[prompt ? 1 : 0] = {};
   }
@@ -1860,6 +1880,23 @@ private:
   /// prompt pass's layer groups keeps the prompt's rows.
   _Float16* dflash_small_{nullptr};
   _Float16* dflash_wide_{nullptr};
+  static constexpr std::uint32_t kSpineRows = 4, kSpineSlots = 8;
+  _Float16* spine_small_{nullptr};
+  _Float16* spine_wide_{nullptr};
+  [[nodiscard]] bool spine() const noexcept {
+    return options_.spine_layers[0] != 0;
+  }
+  [[nodiscard]] int SpineSlot(std::uint32_t il) const noexcept {
+    const auto& l = options_.spine_layers;
+    for (std::size_t i = 0; i < l.size() && l[i] != 0; ++i)
+      if (l[i] == il)
+        return static_cast<int>(i);
+    return -1;
+  }
+  /// `mixed` rows (the pass's last `rows` of `n`) as the second drafter's
+  /// feature `slot`.
+  void CaptureSpine(int slot, const float* mixed, std::uint32_t n,
+                    std::uint32_t rows, bool wide) const;
   mutable std::array<DflashFeatures, 2> dflash_last_{};
   /// Captures layer `il`'s features of an n-row pass when `il` is a DFlash2
   /// layer (call after its attention mixer, which settled `res` and wrote
@@ -1868,10 +1905,19 @@ private:
   void CaptureDflash(std::uint32_t il, const float* res, const float* mixed,
                      std::uint32_t n, bool wide,
                      std::span<PrefillCheckpoint* const> checkpoints) const;
+  /// The output head's input of the pass's last `rows` of `n` rows.
+  void CaptureDrafterHead(const float* mixed, std::uint32_t n,
+                          std::uint32_t rows, bool wide) const;
+  [[nodiscard]] int DflashSlot(std::uint32_t il) const noexcept {
+    const auto& l = options_.dflash2_layers;
+    for (std::size_t i = 0; i < l.size() && l[i] != 0; ++i)
+      if (l[i] == il)
+        return static_cast<int>(i);
+    return -1;
+  }
   /// Whether layer `il` is a DFlash2 capture layer.
   [[nodiscard]] bool DflashLayer(std::uint32_t il) const noexcept {
-    const auto& l = options_.dflash2_layers;
-    return dflash2() && std::find(l.begin(), l.end(), il) != l.end();
+    return dflash2() && (DflashSlot(il) >= 0 || SpineSlot(il) >= 0);
   }
   /// F16 values of a feature row: five hidden-wide features.
   [[nodiscard]] std::size_t DflashFeatureValues() const noexcept;

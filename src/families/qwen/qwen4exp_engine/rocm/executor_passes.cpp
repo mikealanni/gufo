@@ -611,15 +611,72 @@ bool Executor::RunLayerHook(Session& session, std::string* error_msg) const {
 }
 
 std::size_t Executor::DflashFeatureValues() const noexcept {
-  return std::size_t{d2::kFeatures} * config().hidden_size;
+  return std::size_t{options_.dflash2_slots} * config().hidden_size;
+}
+
+void Executor::CaptureSpine(int slot, const float* mixed, std::uint32_t n,
+                            std::uint32_t rows, bool wide) const {
+  const int hidden = static_cast<int>(config().hidden_size);
+  // pass row r lands in buffer row r, a prompt pass's r - (n - held)
+  const std::uint32_t held = std::min(n, wide ? kSpineRows : kWideRows);
+  const std::uint32_t count = std::min(rows, held);
+  d2::MixedFeature(stream_, hidden, mixed, static_cast<int>(rows - count),
+                   static_cast<int>(count),
+                   (wide ? spine_wide_ : spine_small_) +
+                       std::size_t{held - count} * kSpineSlots * hidden,
+                   static_cast<int>(kSpineSlots) * hidden, slot);
+}
+
+void Executor::CaptureDrafterHead(const float* mixed, std::uint32_t n,
+                                  std::uint32_t rows, bool wide) const {
+  if (spine() && rows != 0)
+    CaptureSpine(static_cast<int>(kSpineSlots) - 1, mixed, n, rows, wide);
+  if (!options_.drafter_head || rows == 0)
+    return;
+  const DflashFeatures f = LastDflashFeatures(wide);
+  if (f.count == 0)
+    return;
+  // the pass's last range ends at its last row
+  const auto& range = f.ranges[f.count - 1];
+  const std::uint32_t held = wide ? range.rows : std::min(n, kWideRows);
+  const std::uint32_t count = std::min(rows, held);
+  const std::size_t ld = DflashFeatureValues();
+  d2::MixedFeature(stream_, static_cast<int>(config().hidden_size), mixed,
+                   static_cast<int>(rows - count), static_cast<int>(count),
+                   (wide ? dflash_wide_ : dflash_small_) +
+                       std::size_t{range.row + held - count} * ld,
+                   static_cast<int>(ld),
+                   static_cast<int>(options_.dflash2_slots) - 1);
+}
+
+bool Executor::DrafterInputs(const Session& session,
+                             std::span<const std::uint32_t> attention,
+                             std::span<const std::uint32_t> recurrent,
+                             ds2::TargetState* out,
+                             std::string* error_msg) const {
+  if (session.gdn_pending_ != 0 && !MaterializeGdn(session, error_msg))
+    return false;
+  for (std::size_t i = 0; i < attention.size(); ++i) {
+    const auto& l = session.attention_[attention[i]];
+    out->k[i] = reinterpret_cast<const _Float16*>(l.k_cache);
+    out->v[i] = reinterpret_cast<const _Float16*>(l.v_cache);
+  }
+  for (std::size_t i = 0; i < recurrent.size(); ++i) {
+    out->state[i] = session.linear_[recurrent[i]].state;
+    out->ring[i] = session.linear_[recurrent[i]].ring;
+  }
+  out->chain_start = static_cast<int>(session.chain_start_);
+  out->chain_rows = static_cast<int>(session.chain_rows_);
+  return true;
 }
 
 void Executor::CaptureDflash(
     std::uint32_t il, const float* res, const float* mixed, std::uint32_t n,
     bool wide, std::span<PrefillCheckpoint* const> checkpoints) const {
-  const auto& layers = options_.dflash2_layers;
-  const auto it = std::find(layers.begin(), layers.end(), il);
-  if (it == layers.end() || n == 0)
+  if (const int at = SpineSlot(il); at >= 0 && n != 0)
+    CaptureSpine(at, mixed, n, n, wide);
+  const int slot = DflashSlot(il);
+  if (slot < 0 || n == 0)
     return;
   DflashFeatures f;
   if (!wide) {
@@ -656,7 +713,6 @@ void Executor::CaptureDflash(
   }
   const int hidden = static_cast<int>(config().hidden_size);
   const std::size_t ld = DflashFeatureValues();
-  const int slot = static_cast<int>(it - layers.begin());
   for (std::uint32_t i = 0; i < f.count; ++i) {
     const int first = static_cast<int>(f.ranges[i].first);
     const int rows = static_cast<int>(f.ranges[i].rows);
@@ -670,6 +726,10 @@ void Executor::CaptureDflash(
       d2::HcMean(stream_, hidden, res, first, rows, out, static_cast<int>(ld),
                  slot);
     }
+  }
+  if (wide) {
+    f.spine = spine_wide_;
+    f.spine_first = n - std::min(n, kSpineRows);
   }
   dflash_last_[wide ? 1 : 0] = f;
 }
@@ -941,6 +1001,8 @@ bool Executor::ForwardBody(Session& session, std::uint32_t n,
         !Dense(model_->output(), s_.mixed, s_.logits, rows, error_msg)) {
       return false;
     }
+    CaptureDrafterHead(s_.mixed, n, static_cast<std::uint32_t>(n_logits),
+                       prefill_phase);
     for (std::size_t i = 0; batched_heads && i < checkpoints.size(); ++i) {
       if (!Check(hipMemcpyAsync(checkpoints[i]->logits.data(),
                                 s_.logits + (n_logits + i) * c.vocab_size,

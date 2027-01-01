@@ -1886,6 +1886,7 @@ bool Executor::ForwardBatchImpl(std::span<const BatchItem> items, bool wide,
     UseScratch(base);
     return HcMixBatch(model_->hc_head(), base.res, false, base.mixed, nullptr,
                       rows, error) &&
+           (CaptureDrafterHead(base.mixed, rows, rows, false), true) &&
            DenseBatch(model_->output(), base.mixed, batch_logits_, rows,
                       error) &&
            (plan == nullptr || ReadLoraStatus(batch_logits_, rows, error));

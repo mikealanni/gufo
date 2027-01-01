@@ -307,6 +307,7 @@ std::shared_ptr<Model> Model::Load(
       m->draft_subset_ = true;
     }
   }
+  const void* drafter_head_rows = nullptr;
   if (dflash) {
     const auto& embd = m->device_->q8_token_embd();
     rocm::DeviceTensor head = m->device_->output();
@@ -326,6 +327,7 @@ std::shared_ptr<Model> Model::Load(
                   "DFlash2 needs the Q8_0 token embedding and output head");
       return nullptr;
     }
+    drafter_head_rows = head.data;
     m->dflash_ = Dflash2::Open(
         options.dflash_model_path,
         {.token_embd = embd.data,
@@ -338,6 +340,31 @@ std::shared_ptr<Model> Model::Load(
     if (!m->dflash_)
       return nullptr;
   }
+  m->spine_policy_ = options.traits->dflash2_policy();
+  m->spine_policy_.draft = Dspine2::kDraftMs;
+  if (const char* path = std::getenv("GUFO_DSPINE2_MODEL");
+      path != nullptr && *path != '\0' && m->dflash_ &&
+      !m->dflash_->dspine2() &&
+      m->dflash_->feature() == Dflash2::Feature::kMixedRead) {
+    m->spine_ = Dflash2::Open(
+        path,
+        {.token_embd = m->device_->q8_token_embd().data,
+         .output = drafter_head_rows,
+         .width = static_cast<int>(c.hidden_size),
+         .layers = static_cast<int>(c.num_layers),
+         .vocab = static_cast<int>(c.vocab_size),
+         .prefix = m->d2_subset_ ? static_cast<int>(m->draft_prefix_) : 0},
+        error_msg);
+    if (!m->spine_)
+      return nullptr;
+    if (!m->spine_->dspine2()) {
+      AssignError(error_msg, "GUFO_DSPINE2_MODEL is not a DSpine2 drafter");
+      return nullptr;
+    }
+  }
+  m->d2_policy_ = options.traits->dflash2_policy();
+  if (m->dflash_ && m->dflash_->dspine2())
+    m->d2_policy_.draft = Dspine2::kDraftMs;
   rocm::Executor::Options exec;
   exec.narrow_batch = m->PrefillThroughCapacity();
   // A TP=2 prompt pass is at most two narrow batches, whose exchanges
@@ -369,8 +396,13 @@ std::shared_ptr<Model> Model::Load(
     m->weights_->hadamard_folded |=
         HadamardFoldedOrUnreadable(model_path, m->base_metadata_unreadable_);
   if (m->dflash_) {
-    exec.dflash2_layers = m->dflash_->TargetLayers();
+    std::ranges::copy(m->dflash_->TargetLayers(), exec.dflash2_layers.begin());
+    exec.dflash2_slots = static_cast<std::uint32_t>(
+        m->dflash_->FeatureValues() / m->dflash_->Width());
+    exec.drafter_head = m->dflash_->dspine2();
     exec.dflash2_mixed = m->dflash_->feature() == Dflash2::Feature::kMixedRead;
+    if (m->spine_)
+      std::ranges::copy(m->spine_->TargetLayers(), exec.spine_layers.begin());
   }
   exec.bf16_prefill_residual = options.traits->bf16_prefill_residual();
   exec.ops = options.ops;
@@ -416,7 +448,8 @@ std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,
   std::unique_ptr<Session> session(
       new Session(shared_from_this(), std::move(native)));
   if (mode == core::SessionMode::kSpeculative && dflash_ &&
-      !dflash_->NewState(&session->d2_, error_msg))
+      (!dflash_->NewState(&session->d2_, error_msg) ||
+       (spine_ && !spine_->NewState(&session->spine_state_, error_msg))))
     return nullptr;
   return session;
 }
@@ -569,7 +602,7 @@ std::size_t Model::SessionBytes(core::SessionMode mode,
   return executor_->SessionBytes(mode, context, executor_->max_verify() - 1) +
          vision +
          (mode == core::SessionMode::kSpeculative && dflash_
-              ? dflash_->StateBytes()
+              ? dflash_->StateBytes() + (spine_ ? spine_->StateBytes() : 0)
               : 0);
 }
 
@@ -624,11 +657,10 @@ Session::Session(std::shared_ptr<Model> model,
                     model_->options_.max_draft_tokens,
                     model_->DecodeConcurrency()),
       draft_vocab_(speculative::kDraftVocabExtraRows - model_->draft_specials_),
-      d2_adapted_(
-          std::make_unique<hip::SelectionFeedback<D2Estimates>>(D2Estimates{
-              Dflash2Calibration{model_->traits().dflash2_policy(), false},
-              Dflash2Calibration{Dflash2ChainPrior()},
-              Dflash2Rate{d2_costs_}})) {
+      d2_adapted_(std::make_unique<hip::SelectionFeedback<D2Estimates>>(
+          D2Estimates{Dflash2Calibration{model_->D2Policy(), false},
+                      Dflash2Calibration{Dflash2ChainPrior()},
+                      Dflash2Rate{d2_costs_}})) {
   logits_.resize(model_->VocabSize());
 }
 
@@ -665,6 +697,7 @@ bool Session::SyncDraftVocab(std::string* error_msg) {
 
 Session::~Session() {
   Dflash2::FreeState(d2_);
+  Dflash2::FreeState(spine_state_);
 }
 
 void Session::ResetDraftPolicy() {
@@ -708,6 +741,7 @@ void Session::ResetImpl(bool reuse_scratch) {
   hidden_base_ = 0;
   draft_length_.Reset();
   d2_.first = d2_.valid = d2_.pending = 0;
+  spine_state_.first = spine_state_.valid = 0;
   model_->executor_->MtpRewind(*session_, 0);
   if (continuation_hooks_)
     continuation_hooks_->AfterReset();
@@ -954,6 +988,7 @@ bool Session::RestoreSnapshotImpl(std::span<const std::uint8_t> payload,
   hidden_base_ = info.position - info.hidden_rows;
   // (session snapshots carry no drafter context: it restarts at the end)
   d2_.first = d2_.valid = info.position;
+  spine_state_.first = spine_state_.valid = info.position;
   d2_.pending = 0;
   draft_token_ = 0;
   draft_length_ = restored_policy;
@@ -1844,6 +1879,20 @@ void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
   const hipStream_t store = D2StoreOrder(exec.stream(), exec.beside_stream());
   model_->dflash_->Rebuild(store, d2_);
   const auto f = exec.LastDflashFeatures(prompt);
+  if (model_->spine_) {
+    const std::uint32_t last = offset + keep;
+    const std::uint32_t from =
+        std::max({offset, f.spine_first, last > 4U ? last - 4U : 0U});
+    // a prompt pass keeps only the rows before its end
+    if (f.data == nullptr || f.spine == nullptr || from >= last)
+      spine_state_.first = spine_state_.valid = pos0 + keep;
+    else
+      model_->spine_->Inject(store, spine_state_,
+                             f.spine + std::size_t{from - f.spine_first} *
+                                           model_->spine_->FeatureValues(),
+                             pos0 + (from - offset),
+                             static_cast<int>(last - from));
+  }
   // the captured range holding the last kept row, from its start
   const std::uint32_t end = offset + keep;
   const rocm::Executor::DflashRange* range = nullptr;
@@ -1871,7 +1920,8 @@ void Session::D2Commit(bool prompt, std::size_t pos0, std::uint32_t keep,
 
 void Session::D2CheckpointWindow(rocm::PrefillCheckpoint& checkpoint,
                                  std::size_t pos0) {
-  if (!D2Enabled() || checkpoint.dflash_window == nullptr)
+  if (!D2Enabled() || checkpoint.dflash_window == nullptr ||
+      model_->dflash_->dspine2())
     return;
   auto& exec = *model_->executor_;
   model_->dflash_->Rebuild(exec.stream(), d2_);
@@ -1928,6 +1978,8 @@ bool Session::D2DraftSubset(std::int32_t anchor) {
     draft_vocab_.Reset();
     draft_vocab_stale_ = false;
     Dflash2::SetTable(s, d2_, 0, model_->d2_specials_);
+    if (model_->spine_)
+      Dflash2::SetTable(s, spine_state_, 0, model_->d2_specials_);
   }
   const auto common = [&](std::int32_t token) {
     return model_->InDraftSubset(token);
@@ -1935,14 +1987,75 @@ bool Session::D2DraftSubset(std::int32_t anchor) {
   draft_added_.clear();
   draft_vocab_.CatchUp(tokens_, common, &draft_added_);
   Dflash2::SetTable(s, d2_, d2_.table_count, draft_added_);
+  if (model_->spine_)
+    Dflash2::SetTable(s, spine_state_, spine_state_.table_count, draft_added_);
   return draft_vocab_.Fits(anchor, common);
+}
+
+void Session::UseDrafter(bool spine) {
+  if (spine == use_spine_)
+    return;
+  use_spine_ = spine;
+  std::swap(d2_costs_, idle_policy_.costs);
+  std::swap(d2_cal_, idle_policy_.cal);
+  std::swap(d2_cal_sampled_, idle_policy_.cal_sampled);
+  std::swap(d2_rate_, idle_policy_.rate);
+  std::swap(d2_rate_sampled_, idle_policy_.rate_sampled);
+}
+
+// DSpine2 drafts longer chains at twice the drafting cost: it pays where
+// most of a block is accepted. Decided by past cycles only, so a seeded
+// request replays and a sampled draft keeps its distribution.
+void Session::ChooseDrafter(std::size_t base) {
+  if (!model_->spine_)
+    return;
+  constexpr double kEnter = 5.5, kLeave = 4.8, kTrialFrom = 3.5;
+  constexpr int kTrialCycles = 4, kTrialEvery = 32;
+  const bool ready = spine_state_.valid == base && spine_state_.first < base;
+  if (!ready) {
+    trial_left_ = 0;
+    UseDrafter(false);
+    return;
+  }
+  if (trial_left_ > 0)
+    return;
+  if (use_spine_) {
+    UseDrafter(cycle_tokens_ >= kLeave);
+  } else if (cycle_tokens_ >= kEnter) {
+    UseDrafter(true);
+  } else if (trial_wait_ > 0) {
+    --trial_wait_;
+  } else if (first_trial_ || cycle_tokens_ >= kTrialFrom) {
+    first_trial_ = false;
+    trial_wait_ = kTrialEvery;
+    trial_left_ = kTrialCycles;
+    trial_tokens_ = 0;
+    UseDrafter(true);
+  }
+}
+
+void Session::ObserveCycle(std::uint32_t emitted) {
+  constexpr double kAlpha = 0.1, kTrialWin = 5.5;
+  constexpr int kTrialCycles = 4;
+  if (trial_left_ > 0) {
+    trial_tokens_ += emitted;
+    if (--trial_left_ != 0)
+      return;
+    const double mean = trial_tokens_ / kTrialCycles;
+    if (mean >= kTrialWin)
+      cycle_tokens_ = mean;
+    else
+      UseDrafter(false);
+    return;
+  }
+  cycle_tokens_ += kAlpha * (static_cast<double>(emitted) - cycle_tokens_);
 }
 
 Dflash2::Request Session::D2Request(const PendingDecode& pending,
                                     const sampling::SamplerState& sampler,
                                     std::int32_t anchor) {
   Dflash2::Request rq;
-  rq.st = &d2_;
+  rq.st = use_spine_ ? &spine_state_ : &d2_;
   rq.anchor = anchor;
   rq.subset = D2DraftSubset(anchor);
   if (std::getenv("GUFO_D2SUB_PROF") != nullptr) {
@@ -1960,6 +2073,14 @@ Dflash2::Request Session::D2Request(const PendingDecode& pending,
   rq.constrained = sampler.HasConstraint() || sampler.ForcedToken();
   rq.pos = pending.base;
   rq.n = static_cast<int>(pending.width) - 1;
+  if (use_spine_ || model_->dflash_->dspine2()) {
+    std::string error;
+    if (!model_->executor_->DrafterInputs(*session_, Dspine2::kAttentionLayers,
+                                          Dspine2::kRecurrentLayers,
+                                          &d2_target_, &error))
+      throw std::runtime_error("dspine2: " + error);
+    rq.target = &d2_target_;
+  }
   rq.sampled = pending.sampled;
   if (pending.sampled) {
     const auto& cfg = sampler.config();
@@ -2037,6 +2158,8 @@ void Session::D2ProposeBatch(std::span<const DecodeRequest> requests,
       continue;
     }
     who[n] = i;
+    session.trial_left_ = 0;
+    session.UseDrafter(false);
     rq[n++] = session.D2Request(p, *requests[i].sampler, p.chain.front());
   }
   if (n == 0)
@@ -2348,11 +2471,13 @@ bool Session::PrepareDecode(const DecodeRequest& request,
     // of the round.
     if (store != exec.stream())
       AwaitEventOnStream(exec.stream(), d2_.stored);
+    ChooseDrafter(base);
     Dflash2::Request rq = D2Request(*pending, sampler, anchor);
     const auto sp_q4 = std::chrono::steady_clock::now();
     // The verification that follows starts with the first layer.
-    model_->dflash_->Propose(exec.stream(), std::span(&rq, 1),
-                             [&exec] { exec.PrefetchStep(); });
+    (use_spine_ ? model_->spine_ : model_->dflash_)
+        ->Propose(exec.stream(), std::span(&rq, 1),
+                  [&exec] { exec.PrefetchStep(); });
     const auto sp_q5 = std::chrono::steady_clock::now();
     ConstrainDflash2Drafts(rq, sampler);
     const auto& cal = sampled ? d2_cal_sampled_ : D2Calibration();
@@ -2750,6 +2875,8 @@ bool Session::FinishDecode(const DecodeRequest& request,
     (sampled ? d2_rate_sampled_ : D2Rate())
         .Observe(std::min(keep, 1 + pending.d2_drafts), pending.d2_drafts,
                  base);
+    if (model_->spine_ && pending.d2_drafts != 0)
+      ObserveCycle(std::min(keep, 1 + pending.d2_drafts));
   }
   if (!gpu_verification || cpu_rows) {
     std::copy_n(verify_logits_.data() + (keep - 1) * vocab, vocab,

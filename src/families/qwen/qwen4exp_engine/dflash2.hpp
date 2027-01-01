@@ -41,6 +41,20 @@ class WeightUpload;
 
 namespace gufo::models::qwen4exp {
 
+namespace ds2 {
+/// The target state a DSpine2 proposal reads (device pointers, Executor
+/// buffers): the K/V caches of the drafter's five attention layers, and the
+/// two recurrent states it queries with the update rows they still lack.
+struct TargetState {
+  const _Float16* k[5];  ///< [context][kv width], normalized and rotated
+  const _Float16* v[5];
+  const float* state[2];  ///< [value heads][value dim][key dim]
+  const float* ring[2];   ///< kGdnChainSlots update rows
+  int chain_start, chain_rows;
+};
+}  // namespace ds2
+class Dspine2;
+
 class Dflash2 {
 public:
   static constexpr int kLayers = 5, kMaxDraft = 7, kBlock = 8, kMaxSessions = 8,
@@ -97,6 +111,8 @@ public:
     hipEvent_t stored = nullptr;
     std::size_t width = 0;
     std::uint64_t graph_id = 0;
+    /// DSpine2: the last committed rows' taps, in place of a context.
+    _Float16* taps = nullptr;
   };
 
   /// A cached context window (a continuation component): this header, then
@@ -160,6 +176,8 @@ public:
     /// Independent uniforms for a draft the grammar refuses
     /// (FitDflash2Block).
     std::array<float, kMaxDraft> redraw{};
+    /// DSpine2: the target's state at `pos`.
+    const ds2::TargetState* target = nullptr;
     // out
     std::array<std::int32_t, kMaxDraft> tokens{};
     std::array<float, kMaxDraft> confidence{};
@@ -181,22 +199,24 @@ public:
   /// The target layers the features are taken at (Executor option): the
   /// GGUF's dflash.target_layers, llama.cpp's convention (the layers whose
   /// inputs follow the checkpoint's target layers).
-  [[nodiscard]] const std::array<std::uint32_t, 5>& TargetLayers()
-      const noexcept {
+  [[nodiscard]] std::span<const std::uint32_t> TargetLayers() const noexcept {
     return target_layers_;
   }
+  /// The file holds a DSpine2 drafter: its features end with the output
+  /// head's input, and its requests carry the target's state.
+  [[nodiscard]] bool dspine2() const noexcept { return spine_ != nullptr; }
   [[nodiscard]] Feature feature() const noexcept { return feature_; }
   /// The drafter's width (the target's hidden size), its features per
   /// committed row (F16) and a cached window's row and total bytes.
   [[nodiscard]] std::size_t Width() const noexcept { return width_; }
   [[nodiscard]] std::size_t FeatureValues() const noexcept {
-    return target_layers_.size() * width_;
+    return (target_layers_.size() + (dspine2() ? 1 : 0)) * width_;
   }
   [[nodiscard]] std::size_t WindowRowBytes() const noexcept {
     return width_ * sizeof(_Float16);
   }
   [[nodiscard]] std::size_t WindowBytes() const noexcept {
-    return WindowBytes(width_);
+    return dspine2() ? 0 : WindowBytes(width_);
   }
   [[nodiscard]] std::size_t WeightBytes() const noexcept {
     return weight_bytes_;
@@ -242,7 +262,8 @@ private:
   std::size_t weight_bytes_ = 0;
   std::size_t width_ = 0;
   Feature feature_ = Feature::kStreamMean;
-  std::array<std::uint32_t, 5> target_layers_{};
+  std::vector<std::uint32_t> target_layers_;
+  std::unique_ptr<Dspine2> spine_;
   /// The K/V rows of encoded context rows `c16` (F16 [n][Width()]) at
   /// positions [pos0, pos0 + n), and the rows themselves into the ring.
   void StoreContext(hipStream_t s, State& st, const _Float16* c16,

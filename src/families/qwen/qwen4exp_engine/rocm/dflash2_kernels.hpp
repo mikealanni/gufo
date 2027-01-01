@@ -221,10 +221,11 @@ inline constexpr int kMaxGemvRows = 512;
 /// products. `quantized`: qa, qs and xs already hold x (a GemvK of the same
 /// input just before, or a producer's KqOut; Q2_K also needs its xs16).
 /// `row_invariant`: every row rounds as in a launch of at most eight rows.
+/// `skip` (Q4_K, up to 16 rows): a device word that, when nonzero, leaves y.
 void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
            int k, const _Float16* x, float* const* y, int nrows, void* qa,
            float* qs, float* xs, float* xs16, bool quantized = false,
-           bool row_invariant = false);
+           bool row_invariant = false, const int* skip = nullptr);
 
 /// Requantizes Q8_0 rows [rows][k] to Q2_K (k % 256 == 0, rows % 16 == 0; 84
 /// bytes per 256), plain rounding: a draft-only copy that only ranks

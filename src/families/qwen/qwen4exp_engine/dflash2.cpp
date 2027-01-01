@@ -17,6 +17,7 @@
 #include <unordered_map>
 
 #include "src/families/qwen/qwen4exp_engine/dflash2_metadata.hpp"
+#include "src/families/qwen/qwen4exp_engine/dspine2.hpp"
 #include "src/families/qwen/qwen4exp_engine/rocm/dflash2_kernels.hpp"
 #include "src/runtime/logging/logging.hpp"
 
@@ -205,6 +206,18 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     D.reader = GgufReader::OpenFile(path, &err);
     if (!D.reader)
       throw std::runtime_error(err);
+    if (D.reader->GetMetadataString("general.architecture").value_or("") ==
+        "dspine2") {
+      std::unique_ptr<Dflash2> out(new Dflash2(std::make_unique<Impl>()));
+      out->impl_->target = target;
+      out->spine_ = Dspine2::Open(std::move(D.reader), target);
+      out->weight_bytes_ = out->spine_->WeightBytes();
+      out->width_ = static_cast<std::size_t>(target.width);
+      out->feature_ = Feature::kMixedRead;
+      out->target_layers_.assign(Dspine2::kTapLayers.begin(),
+                                 Dspine2::kTapLayers.end());
+      return out;
+    }
     const auto spec = ResolveDflash2Metadata(*D.reader, target);
     D.sh = spec.shape;
     D.theta = spec.theta;
@@ -350,7 +363,8 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
     out->weight_bytes_ = total;
     out->width_ = static_cast<std::size_t>(E);
     out->feature_ = spec.feature;
-    out->target_layers_ = spec.target_layers;
+    out->target_layers_.assign(spec.target_layers.begin(),
+                               spec.target_layers.end());
     if (server::Logger::Enabled(server::LogLevel::kInfo))
       server::Logger::Info("gufo.dflash2", spec.Info());
     return out;
@@ -362,6 +376,9 @@ std::unique_ptr<Dflash2> Dflash2::Open(const std::string& path,
 }
 
 std::size_t Dflash2::StateBytes() const noexcept {
+  if (spine_)
+    return Dspine2::HistoryRows() * FeatureValues() * sizeof(_Float16) +
+           kTableRows * sizeof(std::int32_t);
   return static_cast<std::size_t>(kLayers) * 2 * kRingRows * impl_->sh.kv() *
              sizeof(_Float16) +
          (kRingRows + kWindow) * WindowRowBytes() +
@@ -391,6 +408,26 @@ bool Dflash2::NewState(State* st, std::string* error) const {
     if (error)
       *error = "DFlash2 session state allocation failed";
     return false;
+  }
+  if (spine_) {
+    if (hipHostMalloc(reinterpret_cast<void**>(&st->host_table),
+                      kTableRows * sizeof(std::int32_t)) != hipSuccess ||
+        hipEventCreateWithFlags(&st->stored, hipEventDisableTiming) !=
+            hipSuccess) {
+      (void)hipHostFree(st->host_table);
+      (void)hipFree(p);
+      *st = {};
+      if (error)
+        *error = "DSpine2 session event creation failed";
+      return false;
+    }
+    st->memory = p;
+    st->taps = static_cast<_Float16*>(p);
+    st->table = reinterpret_cast<std::int32_t*>(
+        st->taps + Dspine2::HistoryRows() * FeatureValues());
+    st->width = width_;
+    st->graph_id = ++impl_->next_state_id;
+    return true;
   }
   auto* base = static_cast<_Float16*>(p);
   const std::size_t ring = kRingRows * impl_->sh.kv();
@@ -439,16 +476,19 @@ void Dflash2::Truncate(State& st, std::size_t pos) noexcept {
   if (pos >= st.valid)
     return;
   st.valid = pos;
-  st.first = std::min(st.first, pos);
+  // a tap history holds only the last rows: none precede an older position
+  st.first = st.taps != nullptr ? pos : std::min(st.first, pos);
 }
 
 Dflash2::Window Dflash2::LiveWindow(const State& st) noexcept {
   Window w;
+  w.header.end = st.valid;
+  if (st.taps != nullptr)
+    return w;
   const std::size_t lo =
       std::max(st.first, st.valid > kWindow ? st.valid - kWindow : 0);
   const std::size_t rows = st.valid - lo;
   w.header.rows = static_cast<std::uint32_t>(rows);
-  w.header.end = st.valid;
   const std::size_t r0 = lo % kRingRows;
   const std::size_t head = std::min(rows, kRingRows - r0);
   w.data[0] = st.ctx + r0 * st.width;
@@ -515,6 +555,14 @@ void Dflash2::Inject(hipStream_t s, State& st, const _Float16* feats,
   const int E = sh.embd;
   if (n <= 0)
     return;
+  if (spine_) {
+    if (pos0 != st.valid)
+      st.first = pos0;
+    spine_->Store(s, st.taps, feats, pos0, n);
+    st.valid = pos0 + static_cast<std::size_t>(n);
+    Check(hipEventRecord(st.stored, s), "taps stored");
+    return;
+  }
   // a gap (or a rewrite reaching back past the ring's slack): the context
   // before pos0 is missing
   if (pos0 > st.valid || pos0 < st.first ||
@@ -568,6 +616,12 @@ void Dflash2::Propose(hipStream_t s, std::span<Request> req,
   Impl& D = *impl_;
   const d2::Shape& sh = D.sh;
   const int E = sh.embd;
+  if (spine_) {
+    for (Request& rq : req)
+      spine_->Propose(s, rq,
+                      &rq == &req.back() ? queued : std::function<void()>{});
+    return;
+  }
   const int ns = static_cast<int>(req.size());
   if (ns < 1 || ns > kMaxSessions)
     throw std::runtime_error("dflash2: bad proposal batch");

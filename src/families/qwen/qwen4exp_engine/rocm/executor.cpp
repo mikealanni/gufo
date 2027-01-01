@@ -625,6 +625,8 @@ Executor::~Executor() {
   (void)hipFree(verification_penalties_);
   (void)hipFree(dflash_small_);
   (void)hipFree(dflash_wide_);
+  (void)hipFree(spine_small_);
+  (void)hipFree(spine_wide_);
   for (void* p : allocations_) {
     (void)hipFree(p);
   }
@@ -745,6 +747,16 @@ std::unique_ptr<Executor> Executor::Create(const DeviceModel& model,
         !Check(hipMalloc(reinterpret_cast<void**>(&e->dflash_wide_),
                          (kMaxPassCheckpoints + 1) * kDflashPrefillRows * row),
                "DFlash2 features", error_msg))
+      return nullptr;
+    const std::size_t spine_row = std::size_t{kSpineSlots} *
+                                  model.config().hidden_size * sizeof(_Float16);
+    if (e->spine() &&
+        (!Check(hipMalloc(reinterpret_cast<void**>(&e->spine_small_),
+                          kWideRows * spine_row),
+                "DSpine2 features", error_msg) ||
+         !Check(hipMalloc(reinterpret_cast<void**>(&e->spine_wide_),
+                          kSpineRows * spine_row),
+                "DSpine2 features", error_msg)))
       return nullptr;
   }
   int least_priority = 0;

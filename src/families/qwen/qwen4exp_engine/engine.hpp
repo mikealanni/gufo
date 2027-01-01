@@ -21,6 +21,7 @@
 #include "src/families/qwen/draft_vocab/draft_vocab.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2.hpp"
 #include "src/families/qwen/qwen4exp_engine/dflash2_policy.hpp"
+#include "src/families/qwen/qwen4exp_engine/dspine2.hpp"
 #include "src/families/qwen/qwen4exp_engine/mtp_policy.hpp"
 #include "src/families/qwen/qwen4exp_model/config.hpp"
 #include "src/families/qwen/qwen4exp_model/model_traits.hpp"
@@ -176,6 +177,10 @@ public:
   }
   [[nodiscard]] bool HasMtp() const noexcept;
   [[nodiscard]] bool HasDflash2() const noexcept { return dflash_ != nullptr; }
+  /// The model's width policy, at the attached drafter's own cost.
+  [[nodiscard]] const Dflash2PolicyTable& D2Policy() const noexcept {
+    return d2_policy_;
+  }
   /// Trunk tensors the official GGUF keeps in F32 but this artifact stores
   /// as Q8_0 (see `ExpandedQ8_0Tensors`). The official MTP sidecar ships its
   /// inject as Q8_0, so the draft block is not counted.
@@ -249,6 +254,11 @@ private:
   std::unique_ptr<ModelWeights> weights_;
   std::unique_ptr<MtpWeights> mtp_weights_;
   std::unique_ptr<Dflash2> dflash_;
+  Dflash2PolicyTable d2_policy_{};
+  /// A DSpine2 drafter beside dflash_: a session drafting alone uses the one
+  /// that suits its text (Session::ChooseDrafter).
+  std::unique_ptr<Dflash2> spine_;
+  Dflash2PolicyTable spine_policy_{};
   std::unique_ptr<tokenization::QwenTokenizer> tokenizer_;
   std::int32_t think_end_token_{-1};
   // Per token: bit 0 line break, bit 1 blank (filled on first use).
@@ -692,11 +702,35 @@ private:
   /// requests; sampled per request, so a seeded request replays the same
   /// widths).
   Dflash2::State d2_{};
-  Dflash2Costs d2_costs_{model_->traits().dflash2_policy()};
-  Dflash2Calibration d2_cal_{model_->traits().dflash2_policy(), false};
-  Dflash2Calibration d2_cal_sampled_{model_->traits().dflash2_policy(), true};
+  ds2::TargetState d2_target_{};
+  Dflash2::State spine_state_{};
+  Dflash2Costs d2_costs_{model_->D2Policy()};
+  Dflash2Calibration d2_cal_{model_->D2Policy(), false};
+  Dflash2Calibration d2_cal_sampled_{model_->D2Policy(), true};
   Dflash2Rate d2_rate_{d2_costs_};
   Dflash2Rate d2_rate_sampled_{d2_costs_};
+  /// The width estimates of the drafter not in use.
+  struct DrafterPolicy {
+    Dflash2Costs costs;
+    Dflash2Calibration cal, cal_sampled;
+    Dflash2Rate rate, rate_sampled;
+  };
+  DrafterPolicy idle_policy_{Dflash2Costs{model_->spine_policy_},
+                             Dflash2Calibration{model_->spine_policy_, false},
+                             Dflash2Calibration{model_->spine_policy_, true},
+                             Dflash2Rate{Dflash2Costs{model_->spine_policy_}},
+                             Dflash2Rate{Dflash2Costs{model_->spine_policy_}}};
+  bool use_spine_{false};
+  /// Recent tokens per cycle, and the cycles until a trial of DSpine2 or
+  /// left in one.
+  double cycle_tokens_{2.0};
+  static constexpr int kFirstTrial = 2;
+  int trial_wait_{kFirstTrial}, trial_left_{0};
+  bool first_trial_{true};  ///< each request tries DSpine2 once early
+  double trial_tokens_{0};
+  void UseDrafter(bool spine);
+  void ChooseDrafter(std::size_t base);
+  void ObserveCycle(std::uint32_t emitted);
   /// P(every DFlash2 draft survives | its calibrated estimate), observed on
   /// cycles that verify grammar tokens after the drafts.
   Dflash2Calibration d2_chain_cal_{Dflash2ChainPrior()};
@@ -716,8 +750,14 @@ private:
   std::unique_ptr<hip::SelectionFeedback<D2Estimates>> d2_adapted_;
   /// Sampled widths learn within the request only.
   void ResetSampledDraftPolicy() {
-    d2_cal_sampled_ =
-        Dflash2Calibration{model_->traits().dflash2_policy(), true};
+    UseDrafter(false);
+    cycle_tokens_ = 2.0;
+    trial_wait_ = kFirstTrial;
+    trial_left_ = 0;
+    first_trial_ = true;
+    idle_policy_.cal_sampled = Dflash2Calibration{model_->spine_policy_, true};
+    idle_policy_.rate_sampled = Dflash2Rate{idle_policy_.costs};
+    d2_cal_sampled_ = Dflash2Calibration{model_->D2Policy(), true};
     d2_rate_sampled_ = Dflash2Rate{d2_costs_};
     d2_chain_cal_sampled_ = Dflash2Calibration{Dflash2ChainPrior()};
     d2_free_sampled_ = Dflash2ChainRatio{};

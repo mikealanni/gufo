@@ -1059,6 +1059,7 @@ struct Q4kSet {  // up to kMaxGemvMats K-quant matrices of the same input
   int m[kMaxGemvMats];
   int blocks[kMaxGemvMats];  // 16-row blocks of each
   int n;
+  const int* skip;  // nonzero: nothing to compute (or null)
 };
 
 // Sums the NW waves' accumulators and stores rows < nrows.
@@ -1903,6 +1904,8 @@ __global__ void __launch_bounds__(NW * 32)
     k_gemv_q4k_mt(Q4kSet set, int K, const v4i* __restrict__ qa,
                   const float* __restrict__ qs, const float* __restrict__ xs,
                   int nrows) {
+  if (set.skip && *set.skip)
+    return;
   const int wave = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int c16 = lane & 15, half = lane >> 4;
   int by = blockIdx.x, mi = 0;
@@ -2046,7 +2049,7 @@ bool PairTiles(Q4kSet& set) {
 void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
            int k, const _Float16* x, float* const* y, int nrows, void* qa,
            float* qs, float* xs, float* xs16, bool quantized,
-           bool row_invariant) {
+           bool row_invariant, const int* skip) {
   if (type != 10 && type != 12 && type != 14)
     throw std::runtime_error("dflash2: k-quant gemv type");
   // Past 64 rows only row-invariant Q4_K / Q6_K launches (context encoding):
@@ -2058,6 +2061,7 @@ void GemvK(hipStream_t s, int type, int n, const void* const* w, const int* m,
   const unsigned groups = static_cast<unsigned>((nrows + 63) / 64);
   Q4kSet set{};
   set.n = n;
+  set.skip = skip;
   int blocks = 0;
   for (int i = 0; i < n; ++i) {
     if (m[i] % 16)

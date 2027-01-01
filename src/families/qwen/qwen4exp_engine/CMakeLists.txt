@@ -29,6 +29,7 @@ endif()
 
 set(QWEN4EXP_ENGINE_HIP_SOURCES
   rocm/dflash2.hip
+  rocm/dspine2.hip
   rocm/draft_head.hip.cpp
   rocm/kernels.hip.cpp
   rocm/kernels_attention.hip.cpp
@@ -41,6 +42,7 @@ set(QWEN4EXP_ENGINE_HIP_SOURCES
 add_library(gufo_qwen_qwen4exp_engine STATIC EXCLUDE_FROM_ALL
   continuation_adapter.cpp
   dflash2.cpp
+  dspine2.cpp
   drivers.cpp
   engine.cpp
   engine_batch.cpp

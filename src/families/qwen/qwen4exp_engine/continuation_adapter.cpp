@@ -1112,6 +1112,7 @@ bool ContinuationAdapter::Validate(
   // The drafter restarts at the frontier, from its cached window when the
   // restore brought one (rebuilt before its next use).
   session.d2_.first = session.d2_.valid = metadata.target;
+  session.spine_state_.first = session.spine_state_.valid = metadata.target;
   session.d2_.pending = 0;
   if (state.window.magic == Dflash2::kWindowMagic &&
       state.window.end == metadata.target &&
