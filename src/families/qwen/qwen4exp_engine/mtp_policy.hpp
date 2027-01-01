@@ -93,8 +93,8 @@ public:
 
   void Observe(std::size_t accepted, std::size_t drafted,
                std::uint32_t context = 0, std::uint32_t concurrency = 0,
-               bool sampled_subset = false,
-               bool recover_backoff = false) noexcept {
+               bool sampled_subset = false, bool recover_backoff = false,
+               bool keep_drafting = false) noexcept {
     if (drafted == 0)
       return;
     drafted = std::min<std::size_t>(drafted, limit_);
@@ -121,7 +121,8 @@ public:
         std::max<std::uint32_t>(state_.explored_depth, observed);
     if (accepted < drafted)
       state_.failed_depths |= 1U << accepted;
-    if (BestLength(limit_, context, concurrency, sampled_subset) == 0)
+    if (!keep_drafting &&
+        BestLength(limit_, context, concurrency, sampled_subset) == 0)
       state_.retry_tokens = 16;
     else if (recover_backoff)
       // A jointly planned greedy batch can keep observing neural proposals

@@ -2930,10 +2930,11 @@ bool Session::FinishDecode(const DecodeRequest& request,
   // A target stop ends the request; it does not classify the remaining
   // proposals as failed predictions.
   if (pending.grammar_draft == 0 || mtp_drafts != 0) {
-    draft_length_.Observe(observed,
-                          result->stop || mtp_all ? observed : mtp_drafts, base,
-                          pending.policy_concurrency,
-                          pending.sampled_subset_cost, pending.planned_greedy);
+    draft_length_.Observe(
+        observed, result->stop || mtp_all ? observed : mtp_drafts, base,
+        pending.policy_concurrency, pending.sampled_subset_cost,
+        pending.planned_greedy,
+        sampled && model_->traits().MtpSampledKeepsDrafting());
   }
 
   // The next call knows the next sampled anchor. Defer draft catch-up until

@@ -49,6 +49,10 @@ DraftExtensionTokens ModelTraits::DraftExtension(
   return {};
 }
 
+bool ModelTraits::MtpSampledKeepsDrafting() const noexcept {
+  return false;
+}
+
 float ModelTraits::MtpAloneDropProbability() const noexcept {
   return 0.0F;
 }

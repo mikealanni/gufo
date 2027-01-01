@@ -130,6 +130,9 @@ public:
   [[nodiscard]] float MtpAloneDropProbability() const noexcept override {
     return 0.3F;
   }
+  [[nodiscard]] bool MtpSampledKeepsDrafting() const noexcept override {
+    return true;
+  }
   [[nodiscard]] const qwen4exp::Dflash2PolicyTable& dflash2_policy()
       const noexcept override {
     return kDflash2Policy;

@@ -185,6 +185,10 @@ public:
   /// its final proposal.
   [[nodiscard]] virtual float MtpAloneDropProbability() const noexcept;
 
+  /// Whether sampled requests keep drafting after rejected proposals rather
+  /// than pausing for a run of ordinary steps. Default false.
+  [[nodiscard]] virtual bool MtpSampledKeepsDrafting() const noexcept;
+
   /// The projections request adapters may target. Default: none; a model
   /// opts in once its routes are qualified with adapters.
   [[nodiscard]] virtual LoraSites TextLoraSites() const noexcept;
