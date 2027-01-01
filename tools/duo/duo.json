@@ -8,7 +8,7 @@
   "heavy": {"guard_dir": "~/gufo/tools/jev", "quiet_s": 8, "appear_grace_s": 30, "max_hold_s": 7200, "reload_free_gb": 90},
   "models": {
     "qwen4-35b": {"port": 8912, "env": {"JOBS": "1", "GUFO_QWEN4_SPEC": "mtp", "GUFO_TWO_BANK": "0", "GUFO_JEV": "0", "GUFO_CACHE_RAM_BYTES": "6442450944", "GUFO_CACHE_DIR": "~/gufo-cache-duo/qwen4-35b", "GUFO_CACHE_BYTES": "17179869184"}},
-    "glimmer": {"port": 8911, "env": {"CTX": "65536", "JOBS": "1", "MALLOC_MMAP_THRESHOLD_": "1048576", "GUFO_JEV": "0", "GUFO_CACHE_DIR": "~/gufo-cache-duo/glimmer", "GUFO_CACHE_BYTES": "17179869184"}, "args": ["--cache-ram-bytes", "2147483648"]},
+    "glimmer": {"port": 8911, "env": {"LOOM_WORKSPACE_MIB": "0", "CTX": "65536", "JOBS": "1", "MALLOC_MMAP_THRESHOLD_": "1048576", "GUFO_JEV": "0", "GUFO_CACHE_DIR": "~/gufo-cache-duo/glimmer", "GUFO_CACHE_BYTES": "17179869184"}, "args": ["--cache-ram-bytes", "2147483648"]},
     "flash-next": {"port": 8913, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
     "27b": {"port": 8914, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
     "35b": {"port": 8915, "tested": false, "env": {"JOBS": "1", "GUFO_JEV": "0"}},
