@@ -862,6 +862,11 @@ public:
       Session& session, std::span<std::uint8_t> image,
       std::span<const std::int32_t> tokens, std::size_t held,
       std::string* error_msg) const;
+  /// The image bytes a prompt of `tokens` tokens takes at most.
+  [[nodiscard]] static std::size_t LoomImageBytes(std::size_t tokens);
+  /// Registers that many bytes of the image.
+  void ReserveLoomImage(std::span<const std::uint8_t> image,
+                        std::size_t tokens) const;
   /// Brings the n-gram rows of tokens [first, last) into the file cache.
   void AdviseNgramRows(std::span<const std::int32_t> tokens, std::size_t first,
                        std::size_t last) const;

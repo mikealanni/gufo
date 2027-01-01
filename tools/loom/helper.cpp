@@ -83,6 +83,7 @@ int main(int argc, char** argv) {
   auto* map = static_cast<std::uint8_t*>(mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
   if (map == MAP_FAILED) return 6;
   constexpr std::size_t kGrowStep = 512ull << 20;
+  auto reserve = reinterpret_cast<int (*)(loom_text_embed_t*, std::uint8_t*, std::size_t, std::size_t)>(dlsym(h, "loom_text_embed_image_reserve"));
   std::size_t populated = cap < kGrowStep ? cap : kGrowStep;
   madvise(map, populated, MADV_POPULATE_WRITE);
   std::printf("READY %zu\n", cap);
@@ -196,6 +197,13 @@ int main(int argc, char** argv) {
     if (rc) { row_reset(e, 0); resident.clear(); }
     std::printf("OK %d %.2f %.2f %zu\n", rc, pf, ex, bytes);
     std::fflush(stdout);
+    // The next prompt's pages are allocated and registered between requests.
+    const std::size_t ahead = std::min(cap, (bytes + kGrowStep * 3 / 2 - 1) / kGrowStep * kGrowStep);
+    if (!rc && ahead > populated) {
+      madvise(map + populated, ahead - populated, MADV_POPULATE_WRITE);
+      populated = ahead;
+    }
+    if (!rc && reserve) reserve(e, map, std::min(cap, bytes + kGrowStep / 2), cap);
   }
   return 0;
 }

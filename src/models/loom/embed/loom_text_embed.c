@@ -1984,37 +1984,46 @@ static void* loom_stage_run(void* arg) {
 
 // The imported image stays registered and grows in whole steps: registering
 // it again for every checkpoint costs more than copying into it.
+static iree_status_t loom_text_embed_image_import(
+    uint8_t* image, iree_device_size_t bytes, iree_device_size_t capacity,
+    iree_hal_buffer_t** out_buffer) {
+  static uint8_t* cached_ptr;
+  static iree_device_size_t cached_len;
+  static iree_hal_buffer_t* cached_imp;
+  const iree_device_size_t need = (bytes + 4095) & ~4095ull;
+  if (!cached_imp || cached_ptr != image || cached_len < need) {
+    const iree_device_size_t want =
+        iree_max(need, iree_min(capacity & ~4095ull,
+                                iree_device_align(need, LOOM_IMAGE_IMPORT_STEP)));
+    iree_hal_buffer_release(cached_imp);
+    cached_imp = NULL;
+    IREE_RETURN_IF_ERROR(loom_nx_import_host(image, want, &cached_imp));
+    cached_ptr = image;
+    cached_len = want;
+  }
+  *out_buffer = cached_imp;
+  return iree_ok_status();
+}
+
+// Registers the image's first `bytes` ahead of the export that needs them.
+LOOM_TEXT_EMBED_EXPORT int loom_text_embed_image_reserve(
+    loom_text_embed_t* embed, uint8_t* image, size_t bytes, size_t capacity) {
+  iree_hal_buffer_t* buffer = NULL;
+  EMBED_RETURN(embed, loom_text_embed_image_import(image, bytes, capacity,
+                                                   &buffer));
+}
+
 static bool loom_text_embed_direct_export(
     loom_serve_text_state_t* state, const loom_text_embed_image_plan_t* plan,
     uint8_t* image, iree_device_size_t capacity, bool upload) {
   iree_device_size_t total = 0;
   for (iree_host_size_t i = 0; i < plan->count; ++i)
     total = iree_max(total, plan->image[i].offset + plan->image[i].length);
-  static uint8_t* cached_ptr;
-  static iree_device_size_t cached_len;
-  static iree_hal_buffer_t* cached_imp;
   iree_hal_buffer_t* imp = NULL;
   struct timespec ta, tb, tc;
   clock_gettime(CLOCK_MONOTONIC, &ta);
-  iree_status_t st = iree_ok_status();
-  const iree_device_size_t need = (total + 4095) & ~4095ull;
-  const iree_device_size_t want =
-      iree_max(need, iree_min(capacity & ~4095ull,
-                              iree_device_align(need, LOOM_IMAGE_IMPORT_STEP)));
-  if (cached_imp && cached_ptr == image && cached_len >= need) {
-    imp = cached_imp;
-  } else {
-    if (cached_imp) {
-      iree_hal_buffer_release(cached_imp);
-      cached_imp = NULL;
-    }
-    st = loom_nx_import_host(image, want, &imp);
-    if (iree_status_is_ok(st)) {
-      cached_imp = imp;
-      cached_ptr = image;
-      cached_len = want;
-    }
-  }
+  iree_status_t st =
+      loom_text_embed_image_import(image, total, capacity, &imp);
   if (!iree_status_is_ok(st)) {
     fprintf(stderr, "DIRECT import: ");
     iree_status_fprint(stderr, st);

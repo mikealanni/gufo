@@ -37,12 +37,12 @@ struct VocabularyLoadOptions {
 /// Deterministic, zero-allocation-on-query Qwen BPE Tokenizer.
 class QwenTokenizer {
 public:
-  ~QwenTokenizer() = default;
+  ~QwenTokenizer();
 
   QwenTokenizer(const QwenTokenizer&) = delete;
   QwenTokenizer& operator=(const QwenTokenizer&) = delete;
-  QwenTokenizer(QwenTokenizer&& other) noexcept = default;
-  QwenTokenizer& operator=(QwenTokenizer&& other) noexcept = default;
+  QwenTokenizer(QwenTokenizer&& other) noexcept;
+  QwenTokenizer& operator=(QwenTokenizer&& other) noexcept;
 
   /// Creates a tokenizer by extracting vocabulary and merges from GGUF
   /// metadata.
@@ -134,11 +134,17 @@ private:
     TokenId token;
   };
 
-  QwenTokenizer() = default;
+  QwenTokenizer();
+
+  /// Tokens of the long spans encoded lately. A chat repeats its whole
+  /// history in every request, and a span between special tokens always
+  /// encodes the same.
+  struct SpanCache;
 
   void InitializeByteTokens(bool eager_decoded_tokens = true);
   std::vector<TokenId> BpeMergeChunk(std::string_view chunk) const;
   std::vector<TokenId> BpeEncodeText(std::string_view text) const;
+  std::vector<TokenId> BpeEncodeSpan(std::string_view text) const;
   std::vector<TokenId> Glm4EncodeText(std::string_view text) const;
   std::vector<TokenId> LagunaEncodeText(std::string_view text) const;
   std::vector<TokenId> Inkling2EncodeText(std::string_view text) const;
@@ -162,6 +168,7 @@ private:
   TokenId endoftext_token_id_{kInvalidTokenId};
   TokenId pad_token_id_{kInvalidTokenId};
   PreTokenizer pre_tokenizer_{PreTokenizer::kNone};
+  std::unique_ptr<SpanCache> span_cache_;
 };
 
 }  // namespace gufo::tokenization

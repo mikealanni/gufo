@@ -308,6 +308,19 @@ std::uint8_t* Executor::RegisterLoomImage(std::span<const std::uint8_t> image,
   return static_cast<std::uint8_t*>(dev);
 }
 
+std::size_t Executor::LoomImageBytes(std::size_t tokens) {
+  return LoomFixedBytes() +
+         (tokens + kLoomPageTokens - 1) / kLoomPageTokens * LoomPageBytes() +
+         kLoomResidualRowBytes;
+}
+
+void Executor::ReserveLoomImage(std::span<const std::uint8_t> image,
+                                std::size_t tokens) const {
+  const std::size_t bytes = LoomImageBytes(tokens);
+  if (bytes <= image.size())
+    (void)RegisterLoomImage(image.first(bytes), image.size(), nullptr);
+}
+
 void Executor::AdviseNgramRows(std::span<const std::int32_t> tokens,
                                std::size_t first, std::size_t last) const {
   if (ngram_ == nullptr)

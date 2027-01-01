@@ -10,8 +10,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <queue>
 #include <span>
@@ -1113,7 +1115,67 @@ std::vector<TokenId> QwenTokenizer::RegexEncodeText(std::string_view text,
   return tokens;
 }
 
+struct QwenTokenizer::SpanCache {
+  static constexpr std::size_t kMinSpanBytes = 1024;
+  static constexpr std::size_t kMaxBytes = 32 * 1024 * 1024;
+
+  struct Hash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const noexcept {
+      return std::hash<std::string_view>{}(text);
+    }
+  };
+  struct Entry {
+    std::vector<TokenId> tokens;
+    std::uint64_t used{0};
+  };
+
+  static std::size_t Bytes(std::string_view text, const Entry& entry) noexcept {
+    return text.size() + entry.tokens.size() * sizeof(TokenId);
+  }
+
+  std::mutex mutex;
+  std::unordered_map<std::string, Entry, Hash, std::equal_to<>> spans;
+  std::size_t bytes{0};
+  std::uint64_t clock{0};
+};
+
+QwenTokenizer::QwenTokenizer() : span_cache_(std::make_unique<SpanCache>()) {}
+QwenTokenizer::~QwenTokenizer() = default;
+QwenTokenizer::QwenTokenizer(QwenTokenizer&& other) noexcept = default;
+QwenTokenizer& QwenTokenizer::operator=(QwenTokenizer&& other) noexcept =
+    default;
+
 std::vector<TokenId> QwenTokenizer::BpeEncodeText(std::string_view text) const {
+  if (text.size() < SpanCache::kMinSpanBytes)
+    return BpeEncodeSpan(text);
+  auto& cache = *span_cache_;
+  {
+    const std::scoped_lock lock(cache.mutex);
+    if (const auto found = cache.spans.find(text); found != cache.spans.end()) {
+      found->second.used = ++cache.clock;
+      return found->second.tokens;
+    }
+  }
+  auto tokens = BpeEncodeSpan(text);
+  SpanCache::Entry entry{.tokens = tokens};
+  const std::size_t bytes = SpanCache::Bytes(text, entry);
+  if (bytes > SpanCache::kMaxBytes)
+    return tokens;
+  const std::scoped_lock lock(cache.mutex);
+  while (cache.bytes + bytes > SpanCache::kMaxBytes) {
+    const auto oldest = std::ranges::min_element(
+        cache.spans, {}, [](const auto& span) { return span.second.used; });
+    cache.bytes -= SpanCache::Bytes(oldest->first, oldest->second);
+    cache.spans.erase(oldest);
+  }
+  entry.used = ++cache.clock;
+  if (cache.spans.try_emplace(std::string(text), std::move(entry)).second)
+    cache.bytes += bytes;
+  return tokens;
+}
+
+std::vector<TokenId> QwenTokenizer::BpeEncodeSpan(std::string_view text) const {
   if (pre_tokenizer_ == PreTokenizer::kGlm4) {
     return Glm4EncodeText(text);
   }

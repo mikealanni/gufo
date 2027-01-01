@@ -46,9 +46,9 @@ constexpr double kLoomPrefillBaseSeconds = 60.0;
 constexpr double kLoomPrefillFloorTokensPerSecond = 1000.0;
 constexpr int kLoomExitWaitMs = 5000;
 /// Whether Loom reading `sent` tokens beats the engine reading `tail`: about
-/// 0.28 s and 4,200 tokens/s against 0.11 s and 3,100 tokens/s at depth.
+/// 0.21 s and 4,200 tokens/s against 0.08 s and 3,100 tokens/s at depth.
 constexpr bool LoomContinueIsFaster(std::size_t sent, std::size_t tail) {
-  return sent * 3 + 2100 <= tail * 4;
+  return sent * 3 + 1700 <= tail * 4;
 }
 /// Copying the engine's state into Loom costs as much as reading this many
 /// tokens there.
@@ -136,6 +136,16 @@ private:
     resident_.assign(tokens.begin(), tokens.end());
   }
 
+  void Populate(std::size_t bytes) {
+    if (bytes > populated_) {
+      constexpr std::size_t kPage = 4096;
+      const auto from = populated_ / kPage * kPage;
+      madvise(static_cast<std::uint8_t*>(map_) + from, bytes - from,
+              MADV_POPULATE_READ);
+      populated_ = bytes;
+    }
+  }
+
   [[nodiscard]] std::span<const std::uint8_t> Run(
       const char* command, std::span<const std::int32_t> tokens,
       std::size_t skip, std::size_t image_bytes = 0) {
@@ -158,6 +168,9 @@ private:
                  tokens_path.c_str(), sent.size(), image_path_.c_str(), skip,
                  image_bytes);
     std::fflush(to_child_);
+    // The pages are mapped while the prompt runs.
+    Populate(
+        std::min(capacity_, rocm::Executor::LoomImageBytes(tokens.size())));
     char line[512];
     int rc = 1;
     std::size_t bytes = 0;
@@ -174,13 +187,7 @@ private:
       return {};
     }
     SetResident(tokens);
-    if (bytes > populated_) {
-      constexpr std::size_t kPage = 4096;
-      const auto from = populated_ / kPage * kPage;
-      madvise(static_cast<std::uint8_t*>(map_) + from, bytes - from,
-              MADV_POPULATE_READ);
-      populated_ = bytes;
-    }
+    Populate(bytes);
     return {static_cast<const std::uint8_t*>(map_), bytes};
   }
 
@@ -581,6 +588,8 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
       }
     });
   }
+  // Taken first: the running job holds the sidecar's lock.
+  const auto writable = LoomSidecar::Get().WritableImage();
   auto loom_job = std::async(std::launch::async, [&] {
     if (pushed != 0)
       return LoomSidecar::Get().Resume(prompt.first(prefix), tokens_.size(),
@@ -588,6 +597,8 @@ bool Session::LoomPrefill(std::span<const std::int32_t> prompt,
     return loom_continue ? LoomSidecar::Get().Extend(prompt.first(prefix))
                          : LoomSidecar::Get().Prefill(prompt.first(prefix));
   });
+  // Growing the registration takes as long as the import: do it meanwhile.
+  model_->executor_->ReserveLoomImage(writable, prefix);
   while (loom_job.wait_for(std::chrono::seconds(0)) !=
          std::future_status::ready) {
     const auto round_start = std::chrono::steady_clock::now();
